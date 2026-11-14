@@ -142,27 +142,6 @@ class PlatformEventResponse(BaseModel):
     association_status: Literal["confirmed", "ambiguous", "missing"]
 
 
-class LoginStatusResponse(BaseModel):
-    """Safe browser-login status without session secrets."""
-
-    login_id: str
-    platform: str
-    status: str
-    current_url: str
-    created_at: str
-    last_checked_at: str
-    error: str | None = None
-    capture_status: str = "not_started"
-    events_seen: int = 0
-    last_event_at: str | None = None
-    last_decision_status: str | None = None
-    last_decision_preview: str | None = None
-    capture_error: str | None = None
-    transport: str = "browser"
-    capture_diagnostics: dict[str, object] | None = None
-    browser_ws_diagnostics: dict[str, object] | None = None
-
-
 class DecisionRequest(BaseModel):
     """Input for local context assembly."""
 

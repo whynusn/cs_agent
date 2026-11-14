@@ -1,4 +1,4 @@
-export type Page = 'overview' | 'knowledge' | 'platforms' | 'decision' | 'logs' | 'settings'
+export type Page = 'overview' | 'knowledge' | 'decision' | 'logs' | 'settings'
 
 export interface KnowledgeUnit {
   knowledge_id: string
@@ -46,34 +46,6 @@ export interface DecisionResponse {
   context_revision: number
   model_name: string | null
   generation_status: string
-}
-
-export interface LoginStatus {
-  login_id: string
-  platform: string
-  status: string
-  current_url: string
-  created_at: string
-  last_checked_at: string
-  error: string | null
-  capture_status: string
-  events_seen: number
-  last_event_at: string | null
-  last_decision_status: string | null
-  last_decision_preview: string | null
-  capture_error: string | null
-  transport?: string
-  capture_diagnostics?: Record<string, string | number | boolean | null> | null
-  browser_ws_diagnostics?: Record<string, string | number | boolean | null> | null
-}
-
-export interface QianniuOpenApiStatus {
-  configured: boolean
-  authorized: boolean
-  transport: string
-  endpoint: string
-  oauth_user_nick: string | null
-  oauth_expires_at: string | null
 }
 
 export interface LLMConfig {

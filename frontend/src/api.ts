@@ -1,4 +1,4 @@
-import type { DecisionResponse, KnowledgeListResponse, LoginStatus, LLMConfig, LogResponse, QianniuOpenApiStatus } from './types'
+import type { DecisionResponse, KnowledgeListResponse, LLMConfig, LogResponse } from './types'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -15,7 +15,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => request<{ status: string; service: string }>('/health'),
-  connectors: () => request<{ platforms: string[]; fact_providers: string[] }>('/v1/connectors'),
   knowledge: () => request<KnowledgeListResponse>('/v1/knowledge'),
   logs: (limit = 120) => request<LogResponse>(`/v1/logs/tail?limit=${limit}`),
   importKnowledge: (file: File) => {
@@ -115,25 +114,6 @@ export const api = {
     if (!result) throw new Error('流式响应未返回最终决策')
     return result
   },
-  event: (payload: Record<string, unknown>) =>
-    request<{ accepted: boolean; duplicate: boolean; conversation_id: string; context_revision: number; association_status: string }>(
-      '/v1/platform/events',
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
-  loginStart: (platform: string, transport = 'browser') =>
-    request<LoginStatus>(`/v1/connectors/${platform}/login/start?transport=${encodeURIComponent(transport)}`, { method: 'POST' }),
-  loginStatus: (platform: string, loginId: string) =>
-    request<LoginStatus>(`/v1/connectors/${platform}/login/${loginId}`),
-  loginClose: (platform: string, loginId: string) =>
-    request<{ status: string }>(`/v1/connectors/${platform}/login/${loginId}/close`, { method: 'POST' }),
-  loginConnect: (platform: string, loginId: string) =>
-    request<LoginStatus>(`/v1/connectors/${platform}/login/${loginId}/connect`, { method: 'POST' }),
-  qianniuApiConnect: () =>
-    request<LoginStatus>('/v1/connectors/qianniu/openapi/connect', { method: 'POST' }),
-  qianniuOAuthAuthorize: () =>
-    request<{ authorize_url: string; state: string }>('/v1/connectors/qianniu/oauth/authorize'),
-  qianniuOpenApiStatus: () =>
-    request<QianniuOpenApiStatus>('/v1/connectors/qianniu/openapi/status'),
   llmConfig: () => request<LLMConfig>('/v1/llm/config'),
   llmSave: (payload: {
     enabled: boolean

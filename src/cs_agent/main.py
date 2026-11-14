@@ -9,7 +9,6 @@ from uuid import uuid4
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from cs_agent.api.connectors import router as connector_router
 from cs_agent.api.routes import router
 from cs_agent.core.config import load_settings
 from cs_agent.core.logging import configure_logging
@@ -54,7 +53,6 @@ async def debug_async_tasks() -> dict:
         items.append({"name": task.get_name(), "stack": buffer.getvalue()[:1800]})
     return {"count": len(items), "tasks": items}
 app.include_router(router)
-app.include_router(connector_router)
 frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 if frontend_dist.is_dir():
     app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")

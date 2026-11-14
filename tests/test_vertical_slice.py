@@ -27,11 +27,24 @@ def test_health() -> None:
     assert response.json()["status"] == "ok"
 
 
-def test_connector_registry_advertises_platform_adapters() -> None:
+def test_memory_collector_event_is_accepted() -> None:
     client = TestClient(app)
-    response = client.get("/v1/connectors")
+    response = client.post(
+        "/v1/platform/events",
+        json={
+            "event_id": "qn-memory-1",
+            "platform": "taobao",
+            "shop_id": "shop-test",
+            "conversation_id": "shop-test.1-buyer.1#11001",
+            "event_type": "message",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "message_text": "qn-memory-test",
+            "payload": {"source": "qianniu_memory_collector"},
+        },
+    )
     assert response.status_code == 200
-    assert response.json() == {"platforms": ["pdd", "qianniu"], "fact_providers": ["qianniu_orders"]}
+    assert response.json()["accepted"] is True
+    assert response.json()["duplicate"] is False
 
 
 def test_import_event_and_decision_flow() -> None:
