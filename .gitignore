@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+data/*.sqlite3
+data/*.sqlite3-*
+data/attachments/
+data/browser_profiles/
+data/logs/
+frontend/node_modules/
+frontend/dist/
+frontend/data/
+*.tsbuildinfo
+.DS_Store

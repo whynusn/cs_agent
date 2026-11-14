@@ -1,0 +1,257 @@
+"""Small, optional LLM endpoint adapter with persisted local configuration."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from cs_agent.schemas import LLMConfigResponse, LLMConfigUpdate
+from cs_agent.storage.sqlite import SQLiteStore
+
+
+@dataclass(slots=True)
+class LLMConfig:
+    enabled: bool = False
+    provider: str = "none"
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+    timeout_seconds: float = 8.0
+    stream: bool = False
+
+
+class LLMEndpointError(RuntimeError):
+    """Safe, user-facing endpoint failure without carrying credentials."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+class LLMService:
+    """Persist and call OpenAI-compatible or Ollama endpoints on demand."""
+
+    PREFIX = "llm."
+
+    def __init__(self, store: SQLiteStore) -> None:
+        self.store = store
+
+    def config(self) -> LLMConfig:
+        get = self.store.get_setting
+        try:
+            timeout = float(get(self.PREFIX + "timeout_seconds", "8") or "8")
+        except ValueError:
+            timeout = 8.0
+        return LLMConfig(
+            enabled=(get(self.PREFIX + "enabled", "false") or "false").lower() == "true",
+            provider=get(self.PREFIX + "provider", "none") or "none",
+            base_url=get(self.PREFIX + "base_url", "") or "",
+            model=get(self.PREFIX + "model", "") or "",
+            api_key=get(self.PREFIX + "api_key", "") or "",
+            timeout_seconds=max(1.0, min(timeout, 120.0)),
+            stream=(get(self.PREFIX + "stream", "false") or "false").lower() == "true",
+        )
+
+    def safe_config(self) -> LLMConfigResponse:
+        value = self.config()
+        return LLMConfigResponse(
+            enabled=value.enabled,
+            provider=value.provider if value.provider in {"none", "openai_compatible", "ollama"} else "none",
+            base_url=value.base_url,
+            model=value.model,
+            api_key_configured=bool(value.api_key),
+            timeout_seconds=value.timeout_seconds,
+            stream=value.stream,
+        )
+
+    def save(self, update: LLMConfigUpdate) -> LLMConfigResponse:
+        current = self.config()
+        values = {
+            "enabled": str(update.enabled).lower(),
+            "provider": update.provider,
+            "base_url": update.base_url.strip().rstrip("/"),
+            "model": update.model.strip(),
+            "api_key": current.api_key if update.api_key is None else update.api_key.strip(),
+            "timeout_seconds": str(update.timeout_seconds),
+            "stream": str(update.stream).lower(),
+        }
+        for key, value in values.items():
+            self.store.set_setting(self.PREFIX + key, value)
+        return self.safe_config()
+
+    async def test(self) -> dict[str, Any]:
+        config = self.config()
+        if not config.enabled or config.provider == "none":
+            return {"ok": False, "message": "请先启用并配置一个模型端点。"}
+        try:
+            text = await self.complete(
+                system="你是连接测试助手，只需回复：连接成功。",
+                user="请检查当前模型端点是否可用。",
+            )
+            return {"ok": True, "message": "模型端点连接成功。", "preview": text[:120]}
+        except LLMEndpointError as exc:
+            return {"ok": False, "message": exc.message}
+        except httpx.HTTPStatusError as exc:
+            return {"ok": False, "message": self._http_error_message(exc)}
+        except httpx.TimeoutException:
+            return {"ok": False, "message": "模型端点连接超时，请检查地址或网络。"}
+        except httpx.RequestError:
+            return {"ok": False, "message": "模型端点无法连接，请检查地址和服务状态。"}
+        except Exception as exc:  # noqa: BLE001 - API boundary returns a safe error
+            return {"ok": False, "message": f"模型端点连接失败：{type(exc).__name__}"}
+
+    async def complete(self, *, system: str, user: str | list[dict[str, Any]]) -> str:
+        config = self.config()
+        if not config.enabled or config.provider == "none":
+            raise RuntimeError("llm_disabled")
+        if not config.base_url or not config.model:
+            raise RuntimeError("llm_endpoint_incomplete")
+        if config.provider == "ollama":
+            url = config.base_url.rstrip("/") + "/api/chat"
+            payload: dict[str, Any] = {
+                "model": config.model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "stream": False,
+            }
+            headers: dict[str, str] = {}
+            if config.api_key:
+                headers["Authorization"] = f"Bearer {config.api_key}"
+        else:
+            url = config.base_url.rstrip("/") + "/chat/completions"
+            payload = {
+                "model": config.model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "temperature": 0.1,
+                "stream": False,
+            }
+            headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
+        async with httpx.AsyncClient(timeout=config.timeout_seconds) as client:
+            try:
+                response = await client.post(url, json=payload, headers=headers)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise LLMEndpointError(exc.response.status_code, self._http_error_message(exc)) from exc
+            except httpx.TimeoutException as exc:
+                raise LLMEndpointError(0, "模型端点连接超时，请检查地址或网络。") from exc
+            except httpx.RequestError as exc:
+                raise LLMEndpointError(0, "模型端点无法连接，请检查地址和服务状态。") from exc
+            body = response.json()
+        if config.provider == "ollama":
+            content = ((body.get("message") or {}).get("content") or "").strip()
+        else:
+            content = ((((body.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+        if not content:
+            raise RuntimeError("llm_empty_response")
+        return content
+
+    async def stream_complete(self, *, system: str, user: str | list[dict[str, Any]]) -> AsyncIterator[str]:
+        """Yield text deltas from an OpenAI-compatible or Ollama SSE stream."""
+
+        config = self.config()
+        if not config.enabled or config.provider == "none":
+            raise RuntimeError("llm_disabled")
+        if not config.base_url or not config.model:
+            raise RuntimeError("llm_endpoint_incomplete")
+        if config.provider == "ollama":
+            url = config.base_url.rstrip("/") + "/api/chat"
+            payload: dict[str, Any] = {
+                "model": config.model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "stream": True,
+            }
+            headers: dict[str, str] = {}
+        else:
+            url = config.base_url.rstrip("/") + "/chat/completions"
+            payload = {
+                "model": config.model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "temperature": 0.1,
+                "stream": True,
+            }
+            headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
+        async with httpx.AsyncClient(timeout=config.timeout_seconds) as client:
+            try:
+                async with client.stream("POST", url, json=payload, headers=headers) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if not data or data == "[DONE]":
+                            continue
+                        try:
+                            body = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        if config.provider == "ollama":
+                            delta = ((body.get("message") or {}).get("content") or "")
+                        else:
+                            choices = body.get("choices") or []
+                            delta = (((choices[0] if choices else {}).get("delta") or {}).get("content") or "")
+                        if delta:
+                            yield str(delta)
+            except httpx.HTTPStatusError as exc:
+                raise LLMEndpointError(exc.response.status_code, self._http_error_message(exc)) from exc
+            except httpx.TimeoutException as exc:
+                raise LLMEndpointError(0, "模型端点连接超时，请检查地址或网络。") from exc
+            except httpx.RequestError as exc:
+                raise LLMEndpointError(0, "模型端点无法连接，请检查地址和服务状态。") from exc
+
+    @staticmethod
+    def _http_error_message(error: httpx.HTTPStatusError) -> str:
+        """Translate common provider errors without exposing response headers or secrets."""
+
+        status = error.response.status_code
+        detail = ""
+        try:
+            body = error.response.json()
+            if isinstance(body, dict):
+                error_body = body.get("error") if isinstance(body.get("error"), dict) else body
+                detail = str(error_body.get("message") or error_body.get("detail") or "")
+        except ValueError:
+            detail = ""
+        if status in {401, 403}:
+            return f"模型端点返回 {status}：API 密钥无效、已过期或没有该模型的访问权限。{detail[:180]}"
+        if status == 404:
+            return "模型端点返回 404：请检查服务地址是否包含正确的 API 路径。"
+        if status == 429:
+            return "模型端点返回 429：请求过于频繁或额度不足。"
+        if status >= 500:
+            return f"模型端点返回 {status}：服务暂时不可用。"
+        return f"模型端点返回 {status}：{detail[:180] or '请求未被接受。'}"
+
+
+def decision_prompt(
+    message: str,
+    evidence: list[dict[str, Any]],
+    conversation: dict[str, Any],
+    reply_count: int = 1,
+    image_data_urls: list[str] | None = None,
+) -> tuple[str, str | list[dict[str, Any]]]:
+    """Build a compact grounded prompt; callers keep evidence IDs locally."""
+
+    system = (
+        "你是电商售后客服决策助手。只依据给出的知识证据和会话事实回答。"
+        "只输出可以直接发给客户的中文纯文本。不要输出标题、Markdown、代码块、注解、处理要点、"
+        "人工确认说明或‘回复草稿’字样。知识中的条件句只能作为条件，不能当成已经发生的事实。"
+        "不要编造订单状态、物流节点、金额、承诺或已执行动作；缺少事实时向客户询问必要信息，"
+        "不要说‘已经安排’‘马上安排’‘已经联系’等未被事实证明的动作，改成‘核实后安排’；"
+        "订单号由系统内部关联，绝不向客户索取或提示订单号；除非知识明确要求，不要索取手机号等额外隐私信息。"
+        + (f"请生成 {reply_count} 个表达不同但事实一致的版本，每个版本前用 [版本1]、[版本2] 标记。" if reply_count > 1 else "")
+        + ("图片已经作为上下文提供，但它可能是聊天截图而不是商品细节图。先判断图片类型并读取其中的客户诉求；只有截图中没有清晰商品细节、且确实无法判断问题时，才请客户补充商品细节照片，不要索要聊天截图本身。" if image_data_urls else "")
+        + "回复要短、口语化、像真实客服在聊天，不要写‘购物体验’‘为了准确核实情况’‘我们收到了’‘这个问题我们认’‘面子工程’等内部或书面套话，不要把客户重新推回取证流程。若知识模板中出现XX元而事实没有提供金额，必须保留XX元占位，不要改写成‘相应补偿’。当图片或文字只描述做工、表面不精细且没有显示结构性损坏时，优先沿用‘实在是很不好意思亲亲，出厂的时候确实没有做好，是我们的问题。您放心，这个不影响使用的’这类人工口吻。"
+    )
+    context = json.dumps(
+        {"客户消息": message, "会话事实": conversation, "知识证据": evidence, "回复数量": reply_count}, ensure_ascii=False
+    )
+    if image_data_urls:
+        user: str | list[dict[str, Any]] = [{"type": "text", "text": context}]
+        user.extend({"type": "image_url", "image_url": {"url": url}} for url in image_data_urls)
+    else:
+        user = context
+    return system, user
