@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cs-agent.local/schemas/v1/platform_event.schema.json",
+  "title": "CS Agent Platform Event v1",
+  "type": "object",
+  "required": ["schema_version", "event_id", "message_type", "producer", "producer_instance", "occurred_at", "sent_at", "sequence", "idempotency_key", "payload"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "event_id": {"type": "string", "minLength": 1},
+    "message_type": {"enum": ["platform.message.created", "platform.customer.updated", "platform.order.updated", "platform.logistics.updated", "platform.attachment.created"]},
+    "producer": {"type": "string", "minLength": 1},
+    "producer_instance": {"type": "string", "minLength": 1},
+    "trace_id": {"type": ["string", "null"]},
+    "causation_id": {"type": ["string", "null"]},
+    "occurred_at": {"type": "string", "format": "date-time"},
+    "sent_at": {"type": "string", "format": "date-time"},
+    "sequence": {"type": "integer", "minimum": 0},
+    "idempotency_key": {"type": "string", "minLength": 1},
+    "payload": {
+      "type": "object",
+      "required": ["platform", "shop_id"],
+      "properties": {
+        "platform": {"type": "string", "minLength": 1},
+        "shop_id": {"type": "string", "minLength": 1},
+        "account_id": {"type": "string"},
+        "conversation_id": {"type": "string"},
+        "actor": {
+          "type": "object",
+          "properties": {"type": {"type": "string"}, "id": {"type": "string"}}
+        },
+        "message": {
+          "type": "object",
+          "properties": {
+            "source_message_id": {"type": "string"},
+            "type": {"type": "string"},
+            "text": {"type": "string"},
+            "attachments": {"type": "array", "items": {"type": "object"}}
+          }
+        },
+        "source": {"type": "object"}
+      }
+    }
+  }
+}

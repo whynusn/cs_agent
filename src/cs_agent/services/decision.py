@@ -12,6 +12,7 @@ from pathlib import Path
 from cs_agent.core.logging import log_event
 from cs_agent.schemas import DecisionRequest, DecisionResponse, KnowledgeUnit, OperatorSignal
 from cs_agent.services.llm import LLMService, decision_prompt
+from cs_agent.services.llm_gateway import LLMGateway
 from cs_agent.services.retrieval import retrieve
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -202,7 +203,7 @@ class DecisionService:
     ) -> DecisionResponse:
         """Build a deterministic, evidence-linked recommendation."""
 
-        units = self.store.list_knowledge(tenant_id=request.tenant_id)
+        units = self.store.list_knowledge(status="published")
         candidates = retrieve(request.message, units, limit=5)
         if on_stage:
             await on_stage("已读取内部上下文")
@@ -319,14 +320,16 @@ class DecisionService:
                     )
                     if on_stage:
                         await on_stage("开始生成客服可读草稿")
+                    gateway = LLMGateway(self.store)
                     if on_token:
-                        async for delta in LLMService(self.store).stream_complete(system=system, user=user):
+                        async for delta in gateway.stream_with_legacy_fallback(system=system, user=user):
                             streamed_text += delta
                             await on_token(delta)
                         reply_drafts = _split_replies(streamed_text, request.reply_count)
                         reply_draft = reply_drafts[0] if reply_drafts else None
                     else:
-                        reply_drafts = _split_replies(await LLMService(self.store).complete(system=system, user=user), request.reply_count)
+                        text = await gateway.complete_with_legacy_fallback(system=system, user=user)
+                        reply_drafts = _split_replies(text, request.reply_count)
                         reply_draft = reply_drafts[0] if reply_drafts else None
                     generation_status = "llm_grounded"
                     model_name = llm_config.model

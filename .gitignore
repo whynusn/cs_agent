@@ -13,3 +13,14 @@ frontend/dist/
 frontend/data/
 *.tsbuildinfo
 .DS_Store
+
+# Large third-party reverse-engineering/lab dependencies are not product source.
+collector_lab/upstream/
+
+# Windows build outputs
+windows_overlay/bin/
+windows_overlay/obj/
+windows_overlay/publish/
+collector_lab/native/*.dll
+collector_lab/native/*.exe
+collector_lab/native/*.pdb

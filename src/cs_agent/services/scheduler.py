@@ -1,0 +1,201 @@
+"""Per-session decision batching with quiet windows and stale-revision guards."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from cs_agent.core.logging import log_event
+from cs_agent.schemas import DecisionRequest
+from cs_agent.services.decision import DecisionService
+from cs_agent.services.overlay import OverlayHub
+from cs_agent.storage.sqlite import SQLiteStore
+
+LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class PendingDecision:
+    """One scheduled decision attempt for a session revision."""
+
+    session_id: str
+    revision: int
+    first_enqueued_at: float
+    task: asyncio.Task[None]
+
+
+class DecisionScheduler:
+    """Merge bursts of platform events before invoking decision generation."""
+
+    def __init__(
+        self,
+        store: SQLiteStore,
+        *,
+        decision_service: DecisionService | None = None,
+        hub: OverlayHub | None = None,
+        quiet_window_ms: int = 1200,
+        max_wait_ms: int = 4000,
+        max_concurrent_sessions: int = 4,
+        decision_timeout_ms: int = 20000,
+        policy_version: str = "v1",
+    ) -> None:
+        self.store = store
+        self.decision_service = decision_service or DecisionService(store)
+        self.hub = hub
+        self.quiet_window_ms = quiet_window_ms
+        self.max_wait_ms = max_wait_ms
+        self.max_concurrent_sessions = max_concurrent_sessions
+        self.decision_timeout_ms = decision_timeout_ms
+        self.policy_version = policy_version
+        self._pending: dict[str, PendingDecision] = {}
+        self._semaphore = asyncio.Semaphore(max_concurrent_sessions)
+
+    async def submit(self, session_id: str, revision: int | None = None) -> asyncio.Task[None]:
+        """Schedule or reschedule a decision, preserving the max-wait deadline."""
+
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ValueError("session not found")
+        target_revision = int(revision or session["revision"])
+        existing = self._pending.get(session_id)
+        first_enqueued_at = existing.first_enqueued_at if existing else time.monotonic()
+        if existing and not existing.task.done():
+            existing.task.cancel()
+        elapsed = time.monotonic() - first_enqueued_at
+        quiet_seconds = self.quiet_window_ms / 1000
+        max_wait_seconds = self.max_wait_ms / 1000
+        delay = max(0.0, min(quiet_seconds, max_wait_seconds - elapsed))
+        task = asyncio.create_task(
+            self._run(session_id, target_revision, delay),
+            name=f"decision-{session_id}-{target_revision}",
+        )
+        self._pending[session_id] = PendingDecision(
+            session_id=session_id,
+            revision=target_revision,
+            first_enqueued_at=first_enqueued_at,
+            task=task,
+        )
+        return task
+
+    async def run_now(self, session_id: str) -> None:
+        """Bypass the quiet window; useful for tests and operator retries."""
+
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ValueError("session not found")
+        await self._make_decision(session_id, int(session["revision"]))
+
+    async def _run(self, session_id: str, revision: int, delay: float) -> None:
+        try:
+            if delay:
+                await asyncio.sleep(delay)
+            async with self._semaphore:
+                current = self.store.get_session(session_id)
+                if current is None or int(current["revision"]) != revision:
+                    log_event(
+                        LOGGER,
+                        logging.INFO,
+                        "decision.scheduler.stale_revision_discarded",
+                        session_id=session_id,
+                        scheduled_revision=revision,
+                    )
+                    return
+                await self._make_decision(session_id, revision)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - scheduler must survive one bad session
+            log_event(
+                LOGGER,
+                logging.WARNING,
+                "decision.scheduler.failed",
+                session_id=session_id,
+                error_type=type(exc).__name__,
+            )
+
+    async def _make_decision(self, session_id: str, revision: int) -> dict[str, Any] | None:
+        session = self.store.get_session(session_id)
+        if session is None:
+            return None
+        existing = [
+            decision for decision in self.store.list_decisions(session_id)
+            if int(decision["input_revision"]) == revision and decision["policy_version"] == self.policy_version
+        ]
+        if existing:
+            return existing[0]
+        messages = self.store.list_session_messages(session_id)
+        customer_messages = [item for item in messages if item.get("actor_type") == "customer"]
+        latest = customer_messages[-1] if customer_messages else (messages[-1] if messages else None)
+        conversation_id = str(session["conversation_id"])
+        conversation = self.store.get_conversation(conversation_id) or {}
+        attachments = []
+        if latest:
+            for item in latest.get("attachments") or []:
+                if isinstance(item, dict) and item.get("attachment_id"):
+                    attachments.append(str(item["attachment_id"]))
+        request = DecisionRequest(
+            tenant_id="default",
+            platform=str(session["platform"]),
+            shop_id=str(session["shop_id"]),
+            conversation_id=conversation_id,
+            message=str((latest or {}).get("text") or "请根据会话上下文生成客服处理建议。"),
+            order_ids=[str(item) for item in conversation.get("order_ids", [])],
+            product_ids=[str(item) for item in conversation.get("product_ids", [])],
+            attachment_ids=attachments,
+            reply_count=1,
+        )
+        try:
+            result = await asyncio.wait_for(
+                self.decision_service.decide(request), timeout=self.decision_timeout_ms / 1000
+            )
+        except TimeoutError:
+            log_event(
+                LOGGER,
+                logging.WARNING,
+                "decision.scheduler.timeout",
+                session_id=session_id,
+                timeout_ms=self.decision_timeout_ms,
+            )
+            return None
+        payload = result.model_dump()
+        payload["context_revision"] = revision
+        saved = self.store.save_decision(
+            session_id=session_id,
+            input_revision=revision,
+            policy_version=self.policy_version,
+            result=payload,
+        )
+        if saved is None or self.hub is None:
+            return saved
+        now = datetime.now(UTC)
+        push_payload = {
+            "type": "decision",
+            "session_id": session_id,
+            "session_key": str(session["session_key"]),
+            "decision_id": str(saved["decision_id"]),
+            "sequence": revision,
+            "expires_at": (now + timedelta(seconds=30)).isoformat(),
+            "replace_key": f"{session_id}:{revision}",
+            "decision": payload,
+        }
+        push = self.store.save_overlay_push(
+            session_id=session_id,
+            session_key=str(session["session_key"]),
+            decision_id=str(saved["decision_id"]),
+            payload=push_payload,
+            expires_at=push_payload["expires_at"],
+        )
+        await self.hub.publish(push["payload"])
+        log_event(
+            LOGGER,
+            logging.INFO,
+            "decision.push.created",
+            session_id=session_id,
+            decision_id=str(saved["decision_id"]),
+            push_id=str(push["push_id"]),
+            sequence=revision,
+        )
+        return saved

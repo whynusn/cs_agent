@@ -1,4 +1,4 @@
-export type Page = 'overview' | 'knowledge' | 'decision' | 'logs' | 'settings'
+export type Page = 'overview' | 'sessions' | 'collectors' | 'approvals' | 'knowledge' | 'decision' | 'logs' | 'settings'
 
 export interface KnowledgeUnit {
   knowledge_id: string
@@ -73,4 +73,62 @@ export interface LogRecord {
 export interface LogResponse {
   items: LogRecord[]
   count: number
+}
+
+export interface SessionSummary {
+  session_id: string
+  session_key: string
+  platform: string
+  shop_id: string
+  account_id: string
+  conversation_id: string
+  state: string
+  revision: number
+  first_seen_at: string
+  last_seen_at: string
+}
+
+export interface SessionMessage {
+  event_id: string
+  session_id: string
+  source_message_id: string | null
+  occurred_at: string
+  actor_type: string
+  actor_id: string | null
+  message_type: string
+  text: string | null
+  attachments: { attachment_id?: string; url?: string; mime_type?: string }[]
+}
+
+export interface CollectorStatus {
+  collector_id: string
+  shop_id?: string
+  last_seen_at?: string
+  version?: string
+  queue_length?: number
+  memory_status?: string
+  uia_status?: string
+  max_pending_events?: number
+  outbox_files?: number
+  outbox_bytes?: number
+  status?: 'online' | 'stale' | 'offline'
+}
+
+export interface DeadLetter {
+  event_id: string
+  error_code: string
+  error_message: string
+  failed_at: string
+  replay_attempts: number
+}
+
+export interface KnowledgeProposal {
+  proposal_id: string
+  operation: 'create' | 'update' | 'archive'
+  status: 'proposed' | 'approved' | 'rejected'
+  base_knowledge_id?: string | null
+  proposed_payload: KnowledgeUnit & { applied_knowledge_id?: string }
+  reason?: string
+  created_at: string
+  decided_at?: string | null
 }

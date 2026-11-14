@@ -28,6 +28,7 @@ class PlatformEventService:
                 event_id=event.event_id,
                 platform=event.platform,
                 conversation_id=event.conversation_id,
+                collector_id=event.collector_id,
             )
             return PlatformEventResponse(
                 accepted=True,
@@ -44,6 +45,7 @@ class PlatformEventService:
             event_id=event.event_id,
             platform=event.platform,
             conversation_id=event.conversation_id,
+            collector_id=event.collector_id,
             context_revision=revision,
             association_status=association_status,
             attachment_count=len(event.attachments),

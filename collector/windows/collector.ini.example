@@ -1,0 +1,51 @@
+[server]
+url = http://127.0.0.1:8765
+# 生产环境建议设置为强随机值，并同时在后端配置 CS_AGENT_COLLECTOR_TOKEN。
+token =
+timeout_ms = 8000
+heartbeat_interval_ms = 30000
+retry_delay_ms = 2000
+
+[outbox]
+# 内存等待队列上限；达到后暂停内存扫描，等待发送线程消化。
+max_pending_events = 5000
+# 活跃 outbox 文件数和字节数上限；超限后最旧事件移动到 outbox/overflow。
+max_files = 20000
+max_bytes = 268435456
+
+[collector]
+id =
+shop_id = 2223047093745
+operator_account =
+platform = taobao
+
+[memory]
+enabled = true
+process_names = AliWorkbench,AliWorkbenchHelper,windmillworker,Qianniu,qianniu
+signature_text =
+json_parser_enabled = true
+fast_interval_ms = 250
+slow_interval_ms = 5000
+full_interval_ms = 15000
+fast_hold_ms = 30000
+max_chunk_bytes = 8388608
+max_hot_window_bytes = 4194304
+max_events_per_full_scan = 2000
+max_seen_events = 100000
+debug_dump_empty = false
+
+[uia]
+enabled = true
+poll_interval_ms = 1000
+max_nodes = 240
+
+[file]
+enabled = false
+paths =
+
+[udp]
+enabled = false
+port = 0
+
+[log]
+directory = logs

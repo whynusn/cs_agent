@@ -1,0 +1,231 @@
+"""Multi-endpoint LLM routing with health, fallback, and call auditing."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from cs_agent.core.logging import log_event
+from cs_agent.storage.sqlite import SQLiteStore
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _chunks(text: str, size: int = 12):
+    for index in range(0, len(text), size):
+        yield text[index : index + size]
+
+
+class NoLLMEndpointAvailable(RuntimeError):
+    """Raised when no healthy endpoint matches the requested capability."""
+
+
+@dataclass(slots=True)
+class CircuitState:
+    failures: int = 0
+    opened_at: float | None = None
+
+
+class LLMGateway:
+    """Route model requests across prioritized OpenAI-compatible/Ollama endpoints."""
+
+    def __init__(
+        self,
+        store: SQLiteStore,
+        *,
+        circuit_threshold: int = 3,
+        circuit_open_seconds: float = 30.0,
+    ) -> None:
+        self.store = store
+        self.circuit_threshold = circuit_threshold
+        self.circuit_open_seconds = circuit_open_seconds
+        self._circuits: dict[str, CircuitState] = defaultdict(CircuitState)
+
+    def health(self) -> list[dict[str, Any]]:
+        """Return routing health for every configured endpoint."""
+
+        now = time.monotonic()
+        items: list[dict[str, Any]] = []
+        for endpoint in self.store.list_llm_endpoints():
+            state = self._circuits.get(endpoint["endpoint_id"], CircuitState())
+            open_until = state.opened_at + self.circuit_open_seconds if state.opened_at else 0
+            current = "open" if state.opened_at and now < open_until else "closed"
+            items.append(
+                {
+                    "endpoint_id": endpoint["endpoint_id"],
+                    "name": endpoint["name"],
+                    "priority": endpoint["priority"],
+                    "enabled": endpoint["enabled"],
+                    "capabilities": endpoint["capabilities"],
+                    "state": current,
+                    "failures": state.failures,
+                }
+            )
+        return items
+
+    async def complete(
+        self,
+        *,
+        system: str,
+        user: str | list[dict[str, Any]],
+        capability: str = "decision",
+        purpose: str = "decision",
+    ) -> str:
+        """Complete a prompt through the first healthy, capability-matched endpoint."""
+
+        endpoints = [
+            endpoint for endpoint in self.store.list_llm_endpoints(enabled_only=True)
+            if capability in (endpoint.get("capabilities") or [])
+        ]
+        endpoints.sort(key=lambda item: (int(item.get("priority", 100)), str(item["endpoint_id"])))
+        now = time.monotonic()
+        candidates: list[dict[str, Any]] = []
+        for endpoint in endpoints:
+            state = self._circuits[endpoint["endpoint_id"]]
+            open_until = state.opened_at + self.circuit_open_seconds if state.opened_at else 0
+            if state.opened_at and now < open_until:
+                continue
+            candidates.append(endpoint)
+        if not candidates:
+            raise NoLLMEndpointAvailable("no_llm_endpoint_available")
+
+        last_error: Exception | None = None
+        for endpoint in candidates:
+            started = time.perf_counter()
+            try:
+                content = await self._call(endpoint, system=system, user=user)
+                self._record_success(endpoint["endpoint_id"])
+                self.store.record_llm_call(
+                    endpoint_id=endpoint["endpoint_id"],
+                    purpose=purpose,
+                    status="ok",
+                    latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                    response_chars=len(content),
+                )
+                return content
+            except Exception as exc:  # noqa: BLE001 - try the next endpoint
+                last_error = exc
+                self._record_failure(endpoint["endpoint_id"])
+                self.store.record_llm_call(
+                    endpoint_id=endpoint["endpoint_id"],
+                    purpose=purpose,
+                    status="failed",
+                    latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                    error_code=type(exc).__name__,
+                )
+                log_event(
+                    LOGGER,
+                    logging.WARNING,
+                    "llm.gateway.endpoint_failed",
+                    endpoint_id=endpoint["endpoint_id"],
+                    error_type=type(exc).__name__,
+                )
+        raise NoLLMEndpointAvailable(f"all_llm_endpoints_failed:{type(last_error).__name__ if last_error else 'unknown'}")
+
+    def run_complete_sync(
+        self,
+        *,
+        system: str,
+        user: str | list[dict[str, Any]],
+        capability: str = "decision",
+        purpose: str = "decision",
+    ) -> str:
+        """Synchronous helper for scripts and tests."""
+
+        return asyncio.run(self.complete(system=system, user=user, capability=capability, purpose=purpose))
+
+    async def complete_with_legacy_fallback(
+        self,
+        *,
+        system: str,
+        user: str | list[dict[str, Any]],
+        capability: str = "decision",
+        purpose: str = "decision",
+    ) -> str:
+        """Use configured multi-endpoints first, then the single legacy endpoint."""
+
+        from cs_agent.services.llm import LLMService
+
+        if self.store.list_llm_endpoints(enabled_only=True):
+            try:
+                return await self.complete(system=system, user=user, capability=capability, purpose=purpose)
+            except NoLLMEndpointAvailable:
+                pass
+        return await LLMService(self.store).complete(system=system, user=user)
+
+    async def stream_with_legacy_fallback(
+        self,
+        *,
+        system: str,
+        user: str | list[dict[str, Any]],
+        capability: str = "decision",
+        purpose: str = "decision",
+    ):
+        """Stream via multi-endpoints when available, otherwise via legacy adapter."""
+
+        from cs_agent.services.llm import LLMService
+
+        if self.store.list_llm_endpoints(enabled_only=True):
+            try:
+                text = await self.complete(system=system, user=user, capability=capability, purpose=purpose)
+                for chunk in _chunks(text):
+                    yield chunk
+                return
+            except NoLLMEndpointAvailable:
+                pass
+        async for delta in LLMService(self.store).stream_complete(system=system, user=user):
+            yield delta
+
+    async def _call(
+        self, endpoint: dict[str, Any], *, system: str, user: str | list[dict[str, Any]]
+    ) -> str:
+        provider = str(endpoint["provider"])
+        base_url = str(endpoint["base_url"]).rstrip("/")
+        model = str(endpoint["model"])
+        api_key = os.getenv(str(endpoint.get("api_key_env") or ""), "") if endpoint.get("api_key_env") else ""
+        if provider == "ollama":
+            url = base_url + "/api/chat"
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "stream": False,
+            }
+            headers: dict[str, str] = {}
+        else:
+            url = base_url + "/chat/completions"
+            payload = {
+                "model": model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "temperature": 0.1,
+                "stream": False,
+            }
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        timeout_ms = int(endpoint.get("timeout_ms", 8000))
+        async with httpx.AsyncClient(timeout=max(timeout_ms, 1) / 1000) as client:
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
+            body = response.json()
+        if provider == "ollama":
+            content = ((body.get("message") or {}).get("content") or "").strip()
+        else:
+            choices = body.get("choices") or []
+            content = (((choices[0] if choices else {}).get("message") or {}).get("content") or "").strip()
+        if not content:
+            raise RuntimeError("llm_empty_response")
+        return content
+
+    def _record_success(self, endpoint_id: str) -> None:
+        self._circuits[endpoint_id] = CircuitState()
+
+    def _record_failure(self, endpoint_id: str) -> None:
+        state = self._circuits[endpoint_id]
+        state.failures += 1
+        if state.failures >= self.circuit_threshold and state.opened_at is None:
+            state.opened_at = time.monotonic()

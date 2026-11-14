@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cs-agent.local/schemas/v1/event_batch_response.schema.json",
+  "title": "CS Agent Event Batch Response v1",
+  "type": "object",
+  "required": ["batch_id", "accepted", "duplicates", "rejected", "server_time"],
+  "properties": {
+    "batch_id": {"type": "string"},
+    "accepted": {"type": "array", "items": {"type": "string"}},
+    "duplicates": {"type": "array", "items": {"type": "string"}},
+    "rejected": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["event_id", "code", "message"],
+        "properties": {
+          "event_id": {"type": "string"},
+          "code": {"type": "string"},
+          "message": {"type": "string"}
+        }
+      }
+    },
+    "retry_after_ms": {"type": ["integer", "null"], "minimum": 0},
+    "server_time": {"type": "string", "format": "date-time"}
+  }
+}

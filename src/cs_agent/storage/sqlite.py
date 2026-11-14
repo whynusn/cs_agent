@@ -17,15 +17,43 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
 class SQLiteStore:
     """Thread-safe SQLite store with JSON payloads and simple indexed fields."""
 
     def __init__(self, database_path: Path) -> None:
         self._lock = RLock()
-        self._connection = sqlite3.connect(database_path, check_same_thread=False)
+        self._connection = sqlite3.connect(database_path, check_same_thread=False, timeout=5)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection.execute("PRAGMA busy_timeout=5000")
+        self._connection.execute("PRAGMA foreign_keys=ON")
         self._create_schema()
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Expose the connection for integration tests and maintenance scripts."""
+
+        return self._connection
+
+    @property
+    def ingestion(self):
+        """Lazy standard-protocol ingestion facade bound to this store."""
+
+        from cs_agent.services.ingestion import IngestionService
+
+        return IngestionService(self)
+
+    @property
+    def session_service(self):
+        """Lazy canonical session facade bound to this store."""
+
+        from cs_agent.services.sessions import SessionService
+
+        return SessionService(self)
 
     def _create_schema(self) -> None:
         with self._lock, self._connection:
@@ -48,6 +76,36 @@ class SQLiteStore:
                     setting_value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS llm_endpoints (
+                    endpoint_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    capabilities_json TEXT NOT NULL DEFAULT '[]',
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    max_concurrency INTEGER NOT NULL DEFAULT 1,
+                    timeout_ms INTEGER NOT NULL DEFAULT 8000,
+                    privacy_class TEXT NOT NULL DEFAULT 'local',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    api_key_env TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_llm_endpoints_enabled_priority
+                    ON llm_endpoints (enabled, priority);
+
+                CREATE TABLE IF NOT EXISTS llm_calls (
+                    call_id TEXT PRIMARY KEY,
+                    endpoint_id TEXT,
+                    purpose TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    latency_ms REAL NOT NULL DEFAULT 0,
+                    response_chars INTEGER NOT NULL DEFAULT 0,
+                    error_code TEXT,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS platform_events (
                     event_id TEXT PRIMARY KEY,
                     platform TEXT NOT NULL,
@@ -56,24 +114,184 @@ class SQLiteStore:
                     occurred_at TEXT NOT NULL,
                     payload TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_events_conversation
-                    ON platform_events (conversation_id, occurred_at);
 
                 CREATE TABLE IF NOT EXISTS conversations (
                     conversation_id TEXT PRIMARY KEY,
                     revision INTEGER NOT NULL,
                     payload TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS collectors (
+                    collector_id TEXT PRIMARY KEY,
+                    shop_id TEXT,
+                    last_seen_at TEXT,
+                    payload TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE TABLE IF NOT EXISTS knowledge_proposals (
+                    proposal_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    base_knowledge_id TEXT,
+                    proposed_payload TEXT NOT NULL,
+                    reason TEXT,
+                    evidence_event_ids TEXT NOT NULL DEFAULT '[]',
+                    expected_version INTEGER,
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT,
+                    decided_by TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status
+                    ON knowledge_proposals (status, created_at);
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    session_key TEXT NOT NULL UNIQUE,
+                    platform TEXT NOT NULL,
+                    shop_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    payload TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_sessions_business_identity
+                    ON sessions (platform, shop_id, account_id, conversation_id);
+                CREATE INDEX IF NOT EXISTS idx_sessions_last_seen
+                    ON sessions (last_seen_at DESC);
+
+                CREATE TABLE IF NOT EXISTS session_messages (
+                    event_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    source_message_id TEXT,
+                    occurred_at TEXT NOT NULL,
+                    actor_type TEXT,
+                    actor_id TEXT,
+                    message_type TEXT,
+                    text TEXT,
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    payload TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_session_messages_session_time
+                    ON session_messages (session_id, occurred_at);
+                CREATE INDEX IF NOT EXISTS idx_session_messages_source
+                    ON session_messages (session_id, source_message_id);
+
+                CREATE TABLE IF NOT EXISTS event_processing (
+                    event_id TEXT NOT NULL,
+                    handler TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (event_id, handler)
+                );
+
+                CREATE TABLE IF NOT EXISTS event_dead_letters (
+                    event_id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    error_code TEXT NOT NULL,
+                    error_message TEXT NOT NULL,
+                    failed_at TEXT NOT NULL,
+                    replay_attempts INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    audit_id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    object_type TEXT NOT NULL,
+                    object_id TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    input_revision INTEGER NOT NULL,
+                    policy_version TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_decision_input
+                    ON decisions (session_id, input_revision, policy_version);
+
+                CREATE TABLE IF NOT EXISTS overlay_pushes (
+                    push_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    decision_id TEXT,
+                    sequence INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    expires_at TEXT,
+                    created_at TEXT NOT NULL,
+                    acknowledged_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_overlay_pushes_session_seq
+                    ON overlay_pushes (session_id, sequence);
+
+                CREATE TABLE IF NOT EXISTS overlay_actions (
+                    action_id TEXT PRIMARY KEY,
+                    push_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    before_hash TEXT,
+                    after_hash TEXT,
+                    payload TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
-            columns = {row[1] for row in self._connection.execute("PRAGMA table_info(knowledge_units)").fetchall()}
-            if "source_key" not in columns:
-                self._connection.execute("ALTER TABLE knowledge_units ADD COLUMN source_key TEXT")
-            self._connection.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_tenant_source "
-                "ON knowledge_units (tenant_id, source_key) WHERE source_key IS NOT NULL"
-            )
+            self._migrate_platform_events()
+            self._migrate_knowledge_units()
             self._backfill_knowledge_keys()
+
+    def _migrate_platform_events(self) -> None:
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(platform_events)").fetchall()}
+        additions = {
+            "schema_version": "TEXT",
+            "message_type": "TEXT",
+            "producer": "TEXT",
+            "producer_instance": "TEXT",
+            "trace_id": "TEXT",
+            "sequence": "INTEGER",
+            "idempotency_key": "TEXT",
+            "dedup_key": "TEXT",
+            "account_id": "TEXT",
+            "session_id": "TEXT",
+            "session_key": "TEXT",
+            "received_at": "TEXT",
+            "processed_at": "TEXT",
+            "status": "TEXT",
+        }
+        for column, kind in additions.items():
+            if column not in columns:
+                self._connection.execute(f"ALTER TABLE platform_events ADD COLUMN {column} {kind}")
+        self._connection.execute("UPDATE platform_events SET status = 'done' WHERE status IS NULL")
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_session_time ON platform_events (session_id, occurred_at)"
+        )
+        self._connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_platform_events_dedup_key "
+            "ON platform_events (dedup_key) WHERE dedup_key IS NOT NULL"
+        )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_platform_events_status ON platform_events (status)"
+        )
+
+    def _migrate_knowledge_units(self) -> None:
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(knowledge_units)").fetchall()}
+        if "source_key" not in columns:
+            self._connection.execute("ALTER TABLE knowledge_units ADD COLUMN source_key TEXT")
+        self._connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_tenant_source "
+            "ON knowledge_units (tenant_id, source_key) WHERE source_key IS NOT NULL"
+        )
 
     def _backfill_knowledge_keys(self) -> None:
         """Assign deterministic keys to legacy imports and remove exact duplicates."""
@@ -199,6 +417,108 @@ class SQLiteStore:
                 (key, value),
             )
 
+    def save_llm_endpoint(self, endpoint: dict[str, Any]) -> dict[str, Any]:
+        """Insert or update a multi-endpoint LLM routing entry."""
+
+        from datetime import UTC, datetime
+
+        now = datetime.now(UTC).isoformat()
+        endpoint = {**endpoint, "created_at": endpoint.get("created_at") or now, "updated_at": now}
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT OR REPLACE INTO llm_endpoints (
+                    endpoint_id, name, provider, base_url, model, capabilities_json,
+                    priority, max_concurrency, timeout_ms, privacy_class, enabled,
+                    api_key_env, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    endpoint["endpoint_id"],
+                    endpoint["name"],
+                    endpoint["provider"],
+                    endpoint["base_url"],
+                    endpoint["model"],
+                    json.dumps(endpoint.get("capabilities", []), ensure_ascii=False),
+                    int(endpoint.get("priority", 100)),
+                    int(endpoint.get("max_concurrency", 1)),
+                    int(endpoint.get("timeout_ms", 8000)),
+                    endpoint.get("privacy_class", "local"),
+                    1 if endpoint.get("enabled", True) else 0,
+                    endpoint.get("api_key_env"),
+                    endpoint["created_at"],
+                    endpoint["updated_at"],
+                ),
+            )
+        return self.get_llm_endpoint(endpoint["endpoint_id"]) or endpoint
+
+    def get_llm_endpoint(self, endpoint_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM llm_endpoints WHERE endpoint_id = ?", (endpoint_id,)
+            ).fetchone()
+        return self._llm_endpoint_dict(row) if row else None
+
+    def list_llm_endpoints(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        query = "SELECT * FROM llm_endpoints"
+        if enabled_only:
+            query += " WHERE enabled = 1"
+        query += " ORDER BY priority, endpoint_id"
+        with self._lock:
+            rows = self._connection.execute(query).fetchall()
+        return [self._llm_endpoint_dict(row) for row in rows]
+
+    def delete_llm_endpoint(self, endpoint_id: str) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute("DELETE FROM llm_endpoints WHERE endpoint_id = ?", (endpoint_id,))
+        return cursor.rowcount == 1
+
+    @staticmethod
+    def _llm_endpoint_dict(row: sqlite3.Row) -> dict[str, Any]:
+        item = _row_dict(row) or {}
+        item["enabled"] = bool(item.get("enabled"))
+        item["capabilities"] = json.loads(item.get("capabilities_json") or "[]")
+        return item
+
+    def record_llm_call(
+        self,
+        *,
+        endpoint_id: str | None,
+        purpose: str,
+        status: str,
+        latency_ms: float,
+        response_chars: int = 0,
+        error_code: str | None = None,
+    ) -> None:
+        from datetime import UTC, datetime
+        from uuid import uuid4
+
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO llm_calls (
+                    call_id, endpoint_id, purpose, status, latency_ms, response_chars, error_code, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"call_{uuid4().hex}",
+                    endpoint_id,
+                    purpose,
+                    status,
+                    latency_ms,
+                    response_chars,
+                    error_code,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+
+    def list_llm_calls(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM llm_calls ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
     def get_knowledge(self, knowledge_id: str) -> KnowledgeUnit | None:
         """Get a knowledge unit by stable ID."""
 
@@ -208,8 +528,86 @@ class SQLiteStore:
             ).fetchone()
         return KnowledgeUnit.model_validate_json(row["payload"]) if row else None
 
+    def save_knowledge_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
+        """Persist one knowledge proposal."""
+
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO knowledge_proposals (
+                    proposal_id, tenant_id, operation, status, base_knowledge_id,
+                    proposed_payload, reason, evidence_event_ids, expected_version,
+                    created_at, decided_at, decided_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proposal["proposal_id"],
+                    proposal["tenant_id"],
+                    proposal["operation"],
+                    proposal["status"],
+                    proposal.get("base_knowledge_id"),
+                    json.dumps(proposal["proposed_payload"], ensure_ascii=False),
+                    proposal.get("reason", ""),
+                    json.dumps(proposal.get("evidence_event_ids", []), ensure_ascii=False),
+                    proposal.get("expected_version"),
+                    proposal["created_at"],
+                    proposal.get("decided_at"),
+                    proposal.get("decided_by"),
+                ),
+            )
+        return proposal
+
+    def get_knowledge_proposal(self, proposal_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM knowledge_proposals WHERE proposal_id = ?", (proposal_id,)
+            ).fetchone()
+        return _row_dict(row)
+
+    def list_knowledge_proposals(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        query = "SELECT * FROM knowledge_proposals"
+        params: list[Any] = []
+        if status:
+            query += " WHERE status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._connection.execute(query, params).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def update_knowledge_proposal_status(
+        self,
+        proposal_id: str,
+        status: str,
+        *,
+        decided_by: str,
+        applied_knowledge_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE knowledge_proposals
+                SET status = ?, decided_at = ?, decided_by = ?
+                WHERE proposal_id = ?
+                """,
+                (status, _utc_now().isoformat(), decided_by, proposal_id),
+            )
+        proposal = self.get_knowledge_proposal(proposal_id)
+        if proposal and applied_knowledge_id:
+            # Keep the review result linked in the proposed object for the console.
+            payload = json.loads(proposal["proposed_payload"])
+            payload["applied_knowledge_id"] = applied_knowledge_id
+            with self._lock, self._connection:
+                self._connection.execute(
+                    "UPDATE knowledge_proposals SET proposed_payload = ? WHERE proposal_id = ?",
+                    (json.dumps(payload, ensure_ascii=False), proposal_id),
+                )
+            proposal = self.get_knowledge_proposal(proposal_id)
+        return proposal
+
     def save_event(self, event: PlatformEvent) -> bool:
-        """Save an event and return whether it was newly inserted."""
+        """Save a legacy event and return whether it was newly inserted."""
 
         with self._lock, self._connection:
             cursor = self._connection.execute(
@@ -229,8 +627,522 @@ class SQLiteStore:
             )
         return cursor.rowcount == 1
 
+    def save_standard_event(
+        self,
+        envelope: dict[str, Any],
+        *,
+        dedup_key: str | None,
+        account_id: str | None,
+        occurred_at: str,
+    ) -> tuple[bool, str | None]:
+        """Save a v1 event and return (inserted, existing_event_id)."""
+
+        event_id = str(envelope["event_id"])
+        payload = envelope.get("payload") or {}
+        with self._lock:
+            existing = self._connection.execute(
+                "SELECT event_id FROM platform_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if existing:
+                return False, str(existing["event_id"])
+            if dedup_key:
+                existing = self._connection.execute(
+                    "SELECT event_id FROM platform_events WHERE dedup_key = ?", (dedup_key,)
+                ).fetchone()
+                if existing:
+                    return False, str(existing["event_id"])
+            now = _utc_now().isoformat()
+            self._connection.execute(
+                """
+                INSERT INTO platform_events (
+                    event_id, platform, shop_id, conversation_id, occurred_at, payload,
+                    schema_version, message_type, producer, producer_instance, trace_id,
+                    sequence, idempotency_key, dedup_key, account_id, received_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                """,
+                (
+                    event_id,
+                    str(payload.get("platform") or ""),
+                    str(payload.get("shop_id") or ""),
+                    str(payload.get("conversation_id") or ""),
+                    occurred_at,
+                    json.dumps(envelope, ensure_ascii=False),
+                    str(envelope.get("schema_version") or "1.0"),
+                    str(envelope.get("message_type") or ""),
+                    str(envelope.get("producer") or ""),
+                    str(envelope.get("producer_instance") or ""),
+                    str(envelope.get("trace_id") or ""),
+                    int(envelope.get("sequence") or 0),
+                    str(envelope.get("idempotency_key") or ""),
+                    dedup_key,
+                    account_id,
+                    now,
+                ),
+            )
+            self._connection.commit()
+            return True, None
+
+    def get_event_row(self, event_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM platform_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+        return _row_dict(row)
+
+    def get_event_status(self, event_id: str) -> str | None:
+        row = self.get_event_row(event_id)
+        return str(row["status"]) if row else None
+
+    def set_event_status(self, event_id: str, status: str, error: str | None = None) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE platform_events
+                SET status = ?, processed_at = CASE WHEN ? = 'done' THEN ? ELSE processed_at END
+                WHERE event_id = ?
+                """,
+                (status, status, _utc_now().isoformat(), event_id),
+            )
+            if error is not None:
+                self._connection.execute(
+                    """
+                    INSERT INTO event_processing (event_id, handler, status, attempts, last_error, updated_at)
+                    VALUES (?, 'standard_v1', ?, 1, ?, ?)
+                    ON CONFLICT(event_id, handler) DO UPDATE SET
+                        status = excluded.status,
+                        attempts = event_processing.attempts + 1,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at
+                    """,
+                    (event_id, status, error, _utc_now().isoformat()),
+                )
+
+    def bind_event_session(self, event_id: str, session_id: str, session_key: str) -> None:
+        """Bind a stored event to its resolved canonical session."""
+
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE platform_events SET session_id = ?, session_key = ? WHERE event_id = ?",
+                (session_id, session_key, event_id),
+            )
+
+    def save_dead_letter(
+        self, event_id: str, payload: dict[str, Any], error_code: str, error_message: str
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO event_dead_letters (event_id, payload, error_code, error_message, failed_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    payload = excluded.payload,
+                    error_code = excluded.error_code,
+                    error_message = excluded.error_message,
+                    failed_at = excluded.failed_at
+                """,
+                (
+                    event_id,
+                    json.dumps(payload, ensure_ascii=False),
+                    error_code,
+                    error_message,
+                    _utc_now().isoformat(),
+                ),
+            )
+
+    def list_dead_letters(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM event_dead_letters ORDER BY failed_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def get_dead_letter(self, event_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM event_dead_letters WHERE event_id = ?", (event_id,)
+            ).fetchone()
+        return _row_dict(row)
+
+    def delete_dead_letter(self, event_id: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("DELETE FROM event_dead_letters WHERE event_id = ?", (event_id,))
+
+    def increment_dead_letter_replay(self, event_id: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE event_dead_letters SET replay_attempts = replay_attempts + 1 WHERE event_id = ?",
+                (event_id,),
+            )
+
+    def create_session(
+        self,
+        *,
+        session_id: str,
+        session_key: str,
+        platform: str,
+        shop_id: str,
+        account_id: str,
+        conversation_id: str,
+        state: str,
+        payload: dict[str, Any],
+    ) -> None:
+        now = _utc_now().isoformat()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, session_key, platform, shop_id, account_id, conversation_id,
+                    state, revision, first_seen_at, last_seen_at, payload
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    session_key,
+                    platform,
+                    shop_id,
+                    account_id,
+                    conversation_id,
+                    state,
+                    now,
+                    now,
+                    json.dumps(payload, ensure_ascii=False),
+                ),
+            )
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        return _row_dict(row)
+
+    def get_session_by_key(self, session_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute("SELECT * FROM sessions WHERE session_key = ?", (session_key,)).fetchone()
+        return _row_dict(row)
+
+    def get_session_by_identity(
+        self, platform: str, shop_id: str, account_id: str, conversation_id: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT * FROM sessions
+                WHERE platform = ? AND shop_id = ? AND account_id = ? AND conversation_id = ?
+                """,
+                (platform, shop_id, account_id, conversation_id),
+            ).fetchone()
+        return _row_dict(row)
+
+    def find_sessions(
+        self, platform: str, shop_id: str, *, conversation_id: str | None = None, account_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM sessions WHERE platform = ? AND shop_id = ?"
+        params: list[Any] = [platform, shop_id]
+        if conversation_id is not None:
+            query += " AND conversation_id = ?"
+            params.append(conversation_id)
+        if account_id is not None:
+            query += " AND account_id = ?"
+            params.append(account_id)
+        query += " ORDER BY last_seen_at DESC LIMIT 20"
+        with self._lock:
+            rows = self._connection.execute(query, params).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def list_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM sessions ORDER BY last_seen_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def touch_session(self, session_id: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE sessions SET last_seen_at = ? WHERE session_id = ?",
+                (_utc_now().isoformat(), session_id),
+            )
+
+    def update_session_state(self, session_id: str, state: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("UPDATE sessions SET state = ? WHERE session_id = ?", (state, session_id))
+
+    def bump_session_revision(self, session_id: str, occurred_at: str | None = None) -> int:
+        now = occurred_at or _utc_now().isoformat()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE sessions
+                SET revision = revision + 1,
+                    last_seen_at = MAX(COALESCE(last_seen_at, ?), ?)
+                WHERE session_id = ?
+                """,
+                (now, now, session_id),
+            )
+            row = self._connection.execute(
+                "SELECT revision FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return int(row["revision"]) if row else 0
+
+    def add_session_message(
+        self,
+        *,
+        session_id: str,
+        event_id: str,
+        source_message_id: str | None,
+        occurred_at: str,
+        actor_type: str | None,
+        actor_id: str | None,
+        message_type: str,
+        text: str | None,
+        attachments: list[dict[str, Any]],
+        payload: dict[str, Any],
+    ) -> bool:
+        with self._lock, self._connection:
+            existing = self._connection.execute(
+                "SELECT 1 FROM session_messages WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if existing:
+                return False
+            self._connection.execute(
+                """
+                INSERT INTO session_messages (
+                    event_id, session_id, source_message_id, occurred_at, actor_type, actor_id,
+                    message_type, text, attachments_json, payload, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    session_id,
+                    source_message_id,
+                    occurred_at,
+                    actor_type,
+                    actor_id,
+                    message_type,
+                    text,
+                    json.dumps(attachments, ensure_ascii=False),
+                    json.dumps(payload, ensure_ascii=False),
+                    _utc_now().isoformat(),
+                ),
+            )
+            self._connection.execute(
+                """
+                UPDATE sessions
+                SET revision = revision + 1,
+                    last_seen_at = MAX(COALESCE(last_seen_at, ?), ?)
+                WHERE session_id = ?
+                """,
+                (occurred_at, occurred_at, session_id),
+            )
+            return True
+
+    def list_session_messages(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM session_messages
+                WHERE session_id = ?
+                ORDER BY occurred_at, event_id
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = _row_dict(row) or {}
+            item["attachments"] = json.loads(item.get("attachments_json") or "[]")
+            items.append(item)
+        return items
+
+    def move_session_messages(self, source_session_id: str, target_session_id: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE session_messages SET session_id = ? WHERE session_id = ?",
+                (target_session_id, source_session_id),
+            )
+            self._connection.execute(
+                "UPDATE sessions SET revision = (SELECT COUNT(*) FROM session_messages WHERE session_id = ?) "
+                "WHERE session_id = ?",
+                (target_session_id, target_session_id),
+            )
+
+    def delete_session(self, session_id: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+
+    def add_audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        object_type: str,
+        object_id: str,
+        details: dict[str, Any],
+    ) -> None:
+        from uuid import uuid4
+
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO audit_logs (audit_id, actor, action, object_type, object_id, details, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"audit_{uuid4().hex}",
+                    actor,
+                    action,
+                    object_type,
+                    object_id,
+                    json.dumps(details, ensure_ascii=False),
+                    _utc_now().isoformat(),
+                ),
+            )
+
+    def save_decision(
+        self, *, session_id: str, input_revision: int, policy_version: str, result: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Persist one idempotent decision for a session revision."""
+
+        from uuid import uuid4
+
+        with self._lock:
+            existing = self._connection.execute(
+                """
+                SELECT * FROM decisions
+                WHERE session_id = ? AND input_revision = ? AND policy_version = ?
+                """,
+                (session_id, input_revision, policy_version),
+            ).fetchone()
+            if existing:
+                return _row_dict(existing)
+        decision_id = f"dec_{uuid4().hex}"
+        created_at = _utc_now().isoformat()
+        try:
+            with self._lock, self._connection:
+                self._connection.execute(
+                    """
+                    INSERT INTO decisions (decision_id, session_id, input_revision, policy_version, status, result, created_at)
+                    VALUES (?, ?, ?, ?, 'completed', ?, ?)
+                    """,
+                    (
+                        decision_id,
+                        session_id,
+                        input_revision,
+                        policy_version,
+                        json.dumps(result, ensure_ascii=False),
+                        created_at,
+                    ),
+                )
+        except sqlite3.IntegrityError:
+            with self._lock:
+                existing = self._connection.execute(
+                    """
+                    SELECT * FROM decisions
+                    WHERE session_id = ? AND input_revision = ? AND policy_version = ?
+                    """,
+                    (session_id, input_revision, policy_version),
+                ).fetchone()
+            return _row_dict(existing)
+        return {
+            "decision_id": decision_id,
+            "session_id": session_id,
+            "input_revision": input_revision,
+            "policy_version": policy_version,
+            "status": "completed",
+            "result": json.dumps(result, ensure_ascii=False),
+            "created_at": created_at,
+        }
+
+    def list_decisions(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM decisions WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def save_overlay_push(
+        self,
+        *,
+        session_id: str,
+        session_key: str,
+        decision_id: str | None,
+        payload: dict[str, Any],
+        expires_at: str | None,
+    ) -> dict[str, Any]:
+        """Persist a push for live delivery and later replay."""
+
+        from uuid import uuid4
+
+        push_id = f"push_{uuid4().hex}"
+        created_at = _utc_now().isoformat()
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT COUNT(*) AS count FROM overlay_pushes WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            sequence = int(row["count"]) + 1
+            self._connection.execute(
+                """
+                INSERT INTO overlay_pushes (
+                    push_id, session_id, session_key, decision_id, sequence, payload, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    push_id,
+                    session_id,
+                    session_key,
+                    decision_id,
+                    sequence,
+                    json.dumps(payload, ensure_ascii=False),
+                    expires_at,
+                    created_at,
+                ),
+            )
+        return {
+            "push_id": push_id,
+            "session_id": session_id,
+            "session_key": session_key,
+            "decision_id": decision_id,
+            "sequence": sequence,
+            "payload": payload,
+            "expires_at": expires_at,
+            "created_at": created_at,
+            "acknowledged_at": None,
+        }
+
+    def list_overlay_pushes(
+        self, session_key: str | None = None, after_sequence: int = 0, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM overlay_pushes WHERE sequence > ?"
+        params: list[Any] = [after_sequence]
+        if session_key:
+            query += " AND session_key = ?"
+            params.append(session_key)
+        query += " ORDER BY sequence LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._connection.execute(query, params).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def acknowledge_overlay_push(self, push_id: str, action: str | None = None) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                "UPDATE overlay_pushes SET acknowledged_at = ? WHERE push_id = ? AND acknowledged_at IS NULL",
+                (_utc_now().isoformat(), push_id),
+            )
+            if action:
+                from uuid import uuid4
+
+                self._connection.execute(
+                    """
+                    INSERT INTO overlay_actions (action_id, push_id, action, payload, created_at)
+                    VALUES (?, ?, ?, '{}', ?)
+                    """,
+                    (f"act_{uuid4().hex}", push_id, action, _utc_now().isoformat()),
+                )
+        return cursor.rowcount == 1
+
     def update_conversation(self, event: PlatformEvent) -> tuple[int, str]:
-        """Update conversation state and return revision and association status."""
+        """Update legacy conversation state and return revision and association status."""
 
         with self._lock:
             row = self._connection.execute(
@@ -246,6 +1158,8 @@ class SQLiteStore:
                 "conversation_id": event.conversation_id,
                 "platform": event.platform,
                 "shop_id": event.shop_id,
+                "collector_id": event.collector_id or previous.get("collector_id"),
+                "operator_account": event.operator_account or previous.get("operator_account"),
                 "buyer_id": event.buyer_id or previous.get("buyer_id"),
                 "customer_profile": event.payload.get("customer_profile") or previous.get("customer_profile", {}),
                 "order_ids": order_ids,
@@ -265,8 +1179,6 @@ class SQLiteStore:
         return revision, association_status
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
-        """Return the latest normalized conversation state."""
-
         with self._lock:
             row = self._connection.execute(
                 "SELECT payload FROM conversations WHERE conversation_id = ?", (conversation_id,)

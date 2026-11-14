@@ -1,9 +1,11 @@
 """Application entry point."""
 
 import logging
+import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -13,6 +15,8 @@ from cs_agent.api.routes import router
 from cs_agent.core.config import load_settings
 from cs_agent.core.logging import configure_logging
 from cs_agent.services.knowledge import seed_reply_style_knowledge
+from cs_agent.services.overlay import OverlayHub
+from cs_agent.services.scheduler import DecisionScheduler
 from cs_agent.storage.sqlite import SQLiteStore
 
 settings = load_settings()
@@ -26,6 +30,9 @@ class Runtime:
     store: SQLiteStore
     profile_root: Path
     log_file: Path
+    collector_heartbeats: dict[str, dict[str, Any]] = field(default_factory=dict)
+    overlay_hub: OverlayHub = field(default_factory=OverlayHub)
+    decision_scheduler: DecisionScheduler | None = None
 
 
 runtime = Runtime(
@@ -33,8 +40,19 @@ runtime = Runtime(
     profile_root=settings.browser_profile_root,
     log_file=settings.log_directory / "cs-agent.jsonl",
 )
+runtime.decision_scheduler = DecisionScheduler(
+    runtime.store,
+    hub=runtime.overlay_hub,
+    quiet_window_ms=int(os.getenv("CS_AGENT_DECISION_QUIET_WINDOW_MS", "1200")),
+    max_wait_ms=int(os.getenv("CS_AGENT_DECISION_MAX_WAIT_MS", "4000")),
+    max_concurrent_sessions=int(os.getenv("CS_AGENT_DECISION_MAX_CONCURRENT", "4")),
+    decision_timeout_ms=int(os.getenv("CS_AGENT_DECISION_TIMEOUT_MS", "20000")),
+)
 seed_reply_style_knowledge(runtime.store)
 app = FastAPI(title="CS Agent", version="0.1.0")
+app.state.store = runtime.store
+app.state.overlay_hub = runtime.overlay_hub
+app.state.decision_scheduler = runtime.decision_scheduler
 
 
 @app.get("/v1/debug/async-tasks")

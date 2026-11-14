@@ -123,6 +123,8 @@ class PlatformEvent(BaseModel):
         "attachment",
     ]
     occurred_at: datetime
+    collector_id: str | None = None
+    operator_account: str | None = None
     buyer_id: str | None = None
     order_ids: list[str] = Field(default_factory=list)
     order_item_ids: list[str] = Field(default_factory=list)
@@ -140,6 +142,121 @@ class PlatformEventResponse(BaseModel):
     conversation_id: str
     context_revision: int
     association_status: Literal["confirmed", "ambiguous", "missing"]
+    event_id: str | None = None
+    session_id: str | None = None
+    session_key: str | None = None
+    session_state: str | None = None
+
+
+class EventBatchRequest(BaseModel):
+    """A collector batch using the v1 standard event protocol."""
+
+    batch_id: str | None = None
+    events: list[dict[str, Any]] = Field(min_length=1, max_length=500)
+
+
+class EventBatchResponse(BaseModel):
+    """Per-event acknowledgement; partial success is explicit."""
+
+    batch_id: str
+    accepted: list[str] = Field(default_factory=list)
+    duplicates: list[str] = Field(default_factory=list)
+    rejected: list[dict[str, Any]] = Field(default_factory=list)
+    retry_after_ms: int | None = None
+    server_time: datetime
+
+
+class SessionResolveRequest(BaseModel):
+    """Canonical session identity supplied by a collector or companion."""
+
+    platform: str
+    shop_id: str
+    account_id: str | None = None
+    conversation_id: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionResolveResponse(BaseModel):
+    """Result of canonical session resolution."""
+
+    matched: bool
+    state: Literal[
+        "active", "waiting_customer", "waiting_agent", "escalated",
+        "closed", "provisional", "ambiguous", "stale",
+    ]
+    session_id: str | None = None
+    session_key: str | None = None
+    confidence: float = 0.0
+    match_reason: list[str] = Field(default_factory=list)
+    candidates: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class KnowledgeProposalRequest(BaseModel):
+    """Create or update a knowledge item through reviewable proposal."""
+
+    operation: Literal["create", "update", "archive"]
+    kind: Literal[
+        "fact", "policy", "rule", "procedure", "state_machine", "template",
+        "style_guide", "prohibition", "parameter", "example_case", "glossary", "unknown",
+    ] = "unknown"
+    title: str = Field(min_length=1)
+    trigger: str = ""
+    content: str = Field(min_length=1)
+    notes: str = ""
+    conditions: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    variables: list[str] = Field(default_factory=list)
+    risk_flags: list[str] = Field(default_factory=list)
+    status: Literal["draft", "proposed", "published", "archived"] = "draft"
+    base_knowledge_id: str | None = None
+    expected_version: int | None = None
+    reason: str = ""
+    evidence_event_ids: list[str] = Field(default_factory=list)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeProposalResponse(BaseModel):
+    """One reviewable knowledge proposal."""
+
+    proposal_id: str
+    tenant_id: str
+    operation: str
+    status: Literal["proposed", "approved", "rejected"]
+    base_knowledge_id: str | None = None
+    proposed_payload: dict[str, Any]
+    reason: str = ""
+    evidence_event_ids: list[str] = Field(default_factory=list)
+    expected_version: int | None = None
+    created_at: datetime
+    decided_at: datetime | None = None
+    decided_by: str | None = None
+    applied_knowledge_id: str | None = None
+
+
+class KnowledgeProposalListResponse(BaseModel):
+    """Proposal list for the review console."""
+
+    items: list[KnowledgeProposalResponse]
+    total: int
+
+
+class CollectorHeartbeat(BaseModel):
+    """Health and identity metadata reported by a local collector."""
+
+    collector_id: str
+    shop_id: str
+    operator_account: str | None = None
+    version: str | None = None
+    pid: int | None = None
+    hostname: str | None = None
+    queue_length: int = 0
+    memory_status: str | None = None
+    uia_status: str | None = None
+    max_pending_events: int | None = None
+    outbox_files: int | None = None
+    outbox_bytes: int | None = None
+    metrics: dict[str, object] | None = None
+    occurred_at: datetime | None = None
 
 
 class DecisionRequest(BaseModel):

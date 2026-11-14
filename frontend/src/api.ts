@@ -1,4 +1,4 @@
-import type { DecisionResponse, KnowledgeListResponse, LLMConfig, LogResponse } from './types'
+import type { CollectorStatus, DeadLetter, DecisionResponse, KnowledgeListResponse, KnowledgeProposal, LLMConfig, LogResponse, SessionMessage, SessionSummary } from './types'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -125,4 +125,17 @@ export const api = {
     stream: boolean
   }) => request<LLMConfig>('/v1/llm/config', { method: 'PUT', body: JSON.stringify(payload) }),
   llmTest: () => request<{ ok: boolean; message: string; preview?: string }>('/v1/llm/test', { method: 'POST' }),
+  sessions: () => request<{ items: SessionSummary[]; total: number }>('/v1/sessions?limit=100'),
+  sessionMessages: (sessionId: string) =>
+    request<{ items: SessionMessage[]; total: number; session: SessionSummary }>(`/v1/sessions/${sessionId}/messages?limit=100`),
+  collectors: () => request<{ items: CollectorStatus[]; total: number }>('/v1/platform/collectors'),
+  deadLetters: () => request<{ items: DeadLetter[]; total: number }>('/v1/platform/dead-letters'),
+  replayDeadLetter: (eventId: string) =>
+    request<{ event_id: string; replayed: boolean }>(`/v1/platform/dead-letters/${eventId}/replay`, { method: 'POST' }),
+  proposals: (status?: string) =>
+    request<{ items: KnowledgeProposal[]; total: number }>(`/v1/knowledge/proposals${status ? `?status=${status}` : ''}`),
+  decideProposal: (proposalId: string, decision: 'approve' | 'reject') =>
+    request<KnowledgeProposal>(`/v1/knowledge/proposals/${proposalId}/${decision}`, { method: 'POST' }),
+  approveImportedKnowledge: (knowledgeId: string) =>
+    request<KnowledgeListResponse>(`/v1/knowledge/${knowledgeId}/approve`, { method: 'POST' }),
 }

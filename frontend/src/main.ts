@@ -1,7 +1,7 @@
 import './styles.css'
 
 import { api } from './api'
-import type { DecisionResponse, KnowledgeUnit, LLMConfig, LogRecord, Page } from './types'
+import type { CollectorStatus, DeadLetter, DecisionResponse, KnowledgeProposal, KnowledgeUnit, LLMConfig, LogRecord, Page, SessionMessage, SessionSummary } from './types'
 
 const state: {
   page: Page
@@ -31,6 +31,12 @@ const state: {
   feedback: { status: 'idle' | 'submitting' | 'success' | 'error'; message: string } | null
   llm: LLMConfig | null
   attachments: { id: string; name: string; preview: string }[]
+  sessions: SessionSummary[]
+  selectedSession: SessionSummary | null
+  sessionMessages: SessionMessage[]
+  collectors: CollectorStatus[]
+  deadLetters: DeadLetter[]
+  proposals: KnowledgeProposal[]
 } = {
   page: 'overview',
   apiReady: false,
@@ -46,6 +52,12 @@ const state: {
   feedback: null,
   llm: null,
   attachments: [],
+  sessions: [],
+  selectedSession: null,
+  sessionMessages: [],
+  collectors: [],
+  deadLetters: [],
+  proposals: [],
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')!
@@ -135,13 +147,18 @@ function setNotice(text: string, tone: 'success' | 'error' | 'info' = 'info'): v
 
 async function loadOverview(): Promise<void> {
   try {
-    const [health, knowledge, logs, llm] = await Promise.all([
+    const [health, knowledge, logs, llm, sessions, collectors, deadLetters, proposals] = await Promise.all([
       api.health(), api.knowledge(), api.logs(20), api.llmConfig(),
+      api.sessions(), api.collectors(), api.deadLetters(), api.proposals(),
     ])
     state.apiReady = health.status === 'ok'
     state.knowledge = knowledge.items
     state.logs = logs.items
     state.llm = llm
+    state.sessions = sessions.items
+    state.collectors = collectors.items
+    state.deadLetters = deadLetters.items
+    state.proposals = proposals.items
   } catch (error) {
     state.apiReady = false
     setNotice(error instanceof Error ? error.message : '后端连接失败', 'error')
@@ -149,7 +166,10 @@ async function loadOverview(): Promise<void> {
 }
 
 function pageTitle(): string {
-  return ({ overview: '系统总览', knowledge: '知识管理', decision: '决策调试', logs: '运行日志', settings: '模型设置' })[state.page]
+  return ({
+    overview: '系统总览', sessions: '会话接入', collectors: '采集器状态', approvals: '知识审批',
+    knowledge: '知识管理', decision: '决策调试', logs: '运行日志', settings: '模型设置',
+  })[state.page]
 }
 
 function navItem(page: Page, label: string, icon: string): string {
@@ -157,12 +177,15 @@ function navItem(page: Page, label: string, icon: string): string {
 }
 
 function shell(content: string): string {
-  return `<div class="shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">CS</div><div><strong>CS Agent</strong><span>决策辅助控制台</span></div></div><div class="nav-label">工作台</div><nav>${navItem('overview', '总览', '⌂')}${navItem('knowledge', '知识管理', '◇')}${navItem('decision', '决策调试', '✦')}${navItem('logs', '运行日志', '≡')}${navItem('settings', '模型设置', '⚙')}</nav><div class="sidebar-foot"><span class="status-dot ${state.apiReady ? 'on' : ''}"></span>${state.apiReady ? '核心服务在线' : '等待核心服务'}</div></aside><main class="main"><header class="topbar"><div><div class="eyebrow">本地控制台</div><h1>${pageTitle()}</h1></div><div class="top-actions"><span class="pill ${state.apiReady ? 'pill-green' : 'pill-red'}"><span class="status-dot ${state.apiReady ? 'on' : ''}"></span>${state.apiReady ? 'API 在线' : 'API 离线'}</span><button class="icon-button" data-refresh title="刷新">↻</button></div></header><section class="content">${content}</section></main></div>`
+  return `<div class="shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">CS</div><div><strong>CS Agent</strong><span>决策辅助控制台</span></div></div><div class="nav-label">工作台</div><nav>${navItem('overview', '总览', '⌂')}${navItem('sessions', '会话接入', '⇄')}${navItem('collectors', '采集器', '◉')}${navItem('approvals', '知识审批', '✓')}${navItem('knowledge', '知识管理', '◇')}${navItem('decision', '决策调试', '✦')}${navItem('logs', '运行日志', '≡')}${navItem('settings', '模型设置', '⚙')}</nav><div class="sidebar-foot"><span class="status-dot ${state.apiReady ? 'on' : ''}"></span>${state.apiReady ? '核心服务在线' : '等待核心服务'}</div></aside><main class="main"><header class="topbar"><div><div class="eyebrow">本地控制台</div><h1>${pageTitle()}</h1></div><div class="top-actions"><span class="pill ${state.apiReady ? 'pill-green' : 'pill-red'}"><span class="status-dot ${state.apiReady ? 'on' : ''}"></span>${state.apiReady ? 'API 在线' : 'API 离线'}</span><button class="icon-button" data-refresh title="刷新">↻</button></div></header><section class="content">${content}</section></main></div>`
 }
 
 function renderOverview(): string {
   const riskCount = state.knowledge.filter((item) => item.risk_flags.length > 0).length
-  return `<div class="hero"><div><span class="eyebrow">运行概览</span><h2>知识、事件与决策<br><em>收敛到一条链路</em></h2><p>千牛侧只保留已验证的读内存采集路线；采集器把消息事件推送到本地服务，控制台负责知识、决策和日志。</p></div><div class="hero-orbit"><div class="orbit-core">AI<br><small>运行时</small></div><i></i><b></b><span></span></div></div><div class="metrics"><div class="metric-card"><span>知识单元</span><strong>${state.knowledge.length}</strong><small>当前 SQLite 快照</small></div><div class="metric-card"><span>待复核知识</span><strong>${riskCount}</strong><small>包含风险或变量</small></div><div class="metric-card"><span>接入路线</span><strong>1</strong><small>千牛读内存采集器</small></div><div class="metric-card"><span>最近日志</span><strong>${state.logs.length}</strong><small>可追踪运行事件</small></div></div><div class="grid-two"><div class="panel"><div class="panel-head"><div><span class="eyebrow">快速开始</span><h3>从哪里开始</h3></div></div><div class="quick-grid"><button data-go="knowledge" class="quick-card"><span class="quick-icon amber">◇</span><strong>导入知识源</strong><small>上传 Excel，生成可复核知识单元</small></button><button data-go="decision" class="quick-card"><span class="quick-icon violet">✦</span><strong>调试决策</strong><small>输入客户问题，查看证据和提示</small></button><button data-go="logs" class="quick-card"><span class="quick-icon blue">≡</span><strong>查看事件</strong><small>检查采集器上报和决策日志</small></button></div></div><div class="panel"><div class="panel-head"><div><span class="eyebrow">最近活动</span><h3>最近活动</h3></div><button class="text-button" data-go="logs">查看全部 →</button></div>${renderLogRows(state.logs.slice(-5).reverse())}</div></div>`
+  const pendingApprovals = state.proposals.filter((item) => item.status === 'proposed').length
+  const onlineCollectors = state.collectors.filter((item) => item.status !== 'offline').length
+  const deadLetters = state.deadLetters.length
+  return `<div class="hero"><div><span class="eyebrow">运行概览</span><h2>知识、事件与决策<br><em>收敛到一条链路</em></h2><p>千牛侧只保留已验证的本地采集路线；采集器把消息事件推送到本地服务，控制台负责会话、知识、决策和日志。</p></div><div class="hero-orbit"><div class="orbit-core">AI<br><small>运行时</small></div><i></i><b></b><span></span></div></div><div class="metrics"><div class="metric-card"><span>标准会话</span><strong>${state.sessions.length}</strong><small>平台+店铺+客服+会话</small></div><div class="metric-card"><span>在线采集器</span><strong>${onlineCollectors}</strong><small>心跳与本地队列状态</small></div><div class="metric-card"><span>待审批知识</span><strong>${pendingApprovals}</strong><small>仅审批后进入决策</small></div><div class="metric-card"><span>死信事件</span><strong>${deadLetters}</strong><small>可隔离回放</small></div><div class="metric-card"><span>风险知识</span><strong>${riskCount}</strong><small>包含风险或变量</small></div></div><div class="grid-two"><div class="panel"><div class="panel-head"><div><span class="eyebrow">快速开始</span><h3>从哪里开始</h3></div></div><div class="quick-grid"><button data-go="sessions" class="quick-card"><span class="quick-icon blue">⇄</span><strong>查看会话</strong><small>检查标准事件和会话绑定</small></button><button data-go="approvals" class="quick-card"><span class="quick-icon amber">✓</span><strong>审批知识</strong><small>审批通过后进入检索</small></button><button data-go="decision" class="quick-card"><span class="quick-icon violet">✦</span><strong>调试决策</strong><small>输入客户问题，查看证据和提示</small></button></div></div><div class="panel"><div class="panel-head"><div><span class="eyebrow">最近活动</span><h3>最近活动</h3></div><button class="text-button" data-go="logs">查看全部 →</button></div>${renderLogRows(state.logs.slice(-5).reverse())}</div></div>`
 }
 
 const platformLabels: Record<string, string> = { taobao: '千牛 / 淘宝', qianniu: '千牛', manual: '手动输入' }
@@ -203,6 +226,41 @@ function renderKnowledgeItem(item: KnowledgeUnit): string {
 
 function renderKnowledge(): string {
   return `<div class="grid-two knowledge-layout"><div class="panel"><div class="panel-head"><div><span class="eyebrow">导入</span><h3>导入非规范知识源</h3></div></div><label class="dropzone" for="knowledge-file"><input id="knowledge-file" type="file" accept=".xlsx,.xls" /><span class="drop-icon">↑</span><strong>点击选择 Excel 文件</strong><small>保留原始行号，自动识别规则、话术、流程和禁止项</small></label><div class="divider"></div><div class="panel-head compact"><div><span class="eyebrow">自然语言编辑</span><h3>用自然语言更新知识</h3></div></div><textarea id="knowledge-instruction" class="textarea" rows="5" placeholder="例如：把少件场景改成先补发配件，补发运费由商家承担"></textarea><div class="form-row"><button class="button primary" data-knowledge-submit>生成变更预览</button><span class="muted">系统会先生成变更预览，不直接覆盖当前知识快照</span></div></div><div class="panel"><div class="panel-head"><div><span class="eyebrow">知识快照</span><h3>已导入知识 <span class="count-badge">${state.knowledge.length}</span></h3></div><button class="text-button" data-refresh-knowledge>刷新</button></div><div class="knowledge-list">${state.knowledge.length ? state.knowledge.slice().reverse().map(renderKnowledgeItem).join('') : '<div class="empty">还没有知识单元。先导入一份 Excel。</div>'}</div></div></div>`
+}
+
+function shortTime(value: string | undefined): string {
+  return escapeHtml((value ?? '').replace('T', ' ').slice(0, 19))
+}
+
+function sessionStateLabel(value: string): string {
+  return ({ active: '活跃', provisional: '临时', ambiguous: '待确认', stale: '过期', closed: '已关闭' } as Record<string, string>)[value] ?? value
+}
+
+function renderSessionCard(session: SessionSummary): string {
+  return `<article class="knowledge-item" data-session-id="${escapeHtml(session.session_id)}" role="button" tabindex="0"><div class="item-top"><span class="tag">${escapeHtml(session.platform)}</span><span class="tag">${escapeHtml(sessionStateLabel(session.state))}</span><span class="item-source">rev ${escapeHtml(session.revision)}</span></div><strong>${escapeHtml(session.conversation_id)}</strong><p>客服 ${escapeHtml(session.account_id || '未知')} · 店铺 ${escapeHtml(session.shop_id)}</p><div class="item-bottom"><span>${shortTime(session.last_seen_at)}</span><span>${escapeHtml(session.session_key.slice(0, 28))}…</span></div></article>`
+}
+
+function renderMessage(message: SessionMessage): string {
+  const isCustomer = message.actor_type === 'customer'
+  return `<div class="log-row"><time>${shortTime(message.occurred_at)}</time><span class="level ${isCustomer ? 'info' : 'warning'}">${isCustomer ? '客户' : escapeHtml(message.actor_type)}</span><strong>${escapeHtml(message.message_type)}</strong><span class="muted">${escapeHtml(message.text || `${message.attachments.length} 个附件`)}</span></div>`
+}
+
+function renderSessions(): string {
+  if (state.selectedSession) {
+    const session = state.selectedSession
+    return `<div class="panel logs-panel"><div class="panel-head"><div><span class="eyebrow">标准会话</span><h3>${escapeHtml(session.conversation_id)}</h3></div><button class="button ghost" data-back-sessions>返回列表</button></div><div class="settings-rules"><p>会话键：${escapeHtml(session.session_key)}</p><p>状态：${escapeHtml(sessionStateLabel(session.state))} · 版本 ${escapeHtml(session.revision)} · 最近更新 ${shortTime(session.last_seen_at)}</p></div><div class="log-table"><div class="log-head"><span>时间</span><span>角色</span><span>类型</span><span>内容</span></div>${state.sessionMessages.length ? state.sessionMessages.map(renderMessage).join('') : '<div class="empty">该会话暂无消息。</div>'}</div></div>`
+  }
+  return `<div class="panel logs-panel"><div class="panel-head"><div><span class="eyebrow">会话接入</span><h3>标准会话 <span class="count-badge">${state.sessions.length}</span></h3></div><button class="button ghost" data-refresh-sessions>刷新</button></div><div class="knowledge-list">${state.sessions.length ? state.sessions.map(renderSessionCard).join('') : '<div class="empty">还没有标准会话。可使用 tools/event_simulator.py 注入测试事件。</div>'}</div></div>`
+}
+
+function renderCollectors(): string {
+  return `<div class="grid-two"><div class="panel"><div class="panel-head"><div><span class="eyebrow">采集器</span><h3>心跳与队列 <span class="count-badge">${state.collectors.length}</span></h3></div><button class="button ghost" data-refresh-collectors>刷新</button></div><div class="knowledge-list">${state.collectors.length ? state.collectors.map((collector) => `<article class="knowledge-item"><div class="item-top"><span class="tag">${escapeHtml(collector.status || 'unknown')}</span><span class="item-source">${shortTime(collector.last_seen_at)}</span></div><strong>${escapeHtml(collector.collector_id)}</strong><p>店铺 ${escapeHtml(collector.shop_id || '未知')} · 版本 ${escapeHtml(collector.version || '-')}</p><div class="item-bottom"><span>队列 ${escapeHtml(collector.queue_length ?? '-')}</span><span>UIA ${escapeHtml(collector.uia_status || '-')}</span><span>内存 ${escapeHtml(collector.memory_status || '-')}</span></div></article>`).join('') : '<div class="empty">暂无采集器心跳。</div>'}</div></div><div class="panel"><div class="panel-head"><div><span class="eyebrow">可靠性</span><h3>死信队列 <span class="count-badge">${state.deadLetters.length}</span></h3></div><button class="button ghost" data-refresh-dead-letters>刷新</button></div><div class="knowledge-list">${state.deadLetters.length ? state.deadLetters.map((item) => `<article class="knowledge-item"><div class="item-top"><span class="tag risk">${escapeHtml(item.error_code)}</span><span class="item-source">重放 ${escapeHtml(item.replay_attempts)} 次</span></div><strong>${escapeHtml(item.event_id)}</strong><p>${escapeHtml(item.error_message)}</p><div class="item-bottom"><span>${shortTime(item.failed_at)}</span><button class="button ghost" data-replay-dead-letter="${escapeHtml(item.event_id)}">回放</button></div></article>`).join('') : '<div class="empty">没有死信事件。</div>'}</div></div></div>`
+}
+
+function renderApprovals(): string {
+  const pending = state.proposals.filter((item) => item.status === 'proposed')
+  const drafts = state.knowledge.filter((item) => item.status === 'draft')
+  return `<div class="grid-two"><div class="panel"><div class="panel-head"><div><span class="eyebrow">提案审批</span><h3>待处理 <span class="count-badge">${pending.length}</span></h3></div><button class="button ghost" data-refresh-proposals>刷新</button></div><div class="knowledge-list">${pending.length ? pending.map((proposal) => `<article class="knowledge-item"><div class="item-top"><span class="tag">${escapeHtml(proposal.operation)}</span><span class="tag risk">proposed</span><span class="item-source">${shortTime(proposal.created_at)}</span></div><strong>${escapeHtml(proposal.proposed_payload.title)}</strong><p>${escapeHtml(proposal.proposed_payload.content)}</p><div class="item-bottom"><span>${escapeHtml(proposal.reason || '无说明')}</span><span><button class="button primary" data-proposal-approve="${escapeHtml(proposal.proposal_id)}">通过</button> <button class="button ghost" data-proposal-reject="${escapeHtml(proposal.proposal_id)}">拒绝</button></span></div></article>`).join('') : '<div class="empty">没有待审批提案。</div>'}</div></div><div class="panel"><div class="panel-head"><div><span class="eyebrow">导入草稿</span><h3>待发布 <span class="count-badge">${drafts.length}</span></h3></div><button class="button ghost" data-refresh-knowledge>刷新</button></div><div class="knowledge-list">${drafts.length ? drafts.map((item) => `<article class="knowledge-item"><div class="item-top"><span class="tag">${escapeHtml(item.kind)}</span><span class="tag risk">draft</span></div><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.content.slice(0, 160))}</p><div class="item-bottom"><span>版本 ${escapeHtml(item.version)}</span><button class="button primary" data-knowledge-approve="${escapeHtml(item.knowledge_id)}">批准发布</button></div></article>`).join('') : '<div class="empty">没有待发布草稿。</div>'}</div></div></div>`
 }
 
 function renderDecisionResult(result: DecisionResponse): string {
@@ -282,6 +340,9 @@ function renderSettings(): string {
 
 function pageContent(): string {
   if (state.page === 'overview') return renderOverview()
+  if (state.page === 'sessions') return renderSessions()
+  if (state.page === 'collectors') return renderCollectors()
+  if (state.page === 'approvals') return renderApprovals()
   if (state.page === 'knowledge') return renderKnowledge()
   if (state.page === 'decision') return renderDecision()
   if (state.page === 'settings') return renderSettings()
@@ -408,6 +469,66 @@ function bindEvents(): void {
     try { await navigator.clipboard.writeText(draft); setNotice('回复草稿已复制。', 'success') } catch { setNotice('当前环境无法访问剪贴板，请手动复制。', 'info') }
   }))
   document.querySelector<HTMLButtonElement>('[data-refresh-knowledge]')?.addEventListener('click', async () => { state.knowledge = (await api.knowledge()).items; render() })
+  document.querySelector<HTMLButtonElement>('[data-refresh-sessions]')?.addEventListener('click', async () => { state.sessions = (await api.sessions()).items; render() })
+  document.querySelectorAll<HTMLElement>('[data-session-id]').forEach((card) => {
+    const open = async () => {
+      const sessionId = card.dataset.sessionId
+      if (!sessionId) return
+      const response = await api.sessionMessages(sessionId)
+      state.selectedSession = response.session
+      state.sessionMessages = response.items
+      render()
+    }
+    card.addEventListener('click', () => { void open() })
+    card.addEventListener('keydown', (event) => { if (event.key === 'Enter') void open() })
+  })
+  document.querySelector<HTMLButtonElement>('[data-back-sessions]')?.addEventListener('click', () => { state.selectedSession = null; state.sessionMessages = []; render() })
+  document.querySelector<HTMLButtonElement>('[data-refresh-collectors]')?.addEventListener('click', async () => {
+    const [collectors, deadLetters] = await Promise.all([api.collectors(), api.deadLetters()])
+    state.collectors = collectors.items
+    state.deadLetters = deadLetters.items
+    render()
+  })
+  document.querySelector<HTMLButtonElement>('[data-refresh-dead-letters]')?.addEventListener('click', async () => { state.deadLetters = (await api.deadLetters()).items; render() })
+  document.querySelectorAll<HTMLButtonElement>('[data-replay-dead-letter]').forEach((button) => button.addEventListener('click', async () => {
+    const eventId = button.dataset.replayDeadLetter
+    if (!eventId) return
+    try {
+      const result = await api.replayDeadLetter(eventId)
+      state.deadLetters = (await api.deadLetters()).items
+      setNotice(result.replayed ? '事件已回放成功。' : '事件仍处理失败，已保留在死信队列。', result.replayed ? 'success' : 'error')
+      render()
+    } catch (error) { setNotice(error instanceof Error ? error.message : '回放失败', 'error') }
+  }))
+  document.querySelector<HTMLButtonElement>('[data-refresh-proposals]')?.addEventListener('click', async () => {
+    const [proposals, knowledge] = await Promise.all([api.proposals(), api.knowledge()])
+    state.proposals = proposals.items
+    state.knowledge = knowledge.items
+    render()
+  })
+  document.querySelectorAll<HTMLButtonElement>('[data-proposal-approve], [data-proposal-reject]').forEach((button) => button.addEventListener('click', async () => {
+    const proposalId = button.dataset.proposalApprove ? `${button.dataset.proposalApprove}` : `${button.dataset.proposalReject}`
+    const decision = button.dataset.proposalApprove ? 'approve' : 'reject'
+    if (!proposalId) return
+    try {
+      await api.decideProposal(proposalId, decision)
+      const [proposals, knowledge] = await Promise.all([api.proposals(), api.knowledge()])
+      state.proposals = proposals.items
+      state.knowledge = knowledge.items
+      setNotice(decision === 'approve' ? '提案已通过并发布。' : '提案已拒绝。', 'success')
+      render()
+    } catch (error) { setNotice(error instanceof Error ? error.message : '提案处理失败', 'error') }
+  }))
+  document.querySelectorAll<HTMLButtonElement>('[data-knowledge-approve]').forEach((button) => button.addEventListener('click', async () => {
+    const knowledgeId = button.dataset.knowledgeApprove
+    if (!knowledgeId) return
+    try {
+      await api.approveImportedKnowledge(knowledgeId)
+      state.knowledge = (await api.knowledge()).items
+      setNotice('知识已批准发布。', 'success')
+      render()
+    } catch (error) { setNotice(error instanceof Error ? error.message : '知识审批失败', 'error') }
+  }))
   document.querySelector<HTMLButtonElement>('[data-refresh-logs]')?.addEventListener('click', async () => { state.logs = (await api.logs()).items; render() })
   document.querySelector<HTMLButtonElement>('[data-llm-save]')?.addEventListener('click', async () => {
     try {
