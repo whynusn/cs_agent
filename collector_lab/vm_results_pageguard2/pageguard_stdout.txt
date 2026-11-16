@@ -1,1 +1,0 @@
-pageguard_events=10 other_exceptions=1 pid=11588 base=0x1EB20000

@@ -171,14 +171,14 @@ own_logs=0
 ```bash
 uv run ruff check src/cs_agent/connectors/login.py src/cs_agent/connectors/qianniu_direct_ws.py src/cs_agent/schemas.py tests/test_login_ws_probe.py tests/test_qianniu_connector.py
 uv run pytest -q
-cd frontend && bun run build
+cd console && bun run build
 ```
 
 结果：
 
 ```text
 25 passed
-frontend build success
+console build success
 ```
 
 ## 5. 下一步方案
@@ -240,8 +240,8 @@ frontend build success
 - 直连适配器：`src/cs_agent/connectors/qianniu_direct_ws.py`
 - 登录入口与浏览器探针：`src/cs_agent/connectors/login.py`
 - 状态模型：`src/cs_agent/schemas.py`
-- 前端状态类型：`frontend/src/types.ts`
-- 前端诊断展示：`frontend/src/main.ts`
+- 前端状态类型：`console/src/types.ts`
+- 前端诊断展示：`console/src/main.ts`
 - 浏览器探针测试：`tests/test_login_ws_probe.py`
 - 直连协议测试：`tests/test_qianniu_connector.py`
 - 第三方来源与复用边界：`docs/third_party/qianniu-adapter-sources.md`

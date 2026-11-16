@@ -185,7 +185,7 @@ curl -X POST http://127.0.0.1:8765/v1/context/decision \
 Build the dependency-light vanilla TypeScript console:
 
 ```bash
-cd frontend
+cd console
 bun install
 bun run build
 cd ..
@@ -194,10 +194,10 @@ uv run uvicorn cs_agent.main:app --host 127.0.0.1 --port 8765
 
 Then open `http://127.0.0.1:8765/`.
 
-For frontend development:
+For console development:
 
 ```bash
-cd frontend
+cd console
 bun run dev
 ```
 

@@ -71,9 +71,9 @@ async def debug_async_tasks() -> dict:
         items.append({"name": task.get_name(), "stack": buffer.getvalue()[:1800]})
     return {"count": len(items), "tasks": items}
 app.include_router(router)
-frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
-if frontend_dist.is_dir():
-    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")
+console_dist = Path(__file__).resolve().parents[2] / "console" / "dist"
+if console_dist.is_dir():
+    app.mount("/", StaticFiles(directory=console_dist, html=True), name="console")
 
 
 @app.middleware("http")
