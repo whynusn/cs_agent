@@ -1,10 +1,11 @@
 //! Minimal localhost HTTP server for the native backend.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use csagent_proto::{EventBatchRequest, FocusResolveRequest};
+use csagent_proto::{now_rfc3339, EventBatchRequest, FocusResolveRequest};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tiny_http::{Header, Request, Response, Server};
@@ -12,7 +13,20 @@ use tiny_http::{Header, Request, Response, Server};
 use crate::config::AgentConfig;
 use crate::focus::FocusState;
 use crate::overlay::OverlayState;
+use crate::relay::RelayHandle;
 use crate::store::Store;
+
+/// Shared server state handed to every request worker.
+pub(crate) struct AppState {
+    config: AgentConfig,
+    store: Arc<Store>,
+    overlay_state: Arc<Mutex<OverlayState>>,
+    focus_state: Arc<FocusState>,
+    /// Last heartbeat per collector id (in-memory registry).
+    collectors: Mutex<HashMap<String, Value>>,
+    /// Relay handle for T4 event forwarding.
+    relay: RelayHandle,
+}
 
 /// Run the HTTP server until `shutdown` is set.
 pub fn serve(
@@ -20,17 +34,30 @@ pub fn serve(
     store: Arc<Store>,
     overlay_state: Arc<Mutex<OverlayState>>,
     focus_state: Arc<FocusState>,
+    relay: RelayHandle,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let address = format!("{}:{}", config.http_host, config.http_port);
     let server = Server::http(address.clone()).map_err(|error| error.to_string())?;
     let server = Arc::new(server);
-    let shared = Arc::new((config, store, overlay_state, focus_state));
+    let shared = Arc::new(AppState {
+        config,
+        store,
+        overlay_state,
+        focus_state,
+        collectors: Mutex::new(HashMap::new()),
+        relay,
+    });
 
-    sync_overlay_state(&shared.1, &shared.2, &shared.3, None);
+    sync_overlay_state(
+        &shared.store,
+        &shared.overlay_state,
+        &shared.focus_state,
+        None,
+    );
 
-    let mut workers = Vec::with_capacity(shared.0.worker_threads);
-    for _ in 0..shared.0.worker_threads {
+    let mut workers = Vec::with_capacity(shared.config.worker_threads);
+    for _ in 0..shared.config.worker_threads {
         let server = server.clone();
         let shared = shared.clone();
         let shutdown = shutdown.clone();
@@ -50,13 +77,6 @@ pub fn serve(
     Ok(())
 }
 
-type Shared = Arc<(
-    AgentConfig,
-    Arc<Store>,
-    Arc<Mutex<OverlayState>>,
-    Arc<FocusState>,
-)>;
-
 fn sync_overlay_state(
     store: &Store,
     overlay_state: &Arc<Mutex<OverlayState>>,
@@ -66,7 +86,7 @@ fn sync_overlay_state(
     crate::focus::render_focus(store, overlay_state, focus_state, focused_customer_text);
 }
 
-fn handle(mut request: Request, shared: &Shared) {
+fn handle(mut request: Request, shared: &Arc<AppState>) {
     let method = request.method().as_str().to_string();
     let raw_url = request.url().to_string();
     let (path, query) = split_url(&raw_url);
@@ -99,9 +119,16 @@ fn route(
     query: &str,
     headers: &[(String, String)],
     body: &str,
-    shared: &Shared,
+    shared: &AppState,
 ) -> Result<(u16, Value), HttpError> {
-    let (config, store, overlay_state, focus_state) = (&shared.0, &shared.1, &shared.2, &shared.3);
+    let AppState {
+        config,
+        store,
+        overlay_state,
+        focus_state,
+        collectors,
+        relay,
+    } = shared;
 
     match (method, path) {
         ("GET", "/healthz") | ("GET", "/health") => Ok((
@@ -134,6 +161,8 @@ fn route(
             let response = store
                 .ingest_batch(&request)
                 .map_err(|error| HttpError::internal(error.to_string()))?;
+            // T4: forward the accepted batch to the decision server.
+            relay.enqueue_events(&request);
             sync_overlay_state(
                 store,
                 overlay_state,
@@ -144,6 +173,50 @@ fn route(
                 200,
                 serde_json::to_value(response).unwrap_or_else(|_| json!({})),
             ))
+        }
+        ("POST", "/v1/platform/collectors/heartbeat") => {
+            require_header_token(headers, "x-collector-token", &config.collector_token)?;
+            let payload: Value = parse_json(body)?;
+            let collector_id = header_value(headers, "x-collector-id")
+                .map(str::to_string)
+                .or_else(|| {
+                    payload
+                        .get("collector_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            let mut entry = payload;
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("received_at".to_string(), json!(now_rfc3339()));
+            }
+            if let Ok(mut registry) = collectors.lock() {
+                registry.insert(collector_id.clone(), entry);
+            }
+            Ok((
+                200,
+                json!({
+                    "status": "ok",
+                    "collector_id": collector_id,
+                    "server_time": now_rfc3339(),
+                }),
+            ))
+        }
+        ("GET", "/v1/platform/collectors") => {
+            let items = collectors
+                .lock()
+                .map(|registry| {
+                    let mut items: Vec<Value> = registry.values().cloned().collect();
+                    items.sort_by(|left, right| {
+                        let left_key = left.get("received_at").and_then(Value::as_str);
+                        let right_key = right.get("received_at").and_then(Value::as_str);
+                        right_key.cmp(&left_key)
+                    });
+                    items
+                })
+                .unwrap_or_default();
+            let total = items.len();
+            Ok((200, json!({"items": items, "total": total})))
         }
         ("GET", "/v1/sessions") => {
             let limit = query_value(query, "limit")

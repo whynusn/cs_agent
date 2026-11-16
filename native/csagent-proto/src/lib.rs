@@ -285,6 +285,37 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Current UTC time formatted as RFC 3339 with second precision.
+pub fn now_rfc3339() -> String {
+    unix_to_rfc3339(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_secs())
+            .unwrap_or(0),
+    )
+}
+
+/// Current UTC time plus `seconds`, formatted as RFC 3339 with second precision.
+pub fn now_plus_seconds(seconds: u64) -> String {
+    unix_to_rfc3339(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_secs() + seconds)
+            .unwrap_or(seconds),
+    )
+}
+
+/// Convert Unix seconds to a compact RFC 3339 UTC timestamp.
+pub fn unix_to_rfc3339(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rem = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Convert Unix milliseconds to a compact RFC 3339 UTC timestamp.
 pub fn unix_millis_to_rfc3339(milliseconds: u64) -> String {
     let seconds = milliseconds / 1_000;
@@ -404,5 +435,11 @@ mod tests {
             unix_millis_to_rfc3339(1_794_704_327_469),
             "2026-11-15T00:58:47.469Z"
         );
+    }
+
+    #[test]
+    fn unix_seconds_convert_to_rfc3339() {
+        assert_eq!(unix_to_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(unix_to_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
     }
 }

@@ -1,0 +1,281 @@
+//! Small bounded SQLite store for the native local backend.
+//!
+//! The store is split by domain: [`ingest`] accepts canonical collector
+//! batches, [`sessions`] answers session/message queries and focus matching,
+//! and [`pushes`] owns the overlay push cache.
+
+mod ingest;
+mod pushes;
+mod sessions;
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::Connection;
+
+/// Storage-layer failure.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+}
+
+/// SQLite-backed canonical session store.
+pub struct Store {
+    connection: Mutex<Connection>,
+}
+
+impl Store {
+    /// Open (and migrate) the local database.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let connection = Connection::open(path)?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.pragma_update(None, "busy_timeout", 5_000)?;
+        // Keep SQLite's page cache small on customer desktops.
+        connection.pragma_update(None, "cache_size", -4_096)?;
+        connection.pragma_update(None, "mmap_size", 0)?;
+        Self::migrate(&connection)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    fn migrate(connection: &Connection) -> Result<(), StoreError> {
+        connection.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL UNIQUE,
+                platform TEXT NOT NULL,
+                shop_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'active',
+                context_revision INTEGER NOT NULL DEFAULT 0,
+                latest_push_sequence INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_identity
+                ON sessions(platform, shop_id, account_id, conversation_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
+                ON sessions(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS processed_events (
+                event_id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                session_id TEXT,
+                accepted_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                event_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                source_message_id TEXT,
+                sender_role TEXT NOT NULL,
+                sender_id TEXT,
+                receiver_id TEXT,
+                direction TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                text TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES sessions(session_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_session_sequence
+                ON messages(session_id, sequence DESC);
+
+            CREATE TABLE IF NOT EXISTS overlay_pushes (
+                push_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                replace_key TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_overlay_pushes_session_sequence
+                ON overlay_pushes(session_key, sequence);
+            "#,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csagent_proto::{
+        Actor, EventBatchRequest, FocusResolveRequest, MessageContent, PlatformEvent,
+        PlatformEventPayload, PROTOCOL_VERSION,
+    };
+
+    fn event(event_id: &str, actor_type: &str, text: &str) -> PlatformEvent {
+        PlatformEvent {
+            schema_version: PROTOCOL_VERSION.to_string(),
+            event_id: event_id.to_string(),
+            message_type: "platform.message.created".to_string(),
+            producer: "collector".to_string(),
+            producer_instance: "test".to_string(),
+            trace_id: None,
+            causation_id: None,
+            occurred_at: "2026-11-15T08:00:00Z".to_string(),
+            sent_at: "2026-11-15T08:00:00Z".to_string(),
+            sequence: 1,
+            idempotency_key: event_id.to_string(),
+            payload: PlatformEventPayload {
+                platform: "taobao".to_string(),
+                shop_id: "shop".to_string(),
+                account_id: Some("operator".to_string()),
+                conversation_id: Some("conversation".to_string()),
+                actor: Some(Actor {
+                    actor_type: actor_type.to_string(),
+                    id: if actor_type == "agent" {
+                        "operator".to_string()
+                    } else {
+                        "buyer".to_string()
+                    },
+                }),
+                message: Some(MessageContent {
+                    source_message_id: event_id.to_string(),
+                    message_type: "text".to_string(),
+                    text: text.to_string(),
+                    attachments: None,
+                }),
+                source: None,
+            },
+        }
+    }
+
+    fn open_store() -> Store {
+        let path = std::env::temp_dir().join(format!(
+            "csagent-store-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        Store::open(&path).expect("open store")
+    }
+
+    #[test]
+    fn ingests_session_messages_and_generates_one_buyer_push() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-1".to_string()),
+            events: vec![
+                event("evt-buyer", "customer", "付款失败了"),
+                event("evt-agent", "agent", "正在帮您处理"),
+            ],
+        };
+
+        let response = store.ingest_batch(&batch).expect("ingest");
+        assert_eq!(response.accepted, vec!["evt-buyer", "evt-agent"]);
+        assert!(response.duplicates.is_empty());
+
+        let sessions = store.list_sessions(10).expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["context_revision"], 2);
+        assert_eq!(sessions[0]["latest_push_sequence"], 1);
+
+        let (pushes, last_sequence) = store.list_pushes(None, 0, 10).expect("pushes");
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(last_sequence, 1);
+        assert_eq!(
+            pushes[0]["decision"]["reply_draft"],
+            "您好，收到“付款失败了”。我这边先核对一下您的订单信息，马上给您准确答复，请稍等。"
+        );
+    }
+
+    #[test]
+    fn long_customer_text_generates_a_compact_reply() {
+        let store = open_store();
+        let text = "这个问题非常长".repeat(40);
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-long".to_string()),
+            events: vec![event("evt-long", "customer", &text)],
+        };
+
+        store.ingest_batch(&batch).expect("ingest long text");
+        let (pushes, _) = store.list_pushes(None, 0, 10).expect("pushes");
+
+        assert_eq!(pushes.len(), 1);
+        assert!(
+            pushes[0]["decision"]["reply_draft"]
+                .as_str()
+                .expect("draft")
+                .chars()
+                .count()
+                < 100
+        );
+    }
+
+    #[test]
+    fn returns_latest_customer_message_for_overlay_restart() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-message".to_string()),
+            events: vec![
+                event("evt-agent", "agent", "正在处理"),
+                event("evt-customer", "customer", "付款失败了"),
+            ],
+        };
+
+        store.ingest_batch(&batch).expect("ingest");
+
+        assert_eq!(
+            store.latest_customer_message().expect("latest"),
+            Some("付款失败了".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_event_is_acknowledged_but_not_stored_twice() {
+        let store = open_store();
+        let first = EventBatchRequest {
+            batch_id: Some("batch-1".to_string()),
+            events: vec![event("evt-1", "customer", "hello")],
+        };
+        let duplicate = EventBatchRequest {
+            batch_id: Some("batch-2".to_string()),
+            events: vec![event("evt-1", "customer", "hello")],
+        };
+
+        let first_response = store.ingest_batch(&first).expect("first");
+        let second_response = store.ingest_batch(&duplicate).expect("duplicate");
+
+        assert_eq!(first_response.accepted, vec!["evt-1"]);
+        assert_eq!(second_response.duplicates, vec!["evt-1"]);
+    }
+
+    #[test]
+    fn focus_resolution_matches_without_creating_session() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-1".to_string()),
+            events: vec![event("evt-1", "customer", "hello")],
+        };
+        store.ingest_batch(&batch).expect("ingest");
+
+        let request = FocusResolveRequest {
+            platform: "taobao".to_string(),
+            shop_id: "shop".to_string(),
+            conversation_id: Some("conversation".to_string()),
+            account_id: Some("operator".to_string()),
+            buyer_id: None,
+            hint_text: None,
+            recent_texts: Vec::new(),
+        };
+        let response = store.resolve_focus(&request).expect("resolve");
+
+        assert!(response.matched);
+        assert_eq!(
+            response.session_key,
+            Some("v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u".to_string())
+        );
+    }
+}

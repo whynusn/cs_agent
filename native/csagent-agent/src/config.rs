@@ -39,6 +39,15 @@ pub struct AgentConfig {
         expect(dead_code, reason = "read only by the Windows log watcher")
     )]
     pub focus_watch_mode: String,
+    /// Decision-server base URL for the relay trunks (T4/T5/T7).  Unset
+    /// disables the relay entirely (local-only deployment).
+    pub relay_url: Option<String>,
+    /// Crash-safe directory for batches awaiting relay delivery.
+    pub relay_outbox_dir: Option<PathBuf>,
+    /// Interval between focus-history uploads (trunk T7).
+    pub focus_report_interval_ms: u64,
+    /// Whether the drafts websocket client (trunk T5) is enabled.
+    pub relay_ws_enabled: bool,
 }
 
 impl AgentConfig {
@@ -93,6 +102,17 @@ impl AgentConfig {
             focus_verbose_log: env_bool("CS_AGENT_FOCUS_VERBOSE_LOG", false),
             focus_verbose_log_path,
             focus_watch_mode: env_string("CS_AGENT_FOCUS_WATCH_MODE", "auto").to_ascii_lowercase(),
+            relay_url: std::env::var("CS_AGENT_RELAY_URL")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            relay_outbox_dir: std::env::var("CS_AGENT_RELAY_OUTBOX_DIR")
+                .ok()
+                .map(PathBuf::from)
+                .filter(|value| !value.as_os_str().is_empty()),
+            focus_report_interval_ms: env_parse("CS_AGENT_FOCUS_REPORT_INTERVAL_MS", 5_000)
+                .clamp(1_000, 300_000),
+            relay_ws_enabled: env_bool("CS_AGENT_RELAY_WS_ENABLED", true),
         }
     }
 }

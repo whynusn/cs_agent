@@ -14,7 +14,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tiny_http.workspace = true
+ureq.workspace = true
 uuid.workspace = true
+# Synchronous websocket client for the T5 drafts trunk (ws:// intranet only).
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

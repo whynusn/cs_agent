@@ -3,16 +3,18 @@
 // an empty console window alive.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod audit;
 mod config;
 mod focus;
 mod http;
 mod overlay;
+mod relay;
 mod store;
-mod time;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use audit::AuditTrail;
 use config::AgentConfig;
 use store::Store;
 
@@ -28,16 +30,26 @@ fn main() {
 
     let overlay_state = Arc::new(Mutex::new(overlay::OverlayState::default()));
     let focus_state = Arc::new(focus::FocusState::new());
+    let audit = Arc::new(AuditTrail::new());
+    focus_state.set_audit(audit.clone());
     focus::spawn(
         config.clone(),
         store.clone(),
         focus_state.clone(),
         overlay_state.clone(),
     );
+    let relay_handle = relay::spawn(
+        &config,
+        store.clone(),
+        focus_state.clone(),
+        overlay_state.clone(),
+        audit,
+    );
     let server_config = config.clone();
     let server_store = store.clone();
     let server_state = overlay_state.clone();
     let server_focus = focus_state.clone();
+    let server_relay = relay_handle.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let server_shutdown = shutdown.clone();
     let server = std::thread::spawn(move || {
@@ -46,6 +58,7 @@ fn main() {
             server_store,
             server_state,
             server_focus,
+            server_relay,
             server_shutdown,
         ) {
             eprintln!("csagent-agent: http server failed: {error}");
