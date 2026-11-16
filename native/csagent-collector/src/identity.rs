@@ -15,6 +15,39 @@ pub fn scan_buffer(config: &mut CollectorConfig, buffer: &[u8]) {
     }
 }
 
+/// Discover the operator account from a Qianniu window title such as
+/// `tb940...:达芬奇-接待中心`.
+pub fn from_window_title(config: &mut CollectorConfig, title: &str) {
+    static WINDOW_ACCOUNT_LOGGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let title = title.trim();
+    if title.is_empty() {
+        return;
+    }
+    let Some(separator) = title.find([':', '：']) else {
+        return;
+    };
+    let account = title[..separator].trim();
+    if account.len() < 3 || account.len() > 64 || account.chars().any(char::is_whitespace) {
+        return;
+    }
+    if config.operator_account.eq_ignore_ascii_case(account) {
+        return;
+    }
+    let previous = config.operator_account.clone();
+    config.operator_account = account.to_string();
+    if !WINDOW_ACCOUNT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::logging::info(
+            "operator.account_discovered",
+            &[
+                ("source", "window_title"),
+                ("account", account),
+                ("previous", &previous),
+            ],
+        );
+    }
+}
+
 fn find_long_nick(buffer: &[u8]) -> Option<String> {
     let needle = b"longNick";
     let index = find_ascii(buffer, needle)?;
@@ -126,5 +159,12 @@ mod tests {
 
         assert_eq!(config.operator_account, "configured");
         assert_eq!(config.operator_user_id, "123");
+    }
+
+    #[test]
+    fn discovers_account_from_window_title() {
+        let mut config = CollectorConfig::from_env();
+        from_window_title(&mut config, "tb940472610424:达芬奇-接待中心");
+        assert_eq!(config.operator_account, "tb940472610424");
     }
 }

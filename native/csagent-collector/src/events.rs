@@ -227,22 +227,22 @@ mod tests {
     use crate::config::CollectorConfig;
 
     fn config() -> CollectorConfig {
-        CollectorConfig {
-            server_url: "http://127.0.0.1:8765".into(),
-            collector_token: String::new(),
-            collector_id: "collector-1".into(),
-            producer_instance: "vm-1".into(),
-            platform: "taobao".into(),
-            shop_id: "shop-1".into(),
-            operator_account: "tb940472610424".into(),
-            operator_user_id: "2223362706600".into(),
-            process_names: vec!["AliWorkbench".into()],
-            scan_interval_ms: 1000,
-            full_scan_interval_ms: 15000,
-            max_chunk_bytes: 1024 * 1024,
-            max_events_per_scan: 200,
-            outbox_directory: "outbox".into(),
-        }
+        let mut config = CollectorConfig::from_env();
+        config.server_url = "http://127.0.0.1:8765".into();
+        config.collector_token = String::new();
+        config.collector_id = "collector-1".into();
+        config.producer_instance = "vm-1".into();
+        config.platform = "taobao".into();
+        config.shop_id = "shop-1".into();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.process_names = vec!["AliWorkbench".into()];
+        config.fast_interval_ms = 1000;
+        config.full_scan_interval_ms = 15000;
+        config.max_chunk_bytes = 1024 * 1024;
+        config.max_events_per_scan = 200;
+        config.outbox_directory = "outbox".into();
+        config
     }
 
     fn string(value: &str) -> Value {

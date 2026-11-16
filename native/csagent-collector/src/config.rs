@@ -1,8 +1,17 @@
-//! Collector runtime configuration.
+//! Collector runtime configuration with C# collector-compatible INI loading.
+//!
+//! Configuration is resolved in this order: explicit `-c/--config`, a
+//! `collector.ini` beside the executable, `%LOCALAPPDATA%\CsAgent\collector.ini`,
+//! and finally `collector.ini` in the current directory. Environment variables
+//! remain supported for the native launcher and tests.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// Tunable collector settings; low-memory profiles use smaller buffers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectorConfig {
+    pub config_path: String,
     pub server_url: String,
     pub collector_token: String,
     pub collector_id: String,
@@ -11,36 +20,214 @@ pub struct CollectorConfig {
     pub shop_id: String,
     pub operator_account: String,
     pub operator_user_id: String,
+
+    pub memory_enabled: bool,
     pub process_names: Vec<String>,
-    pub scan_interval_ms: u64,
+    pub signature_text: String,
+    pub json_parser_enabled: bool,
+    pub fast_interval_ms: u64,
+    pub slow_interval_ms: u64,
     pub full_scan_interval_ms: u64,
+    pub fast_hold_ms: u64,
     pub max_chunk_bytes: usize,
+    pub max_hot_window_bytes: usize,
     pub max_events_per_scan: usize,
+    pub max_seen_events: usize,
+    pub debug_dump_empty: bool,
+
+    pub uia_enabled: bool,
+    pub uia_poll_interval_ms: u64,
+    pub uia_max_nodes: usize,
+
+    pub file_enabled: bool,
+    pub file_path_patterns: Vec<String>,
+
+    pub udp_enabled: bool,
+    pub udp_port: u16,
+
+    pub http_timeout_ms: u64,
+    pub heartbeat_interval_ms: u64,
+    pub retry_delay_ms: u64,
+    pub max_pending_events: usize,
+    pub max_outbox_files: usize,
+    pub max_outbox_bytes: u64,
+    pub log_directory: String,
     pub outbox_directory: String,
 }
 
 impl CollectorConfig {
-    /// Load collector settings from environment variables.
+    /// Load collector settings from command-line arguments and the environment.
+    pub fn load(args: &[String]) -> Self {
+        let path = find_config_path(args);
+        let map = path.as_deref().map(parse_ini_file).unwrap_or_default();
+
+        let mut config = Self {
+            config_path: path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            server_url: "http://127.0.0.1:8765".to_string(),
+            collector_token: String::new(),
+            collector_id: machine_name(),
+            producer_instance: String::new(),
+            platform: "taobao".to_string(),
+            shop_id: "unknown-shop".to_string(),
+            operator_account: user_name(),
+            operator_user_id: String::new(),
+
+            memory_enabled: true,
+            process_names: vec![
+                "Qianniu".to_string(),
+                "qianniu".to_string(),
+                "AliWorkbench".to_string(),
+                "QianniuLikeTarget64".to_string(),
+            ],
+            signature_text: "QNLKMSG".to_string(),
+            json_parser_enabled: true,
+            fast_interval_ms: 250,
+            slow_interval_ms: 5_000,
+            full_scan_interval_ms: 15_000,
+            fast_hold_ms: 30_000,
+            max_chunk_bytes: 8 * 1024 * 1024,
+            max_hot_window_bytes: 4 * 1024 * 1024,
+            max_events_per_scan: 2_000,
+            max_seen_events: 100_000,
+            debug_dump_empty: false,
+
+            uia_enabled: true,
+            uia_poll_interval_ms: 1_000,
+            uia_max_nodes: 240,
+
+            file_enabled: false,
+            file_path_patterns: Vec::new(),
+
+            udp_enabled: false,
+            udp_port: 0,
+
+            http_timeout_ms: 8_000,
+            heartbeat_interval_ms: 30_000,
+            retry_delay_ms: 2_000,
+            max_pending_events: 5_000,
+            max_outbox_files: 20_000,
+            max_outbox_bytes: 256 * 1024 * 1024,
+            log_directory: default_log_directory(),
+            outbox_directory: String::new(),
+        };
+
+        let env_token = env_string("CS_AGENT_COLLECTOR_TOKEN", "");
+        let env_shop_id = env_string("CS_AGENT_SHOP_ID", "");
+        let env_operator = env_string("CS_AGENT_OPERATOR_ACCOUNT", "");
+        let env_operator_user_id = env_string("CS_AGENT_OPERATOR_USER_ID", "");
+        let env_instance = env_string("CS_AGENT_PRODUCER_INSTANCE", "");
+
+        config.server_url = get_string(&map, "server.url", &config.server_url)
+            .trim_end_matches('/')
+            .to_string();
+        config.collector_token = get_string(&map, "server.token", &env_token);
+        config.collector_id = get_string(&map, "collector.id", &config.collector_id);
+        config.shop_id = first_non_empty_option([
+            map_value(&map, "collector.shop_id"),
+            (!env_shop_id.is_empty()).then_some(env_shop_id.clone()),
+            Some(config.shop_id.clone()),
+        ]);
+        config.platform = get_string(&map, "collector.platform", &config.platform);
+        config.operator_account = first_non_empty_option([
+            map_value(&map, "collector.operator_account"),
+            (!env_operator.is_empty()).then_some(env_operator.clone()),
+            Some(user_name()),
+        ]);
+        config.operator_user_id =
+            get_string(&map, "collector.operator_user_id", &env_operator_user_id);
+        config.producer_instance = first_non_empty_option([
+            map_value(&map, "collector.instance"),
+            (!env_instance.is_empty()).then_some(env_instance.clone()),
+            Some(config.collector_id.clone()),
+        ]);
+
+        config.memory_enabled = get_bool(&map, "memory.enabled", config.memory_enabled);
+        config.process_names = get_list(&map, "memory.process_names", &config.process_names);
+        config.signature_text = get_string(&map, "memory.signature_text", &config.signature_text);
+        config.json_parser_enabled = get_bool(
+            &map,
+            "memory.json_parser_enabled",
+            config.json_parser_enabled,
+        );
+        config.fast_interval_ms =
+            get_number(&map, "memory.fast_interval_ms", config.fast_interval_ms).max(50);
+        // Keep the legacy native environment name working alongside the INI key.
+        config.fast_interval_ms =
+            env_number("CS_AGENT_SCAN_INTERVAL_MS", config.fast_interval_ms).max(50);
+        config.slow_interval_ms =
+            get_number(&map, "memory.slow_interval_ms", config.slow_interval_ms)
+                .max(config.fast_interval_ms);
+        config.full_scan_interval_ms = get_number(
+            &map,
+            "memory.full_interval_ms",
+            config.full_scan_interval_ms,
+        )
+        .max(1_000);
+        config.fast_hold_ms =
+            get_number(&map, "memory.fast_hold_ms", config.fast_hold_ms).max(1_000);
+        config.max_chunk_bytes =
+            get_number(&map, "memory.max_chunk_bytes", config.max_chunk_bytes).max(64 * 1024);
+        config.max_hot_window_bytes = get_number(
+            &map,
+            "memory.max_hot_window_bytes",
+            config.max_hot_window_bytes,
+        )
+        .max(64 * 1024);
+        config.max_events_per_scan = get_number(
+            &map,
+            "memory.max_events_per_full_scan",
+            config.max_events_per_scan,
+        )
+        .max(1);
+        config.max_events_per_scan =
+            env_number("CS_AGENT_MAX_EVENTS_PER_SCAN", config.max_events_per_scan).max(1);
+        config.max_seen_events =
+            get_number(&map, "memory.max_seen_events", config.max_seen_events).max(1_000);
+        config.debug_dump_empty =
+            get_bool(&map, "memory.debug_dump_empty", config.debug_dump_empty);
+
+        config.uia_enabled = get_bool(&map, "uia.enabled", config.uia_enabled);
+        config.uia_poll_interval_ms =
+            get_number(&map, "uia.poll_interval_ms", config.uia_poll_interval_ms).max(100);
+        config.uia_max_nodes = get_number(&map, "uia.max_nodes", config.uia_max_nodes).max(20);
+
+        config.file_enabled = get_bool(&map, "file.enabled", config.file_enabled);
+        config.file_path_patterns = get_list(&map, "file.paths", &config.file_path_patterns);
+
+        config.udp_enabled = get_bool(&map, "udp.enabled", config.udp_enabled);
+        config.udp_port = get_number(&map, "udp.port", u64::from(config.udp_port))
+            .min(u64::from(u16::MAX)) as u16;
+
+        config.http_timeout_ms =
+            get_number(&map, "server.timeout_ms", config.http_timeout_ms).max(1_000);
+        config.heartbeat_interval_ms = get_number(
+            &map,
+            "server.heartbeat_interval_ms",
+            config.heartbeat_interval_ms,
+        )
+        .max(5_000);
+        config.retry_delay_ms =
+            get_number(&map, "server.retry_delay_ms", config.retry_delay_ms).max(250);
+        config.max_pending_events =
+            get_number(&map, "outbox.max_pending_events", config.max_pending_events).max(1);
+        config.max_outbox_files =
+            get_number(&map, "outbox.max_files", config.max_outbox_files).max(100);
+        config.max_outbox_bytes =
+            get_number(&map, "outbox.max_bytes", config.max_outbox_bytes).max(1024 * 1024);
+        config.log_directory = get_string(&map, "log.directory", &config.log_directory);
+        config.outbox_directory = Path::new(&config.log_directory)
+            .join("outbox")
+            .to_string_lossy()
+            .into_owned();
+        config
+    }
+
+    /// Compatibility helper used by existing callers and tests.
     pub fn from_env() -> Self {
-        Self {
-            server_url: env_string("CS_AGENT_SERVER_URL", "http://127.0.0.1:8765"),
-            collector_token: env_string("CS_AGENT_COLLECTOR_TOKEN", ""),
-            collector_id: env_string("CS_AGENT_COLLECTOR_ID", "native-collector"),
-            producer_instance: env_string("CS_AGENT_PRODUCER_INSTANCE", "native-collector"),
-            platform: env_string("CS_AGENT_PLATFORM", "taobao"),
-            shop_id: env_string("CS_AGENT_SHOP_ID", "unknown-shop"),
-            operator_account: env_string("CS_AGENT_OPERATOR_ACCOUNT", ""),
-            operator_user_id: env_string("CS_AGENT_OPERATOR_USER_ID", ""),
-            process_names: env_list(
-                "CS_AGENT_PROCESS_NAMES",
-                &["AliWorkbench", "Qianniu", "qianniu"],
-            ),
-            scan_interval_ms: env_parse("CS_AGENT_SCAN_INTERVAL_MS", 1_000),
-            full_scan_interval_ms: env_parse("CS_AGENT_FULL_SCAN_INTERVAL_MS", 60_000),
-            max_chunk_bytes: env_parse("CS_AGENT_MAX_CHUNK_BYTES", 1_048_576),
-            max_events_per_scan: env_parse("CS_AGENT_MAX_EVENTS_PER_SCAN", 200),
-            outbox_directory: env_string("CS_AGENT_OUTBOX_DIR", "collector-outbox"),
-        }
+        Self::load(&[])
     }
 
     /// Detect a Qianniu process by executable image name.
@@ -57,37 +244,174 @@ impl CollectorConfig {
     }
 }
 
+fn find_config_path(args: &[String]) -> Option<PathBuf> {
+    let mut explicit = None;
+    let mut index = 0;
+    while index + 1 < args.len() {
+        let argument = args[index].to_ascii_lowercase();
+        if argument == "-c" || argument == "--config" {
+            explicit = Some(PathBuf::from(&args[index + 1]));
+        }
+        index += 1;
+    }
+
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.join("collector.ini")));
+    let appdata_path = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|value| Path::new(&value).join("CsAgent").join("collector.ini"));
+    let current_path = std::env::current_dir()
+        .ok()
+        .map(|path| path.join("collector.ini"));
+
+    [explicit, exe_path, appdata_path, current_path]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+}
+
+fn parse_ini_file(path: &Path) -> HashMap<String, String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut result = HashMap::new();
+    let mut section = String::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            continue;
+        };
+        if eq == 0 {
+            continue;
+        }
+        let key = format!("{}.{}", section, line[..eq].trim().to_ascii_lowercase());
+        result.insert(key, line[eq + 1..].trim().to_string());
+    }
+    result
+}
+
+fn get_string(map: &HashMap<String, String>, key: &str, fallback: &str) -> String {
+    map.get(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn map_value(map: &HashMap<String, String>, key: &str) -> Option<String> {
+    map.get(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn first_non_empty_option<const N: usize>(values: [Option<String>; N]) -> String {
+    values
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or_default()
+}
+
+fn get_number<T: std::str::FromStr + Copy>(
+    map: &HashMap<String, String>,
+    key: &str,
+    fallback: T,
+) -> T {
+    map.get(key)
+        .and_then(|value| value.trim().parse::<T>().ok())
+        .unwrap_or(fallback)
+}
+
+fn env_number<T: std::str::FromStr + Copy>(name: &str, fallback: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<T>().ok())
+        .unwrap_or(fallback)
+}
+
 fn env_string(name: &str, default: &str) -> String {
     std::env::var(name)
         .ok()
-        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
         .unwrap_or_else(|| default.to_string())
 }
 
-fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(default)
+fn get_bool(map: &HashMap<String, String>, key: &str, fallback: bool) -> bool {
+    let Some(value) = map.get(key).map(|value| value.trim().to_ascii_lowercase()) else {
+        return fallback;
+    };
+    match value.as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fallback,
+    }
 }
 
-fn env_list(name: &str, default: &[&str]) -> Vec<String> {
-    std::env::var(name)
+fn get_list(map: &HashMap<String, String>, key: &str, fallback: &[String]) -> Vec<String> {
+    let Some(value) = map.get(key).map(|value| value.trim().to_string()) else {
+        return fallback.to_vec();
+    };
+    let items: Vec<String> = value
+        .split([',', ';'])
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if items.is_empty() {
+        fallback.to_vec()
+    } else {
+        items
+    }
+}
+
+pub(crate) fn machine_name() -> String {
+    if env_string("COMPUTERNAME", "").is_empty() {
+        env_string("HOSTNAME", "collector")
+    } else {
+        env_string("COMPUTERNAME", "collector")
+    }
+}
+
+fn user_name() -> String {
+    if env_string("USERNAME", "").is_empty() {
+        env_string("USER", "")
+    } else {
+        env_string("USERNAME", "")
+    }
+}
+
+fn default_log_directory() -> String {
+    std::env::current_exe()
         .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| {
-            value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect()
-        })
-        .unwrap_or_else(|| default.iter().map(|value| value.to_string()).collect())
+        .and_then(|path| path.parent().map(|parent| parent.join("logs")))
+        .unwrap_or_else(|| PathBuf::from("logs"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_ini(content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "csagent-collector-config-{}-{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&path, content).expect("write ini");
+        path
+    }
 
     #[test]
     fn matches_image_name_case_insensitively() {
@@ -96,5 +420,28 @@ mod tests {
         assert!(config.matches_process_name("AliWorkbench.exe"));
         assert!(config.matches_process_name("aliworkbench"));
         assert!(!config.matches_process_name("explorer.exe"));
+    }
+
+    #[test]
+    fn parses_csharp_compatible_ini_sections() {
+        let path = write_ini(
+            "# comment\n[server]\nurl = http://127.0.0.1:9000/\ntoken = secret\ntimeout_ms = 3000\n\n[collector]\nid = vm-test\nshop_id = shop-123\noperator_account = op-1\n\n[memory]\nfast_interval_ms = 120\nmax_events_per_full_scan = 33\n\n[uia]\nenabled = false\n\n[udp]\nenabled = true\nport = 9443\n\n[log]\ndirectory = /tmp/csagent-test-logs\n",
+        );
+        let args = vec!["-c".to_string(), path.to_string_lossy().into_owned()];
+        let config = CollectorConfig::load(&args);
+
+        assert_eq!(config.config_path, path.to_string_lossy());
+        assert_eq!(config.server_url, "http://127.0.0.1:9000");
+        assert_eq!(config.collector_token, "secret");
+        assert_eq!(config.collector_id, "vm-test");
+        assert_eq!(config.shop_id, "shop-123");
+        assert_eq!(config.operator_account, "op-1");
+        assert_eq!(config.fast_interval_ms, 120);
+        assert_eq!(config.max_events_per_scan, 33);
+        assert!(!config.uia_enabled);
+        assert!(config.udp_enabled);
+        assert_eq!(config.udp_port, 9443);
+        assert_eq!(config.outbox_directory, "/tmp/csagent-test-logs/outbox");
+        let _ = std::fs::remove_file(&path);
     }
 }

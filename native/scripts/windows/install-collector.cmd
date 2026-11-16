@@ -1,27 +1,28 @@
 @echo off
 setlocal enabledelayedexpansion
 
-set INSTALL_DIR=%LOCALAPPDATA%\CsAgent\collector
+set INSTALL_DIR=%LOCALAPPDATA%\CsAgent\native-collector
 set CONFIG_FILE=%INSTALL_DIR%\collector.ini
 set SOURCE_DIR=%~dp0
 
-if not exist "%SOURCE_DIR%QianniuCollector.exe" (
-  call "%SOURCE_DIR%build.bat"
-  if errorlevel 1 exit /b 1
+if not exist "%SOURCE_DIR%csagent-collector.exe" (
+  echo csagent-collector.exe was not found beside install-collector.cmd.
+  echo Run build-collector.cmd or copy it from the release package first.
+  exit /b 1
 )
 
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
-copy /y "%SOURCE_DIR%QianniuCollector.exe" "%INSTALL_DIR%\QianniuCollector.exe" >nul
+copy /y "%SOURCE_DIR%csagent-collector.exe" "%INSTALL_DIR%\csagent-collector.exe" >nul
 
-echo CS Agent local collector installation
+echo CS Agent native collector installation
 set SERVER_URL=http://127.0.0.1:8765
 set SHOP_ID=
 set OPERATOR=
 set TOKEN=
-set /p SERVER_URL=Server URL [%SERVER_URL%]: 
-set /p SHOP_ID=Shop ID (required): 
-set /p OPERATOR=Operator account [%USERNAME%]: 
-set /p TOKEN=Collector token (optional): 
+set /p SERVER_URL=Server URL [%SERVER_URL%]:
+set /p SHOP_ID=Shop ID (required):
+set /p OPERATOR=Operator account [%USERNAME%]:
+set /p TOKEN=Collector token (optional):
 
 if "%SHOP_ID%"=="" (
   echo Shop ID is required.
@@ -37,6 +38,11 @@ if "%OPERATOR%"=="" set OPERATOR=%USERNAME%
   echo heartbeat_interval_ms = 30000
   echo retry_delay_ms = 2000
   echo.
+  echo [outbox]
+  echo max_pending_events = 5000
+  echo max_files = 20000
+  echo max_bytes = 268435456
+  echo.
   echo [collector]
   echo id = %COMPUTERNAME%
   echo shop_id = %SHOP_ID%
@@ -45,7 +51,7 @@ if "%OPERATOR%"=="" set OPERATOR=%USERNAME%
   echo.
   echo [memory]
   echo enabled = true
-  echo process_names = AliWorkbench,AliWorkbenchHelper,windmillworker,Qianniu,qianniu
+  echo process_names = Qianniu,qianniu,AliWorkbench,QianniuLikeTarget64
   echo signature_text =
   echo json_parser_enabled = true
   echo fast_interval_ms = 250
@@ -74,7 +80,7 @@ if "%OPERATOR%"=="" set OPERATOR=%USERNAME%
   echo directory = %INSTALL_DIR%\logs
 ) > "%CONFIG_FILE%"
 
-schtasks /create /tn "CS Agent Qianniu Collector" /tr "\"%INSTALL_DIR%\QianniuCollector.exe\" -c \"%INSTALL_DIR%\collector.ini\"" /sc minute /mo 1 /it /f
+schtasks /create /tn "CS Agent Qianniu Collector" /tr "\"%INSTALL_DIR%\csagent-collector.exe\" -c \"%CONFIG_FILE%\"" /sc minute /mo 1 /it /f
 if errorlevel 1 exit /b 1
 schtasks /run /tn "CS Agent Qianniu Collector"
 echo Installed. Config: %CONFIG_FILE%

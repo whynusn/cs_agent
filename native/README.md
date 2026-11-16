@@ -3,9 +3,10 @@
 This is the native Plan A implementation: two small processes, no Python runtime, no
 local model, and no vector database.
 
-- `csagent-collector.exe` — Windows process-memory collector for Qianniu. It discovers
-  the operator identity, scans private committed memory in bounded chunks, parses chat
-  records, and submits canonical events to the backend.
+- `csagent-collector.exe` — native Windows Qianniu collector. It discovers the operator
+  identity, combines UIA/filesystem/UDP activity triggers with bounded private-memory
+  scanning and periodic full recovery, keeps a persistent bounded outbox, posts canonical
+  events one-by-one, and reports heartbeat metrics.
 - `csagent-agent.exe` — native backend and dark, draggable overlay card. It owns SQLite sessions, idempotent
   event ingestion, focus resolution, overlay pushes, and a small Win32 overlay window.
 
@@ -96,14 +97,38 @@ the bounded focus history endpoint.
 ## Run on Windows
 
 1. Copy the packaged directory to the customer-service machine.
-2. Start both processes by double-clicking `run-all.vbs`; this avoids leaving an empty console window. Use `run-all.cmd` only for console diagnostics.
+2. Start both processes by double-clicking `run-all.vbs`; this avoids leaving an empty
+   console window. Use `run-all.cmd` only for console diagnostics.
 3. Stop them with `stop-all.cmd`.
 
-The collector scans `AliWorkbench.exe`/`Qianniu.exe` by default. Its first full scan
-establishes a hot memory region; later scans read only that region and skip unchanged
-1 MiB pages, with a periodic full rescan every 60 seconds by default. The backend listens on
-`127.0.0.1:8765`. Both processes use the local development token `local-dev-token`; change
-it in both `.cmd` files before real deployment.
+The collector scans `Qianniu.exe`/`AliWorkbench.exe` by default. Its first full scan
+establishes a bounded hot memory window; later scans read only that window and skip
+unchanged 1 MiB pages, with a periodic full recovery scan. Activity from UIA, optional
+filesystem patterns, and optional UDP datagrams wakes the scanner immediately.
+
+## Collector installation and configuration
+
+For a standalone collector, copy the package and run `install-collector.cmd`. It copies
+`csagent-collector.exe` to `%LOCALAPPDATA%\CsAgent\native-collector`, writes
+`collector.ini`, creates a one-minute interactive scheduled task named
+`CS Agent Qianniu Collector`, and starts it immediately. Run `uninstall-collector.cmd`
+to stop and remove the task.
+
+The collector accepts `-c collector.ini` or `--config collector.ini`; without an argument
+it looks beside the executable, then in `%LOCALAPPDATA%\CsAgent\collector.ini`, then in
+the current directory. `CS_AGENT_*` environment variables remain supported for compatibility.
+A local named mutex based on `collector.id` prevents a second instance from collecting.
+
+Delivery uses `/v1/platform/events/batch` and `/v1/platform/collectors/heartbeat`, with
+`X-Collector-Id`, `X-Shop-Id`, and `X-Collector-Token`. Events are posted one at a time so
+one malformed event cannot poison a batch. Successful delivery deletes the corresponding
+outbox file; failed delivery retries after `server.retry_delay_ms`. The persistent outbox
+keeps canonical events oldest-first and moves the oldest files to `outbox/overflow` when
+`max_files` or `max_bytes` is exceeded. Logs contain event IDs and counters, not message
+text, and rotate at 10 MiB.
+
+The backend listens on `127.0.0.1:8765` in the development scripts. Both processes use the
+local development token `local-dev-token`; change it before real deployment.
 
 ## Build from Linux
 

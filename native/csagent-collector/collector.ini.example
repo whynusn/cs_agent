@@ -1,27 +1,27 @@
 [server]
 url = http://127.0.0.1:8765
-# 生产环境建议设置为强随机值，并同时在后端配置 CS_AGENT_COLLECTOR_TOKEN。
+# Use the same strong random value configured on the backend.
 token =
 timeout_ms = 8000
 heartbeat_interval_ms = 30000
 retry_delay_ms = 2000
 
 [outbox]
-# 内存等待队列上限；达到后暂停内存扫描，等待发送线程消化。
+# In-memory delivery queue limit; scanning pauses when this is full.
 max_pending_events = 5000
-# 活跃 outbox 文件数和字节数上限；超限后最旧事件移动到 outbox/overflow。
+# Active outbox file and byte limits; oldest events move to outbox/overflow.
 max_files = 20000
 max_bytes = 268435456
 
 [collector]
 id =
-shop_id = 2223047093745
+shop_id = unknown-shop
 operator_account =
 platform = taobao
 
 [memory]
 enabled = true
-process_names = AliWorkbench,AliWorkbenchHelper,windmillworker,Qianniu,qianniu
+process_names = Qianniu,qianniu,AliWorkbench,QianniuLikeTarget64
 signature_text =
 json_parser_enabled = true
 fast_interval_ms = 250
@@ -32,7 +32,6 @@ max_chunk_bytes = 8388608
 max_hot_window_bytes = 4194304
 max_events_per_full_scan = 2000
 max_seen_events = 100000
-debug_dump_empty = false
 
 [uia]
 enabled = true

@@ -1,14 +1,15 @@
 //! Pure buffer scanning logic shared by the Windows memory collector and tests.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use csagent_proto::PlatformEvent;
+use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
 
 use crate::config::CollectorConfig;
 use crate::events::parse_message_pack;
 use crate::identity;
 use crate::json_events::parse_json_like;
+use crate::metrics;
+use crate::seen::SeenCache;
 
 /// Counters for diagnosing memory signatures without dumping customer data.
 #[derive(Debug, Clone, Copy, Default)]
@@ -17,12 +18,16 @@ pub struct ScanStats {
     pub msgpack_events: u64,
     pub json_candidates: u64,
     pub json_events: u64,
+    pub signature_candidates: u64,
+    pub signature_events: u64,
 }
 
 static MSGPACK_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static MSGPACK_EVENTS: AtomicU64 = AtomicU64::new(0);
 static JSON_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static JSON_EVENTS: AtomicU64 = AtomicU64::new(0);
+static SIGNATURE_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+static SIGNATURE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Reset per-scan diagnostic counters.
 pub fn reset_stats() {
@@ -30,6 +35,8 @@ pub fn reset_stats() {
     MSGPACK_EVENTS.store(0, Ordering::Relaxed);
     JSON_CANDIDATES.store(0, Ordering::Relaxed);
     JSON_EVENTS.store(0, Ordering::Relaxed);
+    SIGNATURE_CANDIDATES.store(0, Ordering::Relaxed);
+    SIGNATURE_EVENTS.store(0, Ordering::Relaxed);
 }
 
 /// Read the current diagnostic counters.
@@ -39,6 +46,8 @@ pub fn stats() -> ScanStats {
         msgpack_events: MSGPACK_EVENTS.load(Ordering::Relaxed),
         json_candidates: JSON_CANDIDATES.load(Ordering::Relaxed),
         json_events: JSON_EVENTS.load(Ordering::Relaxed),
+        signature_candidates: SIGNATURE_CANDIDATES.load(Ordering::Relaxed),
+        signature_events: SIGNATURE_EVENTS.load(Ordering::Relaxed),
     }
 }
 
@@ -52,17 +61,44 @@ pub const JSON_MID_SIGNATURE: &[u8] = b"\"mid\":\"";
 pub const JSON_MID_UTF16_SIGNATURE: &[u8] = &[
     0x22, 0x00, 0x6d, 0x00, 0x69, 0x00, 0x64, 0x00, 0x22, 0x00, 0x3a, 0x00, 0x22, 0x00,
 ];
+/// Fixed lab-record marker used by the synthetic Qianniu fixture.
+pub const LAB_RECORD_SIGNATURE: &[u8] = b"QNLKMSG";
+const LAB_RECORD_SIZE: usize = 256;
 
-/// Scan one buffer for identity hints and chat messages.
+/// Scan one buffer for identity hints, chat messages and the lab fixture.
 pub fn scan_buffer(
     config: &mut CollectorConfig,
-    seen: &mut HashSet<String>,
+    seen: &SeenCache,
     buffer: &[u8],
     base_address: u64,
     events: &mut Vec<PlatformEvent>,
 ) {
     identity::scan_buffer(config, buffer);
     if events.len() >= config.max_events_per_scan {
+        return;
+    }
+
+    if !config.signature_text.trim().is_empty() {
+        let signature = config.signature_text.trim().as_bytes();
+        let positions = find_all(buffer, signature);
+        SIGNATURE_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
+        for index in positions {
+            let Some(event) = parse_lab_record(config, buffer, index, base_address + index as u64)
+            else {
+                continue;
+            };
+            if event.validate().is_ok() {
+                SIGNATURE_EVENTS.fetch_add(1, Ordering::Relaxed);
+                metrics::global().record_parse_hit("memory_signature");
+                accept_event(seen, event, events);
+                if events.len() >= config.max_events_per_scan {
+                    return;
+                }
+            }
+        }
+    }
+
+    if !config.json_parser_enabled {
         return;
     }
 
@@ -78,11 +114,10 @@ pub fn scan_buffer(
         ) {
             if event.validate().is_ok() {
                 MSGPACK_EVENTS.fetch_add(1, Ordering::Relaxed);
-                if seen.insert(event.event_id.clone()) {
-                    events.push(event);
-                    if events.len() >= config.max_events_per_scan {
-                        break;
-                    }
+                metrics::global().record_parse_hit("memory_msgpack");
+                accept_event(seen, event, events);
+                if events.len() >= config.max_events_per_scan {
+                    return;
                 }
             }
         }
@@ -107,11 +142,10 @@ pub fn scan_buffer(
             ) {
                 if event.validate().is_ok() {
                     JSON_EVENTS.fetch_add(1, Ordering::Relaxed);
-                    if seen.insert(event.event_id.clone()) {
-                        events.push(event);
-                        if events.len() >= config.max_events_per_scan {
-                            break;
-                        }
+                    metrics::global().record_parse_hit("memory_json");
+                    accept_event(seen, event, events);
+                    if events.len() >= config.max_events_per_scan {
+                        break;
                     }
                 }
             }
@@ -120,6 +154,95 @@ pub fn scan_buffer(
             break;
         }
     }
+}
+
+fn accept_event(seen: &SeenCache, event: PlatformEvent, events: &mut Vec<PlatformEvent>) {
+    metrics::global().record_event_discovered();
+    if seen.try_add(&event.event_id) {
+        events.push(event);
+    } else {
+        metrics::global().record_event_deduplicated();
+    }
+}
+
+/// Parse the fixed 256-byte lab fixture used by the compatibility harness.
+pub fn parse_lab_record(
+    config: &CollectorConfig,
+    buffer: &[u8],
+    offset: usize,
+    address: u64,
+) -> Option<PlatformEvent> {
+    if offset + LAB_RECORD_SIZE > buffer.len() {
+        return None;
+    }
+    let sequence = u64::from_le_bytes(buffer[offset + 8..offset + 16].try_into().ok()?);
+    let ticks = i64::from_le_bytes(buffer[offset + 16..offset + 24].try_into().ok()?);
+    let text_length = i32::from_le_bytes(buffer[offset + 32..offset + 36].try_into().ok()?);
+    if sequence == 0 || !(0..=200).contains(&text_length) {
+        return None;
+    }
+    if !(630_000_000_000_000_000..=690_000_000_000_000_000).contains(&ticks) {
+        return None;
+    }
+    let text_start = offset + 36;
+    let text_end = text_start + text_length as usize;
+    if text_end > buffer.len() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buffer[text_start..text_end]).into_owned();
+    let occurred_at = dotnet_ticks_to_rfc3339(ticks)?;
+    let sequence_string = sequence.to_string();
+
+    Some(PlatformEvent {
+        schema_version: csagent_proto::PROTOCOL_VERSION.to_string(),
+        event_id: format!("qn-lab-{sequence}"),
+        message_type: "platform.message.created".to_string(),
+        producer: "csagent-native-collector".to_string(),
+        producer_instance: config.producer_instance.clone(),
+        trace_id: None,
+        causation_id: None,
+        occurred_at: occurred_at.clone(),
+        sent_at: occurred_at,
+        sequence,
+        idempotency_key: format!("qn-lab-{sequence}"),
+        payload: PlatformEventPayload {
+            platform: config.platform.clone(),
+            shop_id: config.shop_id.clone(),
+            account_id: Some(if config.operator_account.is_empty() {
+                "lab-operator".to_string()
+            } else {
+                config.operator_account.clone()
+            }),
+            conversation_id: Some("lab-conversation".to_string()),
+            actor: Some(Actor {
+                actor_type: "customer".to_string(),
+                id: "lab-buyer".to_string(),
+            }),
+            message: Some(MessageContent {
+                source_message_id: sequence_string.clone(),
+                message_type: "text".to_string(),
+                text,
+                attachments: None,
+            }),
+            source: Some(serde_json::json!({
+                "detection_source": "memory_signature",
+                "memory_address": format!("{address:016x}"),
+                "buyer_id": "lab-buyer",
+                "direction": "in",
+            })),
+        },
+    })
+}
+
+fn dotnet_ticks_to_rfc3339(ticks: i64) -> Option<String> {
+    const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+    let milliseconds = ticks
+        .checked_sub(DOTNET_UNIX_EPOCH_TICKS)?
+        .checked_div(10_000)?;
+    if milliseconds < 0 {
+        return None;
+    }
+    Some(csagent_proto::unix_millis_to_rfc3339(milliseconds as u64))
 }
 
 fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
@@ -141,25 +264,60 @@ fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
     use crate::config::CollectorConfig;
+    use crate::seen::SeenCache;
 
     #[test]
     fn deduplicates_events_across_overlapping_chunks() {
         let mut config = CollectorConfig::from_env();
-        let mut seen = HashSet::new();
+        let seen = SeenCache::new(1000);
         let mut events = Vec::new();
-        let payload = [0u8; 0];
-        let _ = payload;
-        // A real payload is exercised in events::tests; here we verify that
-        // repeated scanning of the same bytes does not create duplicates.
         let buffer = [MESSAGE_PACK_SIGNATURE.as_slice(), b"no-message"].concat();
-        scan_buffer(&mut config, &mut seen, &buffer, 0x1000, &mut events);
-        scan_buffer(&mut config, &mut seen, &buffer, 0x1000, &mut events);
+        scan_buffer(&mut config, &seen, &buffer, 0x1000, &mut events);
+        scan_buffer(&mut config, &seen, &buffer, 0x1000, &mut events);
 
         assert!(events.is_empty());
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn parses_lab_record_and_respects_deduplication() {
+        let mut config = CollectorConfig::from_env();
+        config.signature_text = "QNLKMSG".to_string();
+        let mut record = vec![0u8; 256];
+        record[0..7].copy_from_slice(b"QNLKMSG");
+        record[8..16].copy_from_slice(&42u64.to_le_bytes());
+        let ticks = 637_000_000_000_000_000i64;
+        record[16..24].copy_from_slice(&ticks.to_le_bytes());
+        let text = b"lab hello";
+        record[32..36].copy_from_slice(&(text.len() as i32).to_le_bytes());
+        record[36..36 + text.len()].copy_from_slice(text);
+
+        let seen = SeenCache::new(1000);
+        let mut events = Vec::new();
+        scan_buffer(&mut config, &seen, &record, 0x2000, &mut events);
+        scan_buffer(&mut config, &seen, &record, 0x2000, &mut events);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id, "qn-lab-42");
+        assert_eq!(
+            events[0].payload.message.as_ref().unwrap().text,
+            "lab hello"
+        );
+        assert_eq!(events[0].occurred_at, "2019-07-29T12:26:40.000Z");
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn json_parser_can_be_disabled() {
+        let mut config = CollectorConfig::from_env();
+        config.json_parser_enabled = false;
+        let seen = SeenCache::new(1000);
+        let mut events = Vec::new();
+        let buffer = [JSON_MID_SIGNATURE, b"x"].concat();
+        scan_buffer(&mut config, &seen, &buffer, 0, &mut events);
+
+        assert!(events.is_empty());
     }
 }

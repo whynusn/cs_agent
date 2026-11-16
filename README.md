@@ -205,7 +205,7 @@ The Vite dev server proxies `/health` and `/v1` to FastAPI on port `8765`.
 
 ## Windows collector package
 
-The Windows collector source and deployment scripts are in [collector/windows](collector/windows/README.md). It combines UIA triggers, bounded memory scanning, full-scan recovery, local outbox persistence, and idempotent POST delivery.
+The native collector is implemented in Rust and packaged from [native](native/README.md). It combines UIA, filesystem, and UDP activity triggers with bounded memory scanning, periodic full-scan recovery, a persistent bounded outbox, heartbeat metrics, and idempotent one-event-per-request POST delivery.
 
 ## Windows Native interaction
 
