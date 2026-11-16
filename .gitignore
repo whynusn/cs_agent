@@ -28,3 +28,6 @@ collector_lab/native/*.exe
 collector_lab/native/*.pdb
 data/backups/
 ui-reference/
+
+# ZCode workspace metadata
+.zcode/

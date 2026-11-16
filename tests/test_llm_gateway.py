@@ -2,8 +2,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from cs_agent.llm.gateway import LLMGateway
 from cs_agent.main import app
-from cs_agent.services.llm_gateway import LLMGateway
 
 
 def _endpoint(endpoint_id: str, *, priority: int, status: int, name: str | None = None) -> dict:
@@ -43,7 +43,7 @@ def test_gateway_routes_by_priority_and_falls_back_to_next_endpoint(monkeypatch)
         def __init__(self, **kwargs: object) -> None:
             super().__init__(transport=httpx.MockTransport(handler), **kwargs)
 
-    monkeypatch.setattr("cs_agent.services.llm_gateway.httpx.AsyncClient", MockClient)
+    monkeypatch.setattr("cs_agent.llm.gateway.httpx.AsyncClient", MockClient)
     store = app.state.store if hasattr(app.state, "store") else __import__("cs_agent.main", fromlist=["runtime"]).runtime.store
     _clear_endpoints(store)
     gateway = LLMGateway(store, circuit_threshold=1, circuit_open_seconds=60)
@@ -102,7 +102,7 @@ def test_gateway_requires_capability_match(monkeypatch):
         def __init__(self, **kwargs: object) -> None:
             super().__init__(transport=httpx.MockTransport(handler), **kwargs)
 
-    monkeypatch.setattr("cs_agent.services.llm_gateway.httpx.AsyncClient", MockClient)
+    monkeypatch.setattr("cs_agent.llm.gateway.httpx.AsyncClient", MockClient)
     store = __import__("cs_agent.main", fromlist=["runtime"]).runtime.store
     _clear_endpoints(store)
     endpoint = _endpoint("summary-only", priority=1, status=200)

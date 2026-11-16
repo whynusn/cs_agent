@@ -4,7 +4,7 @@ from fastapi import WebSocket
 from fastapi.testclient import TestClient
 
 from cs_agent.main import app, runtime
-from cs_agent.services.overlay import OverlayHub
+from cs_agent.overlay.hub import OverlayHub
 
 
 def test_overlay_http_action_acknowledges_push():

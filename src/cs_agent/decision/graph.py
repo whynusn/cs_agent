@@ -10,11 +10,8 @@ from typing import Any, Protocol, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from cs_agent.core.logging import log_event
-from cs_agent.schemas import DecisionRequest, DecisionResponse, KnowledgeUnit, OperatorSignal
-from cs_agent.services.agent_tools import AgentToolRegistry, ToolContext, default_tool_registry
-from cs_agent.services.decision import (
+from cs_agent.decision.drafting import (
     _REPLY_KINDS,
-    DecisionService,
     _action_steps,
     _clarifying_reply,
     _clean_reply,
@@ -25,9 +22,12 @@ from cs_agent.services.decision import (
     _split_replies,
     _topic,
 )
-from cs_agent.services.llm import LLMService
-from cs_agent.services.llm_gateway import LLMGateway
-from cs_agent.services.retrieval import retrieve
+from cs_agent.decision.legacy import DecisionService
+from cs_agent.decision.tools import AgentToolRegistry, ToolContext, default_tool_registry
+from cs_agent.knowledge.retrieval import retrieve
+from cs_agent.llm.gateway import LLMGateway
+from cs_agent.llm.legacy import LLMService
+from cs_agent.schemas import DecisionRequest, DecisionResponse, KnowledgeUnit, OperatorSignal
 from cs_agent.storage.sqlite import SQLiteStore
 
 LOGGER = logging.getLogger(__name__)
@@ -458,7 +458,7 @@ class LangGraphDecisionService:
     def _build_prompt(self, state: AgentState) -> tuple[str, str | list[dict[str, Any]]]:
         # Import late to keep the graph module independent from prompt formatting
         # details and avoid enlarging the public service surface.
-        from cs_agent.services.llm import decision_prompt
+        from cs_agent.llm.legacy import decision_prompt
 
         request = state["request"]
         generation_candidates = state.get("generation_candidates", [])

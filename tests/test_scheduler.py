@@ -3,8 +3,8 @@ import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from cs_agent.decision.scheduler import DecisionScheduler
 from cs_agent.schemas import DecisionResponse, KnowledgeUnit
-from cs_agent.services.scheduler import DecisionScheduler
 from cs_agent.storage.sqlite import SQLiteStore
 
 

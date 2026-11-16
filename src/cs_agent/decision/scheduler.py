@@ -6,13 +6,13 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cs_agent.core.logging import log_event
+from cs_agent.decision.graph import DecisionRuntime, create_decision_service
+from cs_agent.overlay.hub import OverlayHub
+from cs_agent.overlay.pushes import create_and_publish_push
 from cs_agent.schemas import DecisionHistoryItem, DecisionRequest
-from cs_agent.services.agent_runtime import DecisionRuntime, create_decision_service
-from cs_agent.services.overlay import OverlayHub
 from cs_agent.storage.sqlite import SQLiteStore
 
 LOGGER = logging.getLogger(__name__)
@@ -179,32 +179,13 @@ class DecisionScheduler:
         )
         if saved is None or self.hub is None:
             return saved
-        now = datetime.now(UTC)
-        push_payload = {
-            "type": "decision",
-            "session_id": session_id,
-            "session_key": str(session["session_key"]),
-            "decision_id": str(saved["decision_id"]),
-            "sequence": revision,
-            "expires_at": (now + timedelta(seconds=30)).isoformat(),
-            "replace_key": f"{session_id}:{revision}",
-            "decision": payload,
-        }
-        push = self.store.save_overlay_push(
+        await create_and_publish_push(
+            self.store,
+            self.hub,
             session_id=session_id,
             session_key=str(session["session_key"]),
             decision_id=str(saved["decision_id"]),
-            payload=push_payload,
-            expires_at=push_payload["expires_at"],
-        )
-        await self.hub.publish(push["payload"])
-        log_event(
-            LOGGER,
-            logging.INFO,
-            "decision.push.created",
-            session_id=session_id,
-            decision_id=str(saved["decision_id"]),
-            push_id=str(push["push_id"]),
-            sequence=revision,
+            payload=payload,
+            revision=revision,
         )
         return saved

@@ -374,3 +374,20 @@ class LLMConfigUpdate(BaseModel):
     api_key: str | None = None
     timeout_seconds: float = Field(default=8.0, ge=1.0, le=120.0)
     stream: bool = False
+
+
+class FocusHistoryEntry(BaseModel):
+    """One interaction-layer focus observation reported by the native agent."""
+
+    occurred_at: datetime
+    session_key: str | None = None
+    state: str = Field(min_length=1)
+    detail: str | None = None
+    agent_id: str | None = None
+
+
+class FocusHistoryBatch(BaseModel):
+    """Batch of focus observations uploaded asynchronously by the agent (trunk T7)."""
+
+    batch_id: str | None = None
+    entries: list[FocusHistoryEntry] = Field(min_length=1, max_length=500)

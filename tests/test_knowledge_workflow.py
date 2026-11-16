@@ -3,9 +3,9 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from cs_agent.decision.legacy import DecisionService
 from cs_agent.main import app, runtime
 from cs_agent.schemas import DecisionRequest
-from cs_agent.services.decision import DecisionService
 
 
 def _client() -> TestClient:

@@ -191,36 +191,3 @@ class SessionService:
             confidence=0.1,
             match_reason=["missing_account_and_conversation"],
         )
-
-    def merge_provisional(
-        self,
-        provisional_session_id: str,
-        *,
-        platform: str,
-        shop_id: str,
-        account_id: str,
-        conversation_id: str,
-    ) -> SessionResolution:
-        """Merge a provisional session into the stable business identity."""
-
-        provisional = self.store.get_session(provisional_session_id)
-        if provisional is None or provisional["state"] != "provisional":
-            raise ValueError("provisional session not found")
-        target = self.resolve(
-            platform=platform,
-            shop_id=shop_id,
-            account_id=account_id,
-            conversation_id=conversation_id,
-            evidence={"merged_from": provisional_session_id},
-        )
-        if target.session_id and target.session_id != provisional_session_id:
-            self.store.move_session_messages(provisional_session_id, target.session_id)
-            self.store.delete_session(provisional_session_id)
-            self.store.add_audit(
-                actor="session-service",
-                action="session.merged",
-                object_type="session",
-                object_id=target.session_id,
-                details={"from_session_id": provisional_session_id},
-            )
-        return target

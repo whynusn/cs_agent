@@ -3,8 +3,8 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from cs_agent.ingestion.sessions import session_key
 from cs_agent.main import app
-from cs_agent.services.sessions import session_key
 from cs_agent.storage.sqlite import SQLiteStore
 
 

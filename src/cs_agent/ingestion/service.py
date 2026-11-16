@@ -7,8 +7,8 @@ import logging
 from typing import Any
 
 from cs_agent.core.logging import log_event
+from cs_agent.ingestion.sessions import SessionService, parse_timestamp
 from cs_agent.schemas import Attachment, PlatformEvent, PlatformEventResponse
-from cs_agent.services.sessions import SessionService, parse_timestamp
 from cs_agent.storage.sqlite import SQLiteStore
 
 LOGGER = logging.getLogger(__name__)

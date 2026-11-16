@@ -43,7 +43,7 @@ class SQLiteStore:
     def ingestion(self):
         """Lazy standard-protocol ingestion facade bound to this store."""
 
-        from cs_agent.services.ingestion import IngestionService
+        from cs_agent.ingestion.service import IngestionService
 
         return IngestionService(self)
 
@@ -51,7 +51,7 @@ class SQLiteStore:
     def session_service(self):
         """Lazy canonical session facade bound to this store."""
 
-        from cs_agent.services.sessions import SessionService
+        from cs_agent.ingestion.sessions import SessionService
 
         return SessionService(self)
 
@@ -209,6 +209,18 @@ class SQLiteStore:
                     details TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS focus_history (
+                    entry_id TEXT PRIMARY KEY,
+                    agent_id TEXT,
+                    session_key TEXT,
+                    state TEXT NOT NULL,
+                    detail TEXT,
+                    occurred_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_focus_history_occurred
+                    ON focus_history (occurred_at DESC);
 
                 CREATE TABLE IF NOT EXISTS decisions (
                     decision_id TEXT PRIMARY KEY,
@@ -827,11 +839,6 @@ class SQLiteStore:
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._connection.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-        return _row_dict(row)
-
-    def get_session_by_key(self, session_key: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._connection.execute("SELECT * FROM sessions WHERE session_key = ?", (session_key,)).fetchone()
         return _row_dict(row)
 
     def get_session_by_identity(
@@ -1472,23 +1479,38 @@ class SQLiteStore:
             ).fetchone()
         return json.loads(row["payload"]) if row else None
 
-    def update_conversation_facts(self, conversation_id: str, snapshot: dict[str, Any]) -> None:
-        """Attach the latest external fact snapshot without changing event revision."""
+    def add_focus_history_entries(self, entries: list[dict[str, Any]]) -> int:
+        """Persist a batch of interaction-layer focus observations for audit."""
+
+        from uuid import uuid4
+
+        created_at = _utc_now().isoformat()
+        with self._lock, self._connection:
+            for entry in entries:
+                self._connection.execute(
+                    """
+                    INSERT INTO focus_history
+                        (entry_id, agent_id, session_key, state, detail, occurred_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"fh_{uuid4().hex}",
+                        entry.get("agent_id"),
+                        entry.get("session_key"),
+                        str(entry.get("state") or "unknown"),
+                        entry.get("detail"),
+                        str(entry.get("occurred_at") or created_at),
+                        created_at,
+                    ),
+                )
+        return len(entries)
+
+    def list_focus_history(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return the most recent focus observations in chronological order."""
 
         with self._lock:
-            row = self._connection.execute(
-                "SELECT revision, payload FROM conversations WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()
-            if row is None:
-                return
-            state = json.loads(row["payload"])
-            facts = state.get("fact_snapshots", {})
-            facts[str(snapshot.get("provider", "unknown"))] = snapshot
-            state["fact_snapshots"] = facts
-            state["facts_updated_at"] = _utc_now().isoformat()
-            with self._connection:
-                self._connection.execute(
-                    "UPDATE conversations SET payload = ? WHERE conversation_id = ?",
-                    (json.dumps(state, ensure_ascii=False), conversation_id),
-                )
+            rows = self._connection.execute(
+                "SELECT * FROM focus_history ORDER BY occurred_at DESC, created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_dict(row) or {} for row in reversed(rows)]

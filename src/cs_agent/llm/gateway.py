@@ -151,7 +151,7 @@ class LLMGateway:
     ) -> str:
         """Use configured multi-endpoints first, then the single legacy endpoint."""
 
-        from cs_agent.services.llm import LLMService
+        from cs_agent.llm.legacy import LLMService
 
         if self.store.list_llm_endpoints(enabled_only=True):
             try:
@@ -170,7 +170,7 @@ class LLMGateway:
     ):
         """Stream via multi-endpoints when available, otherwise via legacy adapter."""
 
-        from cs_agent.services.llm import LLMService
+        from cs_agent.llm.legacy import LLMService
 
         if self.store.list_llm_endpoints(enabled_only=True):
             try:

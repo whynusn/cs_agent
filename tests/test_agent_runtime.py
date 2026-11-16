@@ -2,13 +2,13 @@ import asyncio
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from cs_agent.schemas import DecisionRequest, KnowledgeUnit
-from cs_agent.services.agent_runtime import (
+from cs_agent.decision.graph import (
     LangGraphDecisionService,
     create_decision_service,
 )
-from cs_agent.services.decision import DecisionService
-from cs_agent.services.llm import decision_prompt
+from cs_agent.decision.legacy import DecisionService
+from cs_agent.llm.legacy import decision_prompt
+from cs_agent.schemas import DecisionRequest, KnowledgeUnit
 from cs_agent.storage.sqlite import SQLiteStore
 
 

@@ -1,7 +1,7 @@
 import importlib.util
 from pathlib import Path
 
-from cs_agent.services.ingestion import IngestionService
+from cs_agent.ingestion.service import IngestionService
 from cs_agent.storage.sqlite import SQLiteStore
 
 ROOT = Path(__file__).resolve().parents[1]

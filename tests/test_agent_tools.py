@@ -4,10 +4,10 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from cs_agent.decision.graph import LangGraphDecisionService
+from cs_agent.decision.tools import AgentToolRegistry, FunctionTool, ToolResult
 from cs_agent.main import app
 from cs_agent.schemas import DecisionRequest, KnowledgeUnit
-from cs_agent.services.agent_runtime import LangGraphDecisionService
-from cs_agent.services.agent_tools import AgentToolRegistry, FunctionTool, ToolResult
 from cs_agent.storage.sqlite import SQLiteStore
 
 
@@ -66,7 +66,7 @@ def test_registry_executes_selected_tools_and_isolates_failures(tmp_path):
         conversation_id="conv",
         message=context_message,
     )
-    from cs_agent.services.agent_tools import ToolContext
+    from cs_agent.decision.tools import ToolContext
 
     context = ToolContext(request=context_request, store=SQLiteStore(tmp_path / "registry.sqlite3"))
     results = asyncio.run(registry.execute(context))
