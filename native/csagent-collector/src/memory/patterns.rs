@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
 
 use crate::config::CollectorConfig;
-use crate::events::parse_message_pack;
-use crate::identity;
-use crate::json_events::parse_json_like;
 use crate::metrics;
-use crate::seen::SeenCache;
+use crate::normalize::dedup::SeenCache;
+use crate::normalize::identity;
+use crate::normalize::json_events::parse_json_like;
+use crate::normalize::msgpack_events::parse_message_pack;
 
 /// Counters for diagnosing memory signatures without dumping customer data.
 #[derive(Debug, Clone, Copy, Default)]
@@ -266,7 +266,7 @@ fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::config::CollectorConfig;
-    use crate::seen::SeenCache;
+    use crate::normalize::dedup::SeenCache;
 
     #[test]
     fn deduplicates_events_across_overlapping_chunks() {

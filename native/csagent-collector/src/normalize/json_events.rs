@@ -3,7 +3,7 @@
 use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
 
 use crate::config::CollectorConfig;
-use crate::events::is_operator_identity;
+use crate::normalize::msgpack_events::is_operator_identity;
 
 /// Parse a JSON-like chat record located around `offset`.
 pub fn parse_json_like(
@@ -106,13 +106,13 @@ pub fn parse_json_like(
     let sender = first_non_empty([
         sender_field
             .clone()
-            .and_then(|v| crate::events::clean_ali_id(Some(&v))),
+            .and_then(|v| crate::normalize::msgpack_events::clean_ali_id(Some(&v))),
         sender_target.clone(),
     ]);
     let receiver = first_non_empty([
         receiver_field
             .clone()
-            .and_then(|v| crate::events::clean_ali_id(Some(&v))),
+            .and_then(|v| crate::normalize::msgpack_events::clean_ali_id(Some(&v))),
         receiver_target.clone(),
     ]);
     let sender_is_operator = sender

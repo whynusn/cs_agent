@@ -3,7 +3,7 @@
 use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
 
 use crate::config::CollectorConfig;
-use crate::msgpack::{self, Value};
+use crate::normalize::msgpack::{self, Value};
 
 /// Parse one Qianniu chat MessagePack record.
 pub fn parse_message_pack(

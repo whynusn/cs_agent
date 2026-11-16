@@ -9,53 +9,11 @@
 
 mod app;
 mod config;
-mod events;
-mod identity;
-mod json_events;
 mod logging;
-#[cfg(windows)]
 mod memory;
-
-#[cfg(not(windows))]
-mod memory {
-    use std::sync::Arc;
-
-    use csagent_proto::PlatformEvent;
-
-    use crate::config::CollectorConfig;
-    use crate::seen::SeenCache;
-
-    /// Non-Windows placeholder so the orchestration code remains testable.
-    pub struct MemoryCollector;
-
-    impl MemoryCollector {
-        pub fn new(_seen: Arc<SeenCache>) -> Self {
-            Self
-        }
-
-        pub fn status(&self) -> &'static str {
-            "windows-only"
-        }
-
-        pub fn should_force_full(&self, _full_scan_interval_ms: u64) -> bool {
-            false
-        }
-
-        pub fn scan_once(
-            &mut self,
-            _config: &mut CollectorConfig,
-            _force_full: bool,
-        ) -> Vec<PlatformEvent> {
-            Vec::new()
-        }
-    }
-}
 mod metrics;
-mod msgpack;
+mod normalize;
 mod outbox;
-mod scan;
-mod seen;
-mod sender;
 mod single_instance;
 mod triggers;
 

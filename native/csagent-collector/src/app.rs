@@ -10,9 +10,9 @@ use crate::config::{machine_name, CollectorConfig};
 use crate::logging;
 use crate::memory::MemoryCollector;
 use crate::metrics;
+use crate::normalize::dedup::SeenCache;
+use crate::outbox::Sender;
 use crate::outbox::{EventQueue, OutboxStore};
-use crate::seen::SeenCache;
-use crate::sender::Sender;
 use crate::single_instance::SingleInstance;
 use crate::triggers::{FileWatcher, TriggerSignal, UdpWatcher, UiaWatcher};
 
