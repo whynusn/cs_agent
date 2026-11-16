@@ -14,10 +14,13 @@ local model, and no vector database.
 
 - `GET /healthz`
 - `POST /v1/platform/events/batch` — header `X-Collector-Token`
+- `POST /v1/platform/collectors/heartbeat` — header `X-Collector-Token`; registers a live collector
+- `GET /v1/platform/collectors` — current heartbeat registry snapshot
 - `GET /v1/sessions`
 - `GET /v1/sessions/{session_id}/messages`
 - `POST /v1/sessions/focus/resolve`
 - `GET /v1/overlay/focus` — current UIA focus session and diagnostic status
+- `GET /v1/overlay/focus/history` — bounded recent focus-pipeline trace
 - `GET /v1/overlay/pushes?since=0&token=...`
 
 SQLite runs in WAL mode with a 4 MiB page cache and memory-mapping disabled to keep RSS
@@ -93,6 +96,36 @@ observation/switch to stderr. When enabled it also appends the same records to
 (`native-log` or `uia`), `trigger` (`file-event` or `timer-poll`), the previous and
 current `session_key`, and the resulting status. The same records remain available in
 the bounded focus history endpoint.
+
+## Agent → server relay (T4/T5/T7)
+
+With `CS_AGENT_RELAY_URL` set, `csagent-agent.exe` also runs three relay threads toward
+the decision server. Unset (the packaged default) keeps the deployment local-only.
+
+- **T4 uplink** (`relay/uplink.rs`) — every batch accepted into the local store is first
+  written to the crash-safe relay outbox, then POSTed to `/v1/platform/events/batch` with
+  the same `X-Collector-Token/-Id/-Shop-Id` headers. 2xx deletes the spool file, 4xx
+  dead-letters it, 5xx/network errors retry with exponential backoff (capped at 30 s).
+- **T5 drafts WebSocket** (`relay/drafts_ws.rs`) — a synchronous `tungstenite` client
+  connects to `/v1/overlay/ws?token=...&last_sequence=<local max>`, sends `cache_state`
+  for every known session, replays missed pushes, caches each decision push into SQLite,
+  refreshes the overlay immediately when the push belongs to the focused session, and
+  answers with `ack`/`action` frames. Disconnections reconnect with backoff; `ping`
+  frames keep the link alive.
+- **T7 focus report** (`relay/focus_report.rs`) — the audit trail's focus trace is
+  drained and batch-POSTed to `/v1/agent/focus-history` every
+  `CS_AGENT_FOCUS_REPORT_INTERVAL_MS` milliseconds (default 5000).
+
+Relay environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CS_AGENT_RELAY_URL` | unset | Decision-server base URL; unset disables the relay |
+| `CS_AGENT_RELAY_OUTBOX_DIR` | `<data dir>/relay-outbox` | Crash-safe T4 spool directory |
+| `CS_AGENT_RELAY_WS_ENABLED` | `true` | Enable the T5 drafts WebSocket client |
+| `CS_AGENT_FOCUS_REPORT_INTERVAL_MS` | `5000` | T7 upload interval (1000–300000) |
+
+Relay logs contain counts and status codes only — never payloads or tokens.
 
 ## Run on Windows
 

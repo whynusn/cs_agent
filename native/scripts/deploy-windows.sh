@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Build and copy the native package to the Windows customer machine.
+# Relay configuration (CS_AGENT_RELAY_URL / CS_AGENT_RELAY_OUTBOX_DIR /
+# CS_AGENT_RELAY_WS_ENABLED / CS_AGENT_FOCUS_REPORT_INTERVAL_MS) is set on the
+# target machine in run-all.cmd, not baked into the package.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

@@ -10,12 +10,12 @@ The living full-system architecture page is [docs/architecture.html](docs/archit
 
 ```text
 Qianniu PC client
-  → local message collector
-  → POST /v1/platform/events/batch
-  → idempotent SQLite event store + canonical session resolution
-  → session message timeline
-  → decision scheduler (quiet window / max wait / stale-revision guard)
-  → SQLite decision + Overlay push / console
+  → csagent-collector.exe (UIA/file/UDP triggers + bounded memory scan)
+  → POST events → csagent-agent.exe (local SQLite store + focus + native overlay)
+  → T4 uplink: relay outbox → POST /v1/platform/events/batch
+  → decision server (FastAPI + LangGraph): sessions, scheduler, decisions
+  → T5 drafts: /v1/overlay/ws pushes → agent local cache → overlay card
+  → T7 focus report: POST /v1/agent/focus-history (batched, async)
 ```
 
 The service keeps these capabilities:
@@ -218,3 +218,36 @@ The primary Windows interaction path is now the native overlay embedded in `nati
 - no automatic sending to Qianniu.
 
 The legacy `windows_shell/` and `windows_overlay/` WinForms implementations have been removed. See [native/README.md](native/README.md) for the native build and deployment details.
+
+### Agent → server relay trunks (T4/T5/T7)
+
+When `CS_AGENT_RELAY_URL` is set, `csagent-agent.exe` connects the customer machine to the decision server:
+
+- **T4 event uplink** — accepted collector batches are spooled to a crash-safe relay outbox and POSTed to `/v1/platform/events/batch`; 2xx deletes, 4xx dead-letters, 5xx/network errors retry with backoff.
+- **T5 drafts WebSocket** — the agent subscribes to `/v1/overlay/ws`, replays missed pushes via `cache_state`/`sync`, caches every decision push locally (focus switches read the cache instead of re-pushing), and reports overlay `ack`/`action` back to the server.
+- **T7 focus history** — focus trace batches are uploaded to `POST /v1/agent/focus-history` every `CS_AGENT_FOCUS_REPORT_INTERVAL_MS` milliseconds.
+
+Relay environment variables (set on the customer machine):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CS_AGENT_RELAY_URL` | unset | Decision-server base URL; unset disables the relay entirely (local-only mode) |
+| `CS_AGENT_RELAY_OUTBOX_DIR` | `<data dir>/relay-outbox` | Crash-safe spool directory for undelivered T4 batches |
+| `CS_AGENT_RELAY_WS_ENABLED` | `true` | Subscribe to the T5 drafts WebSocket |
+| `CS_AGENT_FOCUS_REPORT_INTERVAL_MS` | `5000` | T7 focus-history upload interval (1000–300000) |
+
+Relay logs record only counts and status codes — never payloads or tokens.
+
+The server-side focus history API:
+
+```bash
+curl -X POST http://127.0.0.1:8765/v1/agent/focus-history -H 'Content-Type: application/json' -d '{"events":[...]}'
+curl http://127.0.0.1:8765/v1/agent/focus-history?limit=50
+```
+
+## Contract tests
+
+`schemas/v1` is pinned from three directions so the JSON Schemas, the Python server validation, and the Rust serde types cannot drift apart:
+
+- `tests/test_contract_schemas.py` — asserts `IngestionService.validate_standard` enforces every `platform_event` required field and that the server push/session/batch models match the schemas;
+- `native/csagent-proto/tests/contract_schemas.rs` — `include_str!`s the same schemas and the shared fixture (`tests/fixtures/qianniu_events.jsonl`), deserializes every fixture line into the native protocol types, and pins the wire field names.

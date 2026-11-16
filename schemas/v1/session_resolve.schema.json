@@ -3,12 +3,12 @@
   "$id": "https://cs-agent.local/schemas/v1/session_resolve.schema.json",
   "title": "CS Agent Session Resolve v1",
   "type": "object",
-  "required": ["matched", "state", "confidence", "match_reason", "candidates"],
+  "required": ["matched", "confidence", "match_reason", "candidates"],
   "properties": {
     "matched": {"type": "boolean"},
-    "state": {"enum": ["active", "waiting_customer", "waiting_agent", "escalated", "closed", "provisional", "ambiguous", "stale"]},
     "session_id": {"type": ["string", "null"], "format": "uuid"},
     "session_key": {"type": ["string", "null"], "pattern": "^v1/[^/]+/[^/]+/[^/]+/[^/]+$"},
+    "latest_push_sequence": {"type": "integer", "minimum": 0},
     "confidence": {"type": "number", "minimum": 0, "maximum": 1},
     "match_reason": {"type": "array", "items": {"type": "string"}},
     "candidates": {"type": "array", "items": {"type": "object"}}

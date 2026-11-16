@@ -127,6 +127,8 @@ class IngestionService:
 
         if not isinstance(event, dict):
             raise EventValidationError("SCHEMA_INVALID", "event must be an object")
+        if str(event.get("schema_version") or "").strip() != "1.0":
+            raise EventValidationError("SCHEMA_INVALID", "schema_version must be 1.0")
         event_id = str(event.get("event_id") or "").strip()
         message_type = str(event.get("message_type") or "").strip()
         payload = event.get("payload")
@@ -134,18 +136,26 @@ class IngestionService:
             raise EventValidationError("SCHEMA_INVALID", "event_id is required")
         if message_type not in _ALLOWED_MESSAGE_TYPES:
             raise EventValidationError("SCHEMA_INVALID", "message_type is invalid")
+        for field in ("producer", "producer_instance", "idempotency_key"):
+            if not str(event.get(field) or "").strip():
+                raise EventValidationError("SCHEMA_INVALID", f"{field} is required")
+        sequence = event.get("sequence")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            raise EventValidationError("SCHEMA_INVALID", "sequence must be a non-negative integer")
         if not isinstance(payload, dict):
             raise EventValidationError("SCHEMA_INVALID", "payload must be an object")
         platform = str(payload.get("platform") or "").strip()
         shop_id = str(payload.get("shop_id") or "").strip()
         if not platform or not shop_id:
             raise EventValidationError("SCHEMA_INVALID", "payload.platform and payload.shop_id are required")
-        if not str(event.get("occurred_at") or event.get("sent_at") or "").strip():
-            raise EventValidationError("SCHEMA_INVALID", "occurred_at is required")
+        for field in ("occurred_at", "sent_at"):
+            if not str(event.get(field) or "").strip():
+                raise EventValidationError("SCHEMA_INVALID", f"{field} is required")
         try:
             parse_timestamp(event.get("occurred_at") or event.get("sent_at"))
+            parse_timestamp(event.get("sent_at") or event.get("occurred_at"))
         except (ValueError, TypeError) as exc:
-            raise EventValidationError("SCHEMA_INVALID", "occurred_at is invalid") from exc
+            raise EventValidationError("SCHEMA_INVALID", "event timestamp is invalid") from exc
         if message_type == "platform.message.created":
             message = payload.get("message")
             if not isinstance(message, dict):

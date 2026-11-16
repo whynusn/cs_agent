@@ -18,6 +18,14 @@ set CS_AGENT_FOCUS_LOG_POLL_INTERVAL_MS=250
 if not defined CS_AGENT_FOCUS_VERBOSE_LOG set CS_AGENT_FOCUS_VERBOSE_LOG=0
 set CS_AGENT_FOCUS_WATCH_MODE=auto
 
+rem --- Agent -> decision-server relay (T4 uplink / T5 drafts WS / T7 focus report).
+rem --- CS_AGENT_RELAY_URL must stay unset for a local-only deployment; set it to
+rem --- the decision-server base URL to enable the relay trunks.
+rem set CS_AGENT_RELAY_URL=http://127.0.0.1:8765
+rem set CS_AGENT_RELAY_OUTBOX_DIR=%LOCALAPPDATA%\CsAgent\native-agent\relay-outbox
+set CS_AGENT_RELAY_WS_ENABLED=1
+set CS_AGENT_FOCUS_REPORT_INTERVAL_MS=5000
+
 set CS_AGENT_SERVER_URL=http://127.0.0.1:8765
 set CS_AGENT_COLLECTOR_TOKEN=local-dev-token
 set CS_AGENT_COLLECTOR_ID=native-collector-1
