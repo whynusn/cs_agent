@@ -17,10 +17,17 @@ frontend/data/
 # Large third-party reverse-engineering/lab dependencies are not product source.
 collector_lab/upstream/
 
-# Windows build outputs
-windows_overlay/bin/
-windows_overlay/obj/
-windows_overlay/publish/
+# Windows and native build outputs
+native/target/
+native/dist/
+collector/windows/bin/
+collector/tests/**/bin/
+collector/tests/**/obj/
+collector/windows/obj/
+collector/windows/publish/
+release/
 collector_lab/native/*.dll
 collector_lab/native/*.exe
 collector_lab/native/*.pdb
+data/backups/
+ui-reference/

@@ -14,236 +14,7 @@ namespace CsAgent.Collector
 {
     internal static class CollectorVersion
     {
-        public const string Value = "2.0.0-alpha2";
-    }
-
-    internal sealed class CollectorConfig
-    {
-        public string ConfigPath = "";
-        public string ServerUrl = "http://127.0.0.1:8765";
-        public string Token = "";
-        public string CollectorId = "";
-        public string ShopId = "unknown-shop";
-        public string OperatorAccount = "";
-        public string Platform = "taobao";
-
-        public bool MemoryEnabled = true;
-        public List<string> ProcessNames = new List<string>(new string[] { "Qianniu", "qianniu", "AliWorkbench", "QianniuLikeTarget64" });
-        public string SignatureText = "QNLKMSG";
-        public bool JsonParserEnabled = true;
-        public int FastIntervalMs = 250;
-        public int SlowIntervalMs = 5000;
-        public int FullIntervalMs = 15000;
-        public int FastHoldMs = 30000;
-        public int MaxChunkBytes = 8 * 1024 * 1024;
-        public int MaxHotWindowBytes = 4 * 1024 * 1024;
-        public int MaxEventsPerFullScan = 2000;
-        public int MaxSeenEvents = 100000;
-        public bool DebugDumpEmpty = false;
-
-        public bool UiaEnabled = true;
-        public int UiaPollIntervalMs = 1000;
-        public int UiaMaxNodes = 240;
-
-        public bool FileEnabled = false;
-        public List<string> FilePathPatterns = new List<string>();
-
-        public bool UdpEnabled = false;
-        public int UdpPort = 0;
-
-        public int HttpTimeoutMs = 8000;
-        public int HeartbeatIntervalMs = 30000;
-        public int RetryDelayMs = 2000;
-        public int MaxPendingEvents = 5000;
-        public int MaxOutboxFiles = 20000;
-        public long MaxOutboxBytes = 256L * 1024 * 1024;
-        public string LogDirectory = "";
-
-        private static string GetString(Dictionary<string, string> map, string key, string fallback)
-        {
-            string value;
-            if (map.TryGetValue(key, out value) && !string.IsNullOrWhiteSpace(value)) return value.Trim();
-            return fallback;
-        }
-
-        private static int GetInt(Dictionary<string, string> map, string key, int fallback)
-        {
-            string value;
-            if (!map.TryGetValue(key, out value) || string.IsNullOrWhiteSpace(value)) return fallback;
-            int parsed;
-            if (int.TryParse(value.Trim(), out parsed)) return parsed;
-            return fallback;
-        }
-
-        private static long GetLong(Dictionary<string, string> map, string key, long fallback)
-        {
-            string value;
-            if (!map.TryGetValue(key, out value) || string.IsNullOrWhiteSpace(value)) return fallback;
-            long parsed;
-            if (long.TryParse(value.Trim(), out parsed)) return parsed;
-            return fallback;
-        }
-
-        private static bool GetBool(Dictionary<string, string> map, string key, bool fallback)
-        {
-            string value;
-            if (!map.TryGetValue(key, out value) || string.IsNullOrWhiteSpace(value)) return fallback;
-            value = value.Trim().ToLowerInvariant();
-            if (value == "1" || value == "true" || value == "yes" || value == "on") return true;
-            if (value == "0" || value == "false" || value == "no" || value == "off") return false;
-            return fallback;
-        }
-
-        private static List<string> GetList(Dictionary<string, string> map, string key, List<string> fallback)
-        {
-            string value;
-            if (!map.TryGetValue(key, out value) || string.IsNullOrWhiteSpace(value)) return fallback;
-            return value.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(item => item.Trim()).Where(item => item.Length > 0).ToList();
-        }
-
-        public static CollectorConfig Load(string[] args)
-        {
-            string explicitPath = null;
-            for (int i = 0; i < args.Length - 1; i++)
-            {
-                if (string.Equals(args[i], "-c", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(args[i], "--config", StringComparison.OrdinalIgnoreCase))
-                {
-                    explicitPath = args[i + 1];
-                }
-            }
-
-            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-            string localPath = Path.Combine(exeDir, "collector.ini");
-            string appDataPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CsAgent", "collector.ini");
-            string path = null;
-            if (!string.IsNullOrEmpty(explicitPath) && File.Exists(explicitPath)) path = explicitPath;
-            else if (File.Exists(localPath)) path = localPath;
-            else if (File.Exists(appDataPath)) path = appDataPath;
-
-            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (path != null)
-            {
-                string section = "";
-                foreach (string rawLine in File.ReadAllLines(path))
-                {
-                    string line = rawLine.Trim();
-                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
-                    if (line.StartsWith("[") && line.EndsWith("]"))
-                    {
-                        section = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
-                        continue;
-                    }
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string key = section + "." + line.Substring(0, eq).Trim().ToLowerInvariant();
-                    map[key] = line.Substring(eq + 1).Trim();
-                }
-            }
-
-            CollectorConfig config = new CollectorConfig();
-            config.ConfigPath = path ?? "";
-            config.ServerUrl = GetString(map, "server.url", config.ServerUrl).TrimEnd('/');
-            config.Token = GetString(map, "server.token", Environment.GetEnvironmentVariable("CS_AGENT_COLLECTOR_TOKEN") ?? "");
-            config.ShopId = GetString(map, "collector.shop_id", Environment.GetEnvironmentVariable("CS_AGENT_SHOP_ID") ?? config.ShopId);
-            config.Platform = GetString(map, "collector.platform", config.Platform);
-            config.OperatorAccount = GetString(map, "collector.operator_account", Environment.UserName ?? "");
-            config.CollectorId = GetString(map, "collector.id", Environment.MachineName ?? "collector");
-            config.MemoryEnabled = GetBool(map, "memory.enabled", config.MemoryEnabled);
-            config.ProcessNames = GetList(map, "memory.process_names", config.ProcessNames);
-            config.SignatureText = GetString(map, "memory.signature_text", config.SignatureText);
-            config.JsonParserEnabled = GetBool(map, "memory.json_parser_enabled", config.JsonParserEnabled);
-            config.FastIntervalMs = Math.Max(50, GetInt(map, "memory.fast_interval_ms", config.FastIntervalMs));
-            config.SlowIntervalMs = Math.Max(config.FastIntervalMs, GetInt(map, "memory.slow_interval_ms", config.SlowIntervalMs));
-            config.FullIntervalMs = Math.Max(1000, GetInt(map, "memory.full_interval_ms", config.FullIntervalMs));
-            config.FastHoldMs = Math.Max(1000, GetInt(map, "memory.fast_hold_ms", config.FastHoldMs));
-            config.MaxChunkBytes = Math.Max(64 * 1024, GetInt(map, "memory.max_chunk_bytes", config.MaxChunkBytes));
-            config.MaxHotWindowBytes = Math.Max(64 * 1024, GetInt(map, "memory.max_hot_window_bytes", config.MaxHotWindowBytes));
-            config.MaxEventsPerFullScan = Math.Max(1, GetInt(map, "memory.max_events_per_full_scan", config.MaxEventsPerFullScan));
-            config.MaxSeenEvents = Math.Max(1000, GetInt(map, "memory.max_seen_events", config.MaxSeenEvents));
-            config.DebugDumpEmpty = GetBool(map, "memory.debug_dump_empty", config.DebugDumpEmpty);
-            config.UiaEnabled = GetBool(map, "uia.enabled", config.UiaEnabled);
-            config.UiaPollIntervalMs = Math.Max(100, GetInt(map, "uia.poll_interval_ms", config.UiaPollIntervalMs));
-            config.UiaMaxNodes = Math.Max(20, GetInt(map, "uia.max_nodes", config.UiaMaxNodes));
-            config.FileEnabled = GetBool(map, "file.enabled", config.FileEnabled);
-            config.FilePathPatterns = GetList(map, "file.paths", config.FilePathPatterns);
-            config.UdpEnabled = GetBool(map, "udp.enabled", config.UdpEnabled);
-            config.UdpPort = GetInt(map, "udp.port", config.UdpPort);
-            config.HttpTimeoutMs = Math.Max(1000, GetInt(map, "server.timeout_ms", config.HttpTimeoutMs));
-            config.HeartbeatIntervalMs = Math.Max(5000, GetInt(map, "server.heartbeat_interval_ms", config.HeartbeatIntervalMs));
-            config.RetryDelayMs = Math.Max(250, GetInt(map, "server.retry_delay_ms", config.RetryDelayMs));
-            config.MaxPendingEvents = Math.Max(1, GetInt(map, "outbox.max_pending_events", config.MaxPendingEvents));
-            config.MaxOutboxFiles = Math.Max(100, GetInt(map, "outbox.max_files", config.MaxOutboxFiles));
-            config.MaxOutboxBytes = Math.Max(1024L * 1024, GetLong(map, "outbox.max_bytes", config.MaxOutboxBytes));
-            config.LogDirectory = GetString(map, "log.directory", Path.Combine(exeDir, "logs"));
-            return config;
-        }
-    }
-
-    internal static class Log
-    {
-        private static readonly object Lock = new object();
-        private static string _path;
-
-        public static void Initialize(string directory)
-        {
-            try
-            {
-                Directory.CreateDirectory(directory);
-                _path = Path.Combine(directory, "collector.log");
-            }
-            catch
-            {
-                _path = null;
-            }
-        }
-
-        public static void Info(string eventName, params string[] fields) { Write("INFO", eventName, fields); }
-        public static void Warn(string eventName, params string[] fields) { Write("WARN", eventName, fields); }
-        public static void Error(string eventName, params string[] fields) { Write("ERROR", eventName, fields); }
-
-        private static void Write(string level, string eventName, string[] fields)
-        {
-            string line = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'") + " " + level + " " + eventName;
-            if (fields != null)
-            {
-                for (int i = 0; i + 1 < fields.Length; i += 2)
-                {
-                    line += " " + fields[i] + "=" + Encode(fields[i + 1]);
-                }
-            }
-            line += Environment.NewLine;
-            if (_path != null)
-            {
-                try
-                {
-                    lock (Lock)
-                    {
-                        File.AppendAllText(_path, line, Encoding.UTF8);
-                        FileInfo info = new FileInfo(_path);
-                        if (info.Length > 10 * 1024 * 1024)
-                        {
-                            string backup = _path + ".1";
-                            if (File.Exists(backup)) File.Delete(backup);
-                            File.Move(_path, backup);
-                        }
-                    }
-                }
-                catch { }
-            }
-            try { Console.Write(line); } catch { }
-        }
-
-        private static string Encode(string value)
-        {
-            if (value == null) return "";
-            bool needsQuote = value.IndexOf(' ') >= 0 || value.IndexOf('"') >= 0 || value.IndexOf('=') >= 0;
-            string safe = value.Replace("\r", "\\r").Replace("\n", "\\n");
-            return needsQuote ? "\"" + safe.Replace("\"", "\\\"") + "\"" : safe;
-        }
+        public const string Value = "2.0.0-alpha3";
     }
 
     internal sealed class OutboxStats
@@ -448,8 +219,13 @@ namespace CsAgent.Collector
             map["event_id"] = message.EventId;
             map["mid"] = message.Mid;
             map["conversation_id"] = message.ConversationId;
+            map["platform_session_id"] = message.PlatformSessionId;
             map["buyer_id"] = message.BuyerId;
             map["operator_account"] = message.OperatorAccount;
+            map["sender_id"] = message.SenderId;
+            map["receiver_id"] = message.ReceiverId;
+            map["sender_role"] = message.SenderRole;
+            map["receiver_role"] = message.ReceiverRole;
             map["message_text"] = message.MessageText;
             map["occurred_at"] = message.OccurredAt.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
             map["direction"] = message.Direction;
@@ -534,8 +310,13 @@ namespace CsAgent.Collector
                         message.EventId = Convert.ToString(map["event_id"]);
                         message.Mid = Get(map, "mid");
                         message.ConversationId = Get(map, "conversation_id");
+                        message.PlatformSessionId = Get(map, "platform_session_id");
                         message.BuyerId = Get(map, "buyer_id");
                         message.OperatorAccount = Get(map, "operator_account");
+                        message.SenderId = Get(map, "sender_id");
+                        message.ReceiverId = Get(map, "receiver_id");
+                        message.SenderRole = Get(map, "sender_role", "customer");
+                        message.ReceiverRole = Get(map, "receiver_role", "agent");
                         message.MessageText = Get(map, "message_text");
                         message.Direction = Get(map, "direction", "in");
                         message.MessageType = Get(map, "message_type", "text");
@@ -682,23 +463,6 @@ namespace CsAgent.Collector
         }
 
         public bool Wait(int milliseconds) { return _event.WaitOne(milliseconds); }
-    }
-
-    internal sealed class CollectedMessage
-    {
-        public string EventId;
-        public string Mid;
-        public string ConversationId;
-        public string BuyerId;
-        public string OperatorAccount;
-        public string MessageText;
-        public DateTime OccurredAt;
-        public string Direction = "in";
-        public string MessageType = "text";
-        public string DetectionSource;
-        public ulong Sequence;
-        public long OrderKey;
-        public ulong MemoryAddress;
     }
 
     internal sealed class MemoryRegion
@@ -1092,6 +856,7 @@ namespace CsAgent.Collector
         private void ScanBuffer(byte[] buffer, int start, int length, long absoluteBase, List<CollectedMessage> messages, RegionCandidate candidate)
         {
             int end = start + length;
+            OperatorIdentityDiscovery.ScanBuffer(_config, buffer, start, length);
             foreach (MemoryPattern pattern in _patterns)
             {
                 int first = pattern.Bytes[0];
@@ -1112,12 +877,12 @@ namespace CsAgent.Collector
                     }
                     else if (string.Equals(pattern.Name, "qn_msgpack", StringComparison.Ordinal))
                     {
-                        message = ParseMessagePack(buffer, i, end, absoluteBase + i);
+                        message = QianniuMessagePackParser.Parse(buffer, i, end, absoluteBase + i, _config);
                     }
                     else
                     {
                         bool requireEnvelope = string.Equals(pattern.Name, "sid_json", StringComparison.Ordinal);
-                        message = ParseJsonLike(buffer, i, end, pattern.IsUtf16, absoluteBase + i, requireEnvelope);
+                        message = QianniuJsonLikeParser.Parse(buffer, i, end, pattern.IsUtf16, absoluteBase + i, requireEnvelope, _config);
                     }
                     if (message != null)
                     {
@@ -1155,379 +920,6 @@ namespace CsAgent.Collector
             };
         }
 
-        private CollectedMessage ParseJsonLike(byte[] buffer, int offset, int end, bool utf16, long address, bool requireEnvelope)
-        {
-            try
-            {
-                int back = utf16 ? 8192 : 4096;
-                int forward = utf16 ? 16384 : 8192;
-                int start = Math.Max(0, offset - back);
-                int stop = Math.Min(end, offset + forward);
-                if (utf16)
-                {
-                    int remainder = start % 2;
-                    if (remainder != 0) start -= remainder;
-                }
-                string chunk = utf16
-                    ? Encoding.Unicode.GetString(buffer, start, stop - start)
-                    : Encoding.UTF8.GetString(buffer, start, stop - start);
-                string mid = ExtractStringField(chunk, new string[] { "mid", "messageId", "msgId" });
-                if (string.IsNullOrWhiteSpace(mid)) return null;
-                string content = ExtractStringField(chunk, new string[] { "content", "text", "message", "msg" });
-                string sid = ExtractStringField(chunk, new string[] { "sid", "sessionId" });
-                string cid = ExtractStringField(chunk, new string[] { "cid", "conversationId", "conversation_id" });
-                string conversation = !string.IsNullOrWhiteSpace(sid) ? sid : cid;
-                string buyer = ExtractStringField(chunk, new string[] { "buyerId", "buyer_id", "buyer", "unb", "fromUserId" });
-                string sender = ExtractStringField(chunk, new string[] { "sender", "fromUser", "from" });
-                string receiver = ExtractStringField(chunk, new string[] { "receiver", "toUser", "to" });
-                string messageType = ExtractStringField(chunk, new string[] { "msgType", "messageType", "type" });
-                string timeValue = ExtractStringField(chunk, new string[] { "occurredAt", "occurred_at", "time", "timestamp", "createTime" });
-
-                bool hasEnvelope = !string.IsNullOrWhiteSpace(sid) || !string.IsNullOrWhiteSpace(sender) ||
-                                   !string.IsNullOrWhiteSpace(receiver) || !string.IsNullOrWhiteSpace(content);
-                if (requireEnvelope && !hasEnvelope) return null;
-                if (!requireEnvelope && !hasEnvelope) return null;
-                if (string.IsNullOrWhiteSpace(content) && string.Equals(messageType, "version", StringComparison.OrdinalIgnoreCase)) return null;
-
-                DateTime occurred = DateTime.UtcNow;
-                if (!string.IsNullOrWhiteSpace(timeValue))
-                {
-                    long numeric;
-                    if (long.TryParse(timeValue, out numeric))
-                    {
-                        if (numeric > 1000000000000L) occurred = DateTimeOffset.FromUnixTimeMilliseconds(numeric).UtcDateTime;
-                        else if (numeric > 1000000000L) occurred = DateTimeOffset.FromUnixTimeSeconds(numeric).UtcDateTime;
-                    }
-                    else
-                    {
-                        DateTime parsed;
-                        if (DateTime.TryParse(timeValue, out parsed)) occurred = parsed.ToUniversalTime();
-                    }
-                }
-
-                string conversationId = conversation;
-                if (string.IsNullOrWhiteSpace(conversationId)) conversationId = (_config.ShopId + "." + (string.IsNullOrWhiteSpace(buyer) ? "unknown" : buyer) + "#" + _config.CollectorId);
-                string operatorAccount = _config.OperatorAccount;
-                if (!string.IsNullOrWhiteSpace(receiver) && !string.Equals(receiver, sender, StringComparison.Ordinal)) operatorAccount = receiver;
-                else if (!string.IsNullOrWhiteSpace(sender)) operatorAccount = sender;
-                string direction = "in";
-                if (!string.IsNullOrWhiteSpace(sender) && string.Equals(sender, operatorAccount, StringComparison.OrdinalIgnoreCase)) direction = "out";
-                if (string.IsNullOrWhiteSpace(buyer))
-                {
-                    if (!string.IsNullOrWhiteSpace(sender) && !string.Equals(sender, operatorAccount, StringComparison.OrdinalIgnoreCase)) buyer = sender;
-                    else buyer = receiver;
-                }
-
-                CollectedMessage message = new CollectedMessage
-                {
-                    EventId = "qn-" + mid,
-                    Mid = mid,
-                    ConversationId = conversationId,
-                    BuyerId = buyer,
-                    OperatorAccount = operatorAccount,
-                    MessageText = content ?? "",
-                    OccurredAt = occurred,
-                    Direction = direction,
-                    MessageType = string.IsNullOrWhiteSpace(messageType) ? "text" : messageType,
-                    DetectionSource = "memory_json",
-                    OrderKey = occurred.Ticks,
-                    MemoryAddress = (ulong)address
-                };
-                if (_config.DebugDumpEmpty && string.IsNullOrEmpty(message.MessageText))
-                {
-                    DumpMemoryWindow(buffer, start, stop, address, mid);
-                }
-                return message;
-            }
-            catch { return null; }
-        }
-
-        private CollectedMessage ParseMessagePack(byte[] buffer, int offset, int end, long address)
-        {
-            try
-            {
-                int consumed;
-                object value = DecodeMessagePack(buffer, offset, end, out consumed);
-                Dictionary<object, object> top = AsMap(value);
-                if (top == null) return null;
-                object bodyValue;
-                if (!top.TryGetValue(1L, out bodyValue)) return null;
-                Dictionary<object, object> body = AsMap(bodyValue);
-                if (body == null) return null;
-
-                object conversationValue;
-                body.TryGetValue(2L, out conversationValue);
-                string conversationId = AsText(conversationValue);
-                object messageIdValue;
-                body.TryGetValue(3L, out messageIdValue);
-                string messageId = AsText(messageIdValue);
-                if (string.IsNullOrWhiteSpace(messageId)) return null;
-                object timeValue;
-                body.TryGetValue(5L, out timeValue);
-                if (timeValue == null) return null;
-                long timestamp = Convert.ToInt64(timeValue);
-                if (timestamp <= 1000000000000L) return null;
-
-                object contentRootValue;
-                if (!body.TryGetValue(6L, out contentRootValue)) return null;
-                Dictionary<object, object> contentRoot = AsMap(contentRootValue);
-                if (contentRoot == null) return null;
-                object contentValue;
-                if (!contentRoot.TryGetValue(2L, out contentValue)) return null;
-                Dictionary<object, object> contentMap = AsMap(contentValue);
-                if (contentMap == null) return null;
-                object textValue;
-                contentMap.TryGetValue(1L, out textValue);
-                string messageText = AsText(textValue);
-                if (string.IsNullOrWhiteSpace(messageText)) return null;
-
-                Dictionary<object, object> metadata = AsMap(contentMap[2L]);
-                if (metadata == null) metadata = new Dictionary<object, object>();
-                object pushValue;
-                Dictionary<object, object> pushMetadata = null;
-                if (body.TryGetValue(10L, out pushValue))
-                {
-                    pushMetadata = AsMap(pushValue);
-                }
-                string senderNick = GetMapString(metadata, "sender_nick");
-                string receiverNick = GetMapString(metadata, "receiver_nick");
-                if (string.IsNullOrWhiteSpace(senderNick) && pushMetadata != null) senderNick = GetMapString(pushMetadata, "sender_nick");
-                if (string.IsNullOrWhiteSpace(receiverNick) && pushMetadata != null) receiverNick = GetMapString(pushMetadata, "receiver_nick");
-                string sender = CleanAliId(senderNick);
-                string receiver = CleanAliId(receiverNick);
-                if (string.IsNullOrWhiteSpace(sender) || string.IsNullOrWhiteSpace(receiver)) return null;
-
-                string pushType = pushMetadata == null ? null : GetMapString(pushMetadata, "pushMsgType");
-                if (!string.IsNullOrWhiteSpace(pushType) && !string.Equals(pushType, "bc_chat", StringComparison.Ordinal)) return null;
-
-                string direction = "in";
-                string buyer = sender;
-                string operatorAccount = receiver;
-                if (!string.IsNullOrWhiteSpace(_config.OperatorAccount))
-                {
-                    if (string.Equals(sender, _config.OperatorAccount, StringComparison.OrdinalIgnoreCase))
-                    {
-                        direction = "out";
-                        buyer = receiver;
-                        operatorAccount = sender;
-                    }
-                    else if (string.Equals(receiver, _config.OperatorAccount, StringComparison.OrdinalIgnoreCase))
-                    {
-                        operatorAccount = receiver;
-                    }
-                }
-
-                return new CollectedMessage
-                {
-                    EventId = "qn-" + messageId,
-                    Mid = messageId,
-                    ConversationId = string.IsNullOrWhiteSpace(conversationId) ? (_config.ShopId + "." + buyer + "#" + _config.CollectorId) : conversationId,
-                    BuyerId = buyer,
-                    OperatorAccount = operatorAccount,
-                    MessageText = messageText,
-                    OccurredAt = DateTimeOffset.FromUnixTimeMilliseconds(timestamp).UtcDateTime,
-                    Direction = direction,
-                    MessageType = "text",
-                    DetectionSource = "memory_msgpack",
-                    Sequence = (ulong)timestamp,
-                    OrderKey = timestamp,
-                    MemoryAddress = (ulong)address
-                };
-            }
-            catch { return null; }
-        }
-
-        private static Dictionary<object, object> AsMap(object value)
-        {
-            return value as Dictionary<object, object>;
-        }
-
-        private static string AsText(object value)
-        {
-            return value as string;
-        }
-
-        private static string GetMapString(Dictionary<object, object> map, string key)
-        {
-            if (map == null || string.IsNullOrEmpty(key)) return null;
-            object value;
-            if (!map.TryGetValue(key, out value)) return null;
-            return value as string;
-        }
-
-        private static string CleanAliId(string nick)
-        {
-            if (string.IsNullOrWhiteSpace(nick)) return null;
-            string value = nick;
-            int colon = value.IndexOf(':');
-            if (colon >= 0) value = value.Substring(0, colon);
-            if (value.StartsWith("cntaobao", StringComparison.OrdinalIgnoreCase)) value = value.Substring("cntaobao".Length);
-            return value.Trim();
-        }
-
-        private static object DecodeMessagePack(byte[] buffer, int offset, int end, out int consumed)
-        {
-            int o = offset;
-            if (o >= end) throw new EndOfStreamException();
-            byte code = buffer[o++];
-            object result;
-            if (code <= 0x7f)
-            {
-                result = (long)code;
-            }
-            else if (code >= 0xe0)
-            {
-                result = (long)(sbyte)code;
-            }
-            else if (code >= 0x80 && code <= 0x8f)
-            {
-                int count = code & 0x0f;
-                Dictionary<object, object> map = new Dictionary<object, object>();
-                for (int i = 0; i < count; i++)
-                {
-                    int keyConsumed;
-                    object key = DecodeMessagePack(buffer, o, end, out keyConsumed);
-                    o += keyConsumed;
-                    int valueConsumed;
-                    object item = DecodeMessagePack(buffer, o, end, out valueConsumed);
-                    o += valueConsumed;
-                    if (key is Dictionary<object, object> || key is List<object>) key = "complex_key";
-                    map[key] = item;
-                }
-                result = map;
-            }
-            else if (code >= 0x90 && code <= 0x9f)
-            {
-                int count = code & 0x0f;
-                List<object> list = new List<object>(count);
-                for (int i = 0; i < count; i++)
-                {
-                    int itemConsumed;
-                    object item = DecodeMessagePack(buffer, o, end, out itemConsumed);
-                    o += itemConsumed;
-                    list.Add(item);
-                }
-                result = list;
-            }
-            else if (code >= 0xa0 && code <= 0xbf)
-            {
-                int count = code & 0x1f;
-                if (o + count > end) throw new EndOfStreamException();
-                result = Encoding.UTF8.GetString(buffer, o, count);
-                o += count;
-            }
-            else if (code == 0xc0)
-            {
-                result = null;
-            }
-            else if (code == 0xc2)
-            {
-                result = false;
-            }
-            else if (code == 0xc3)
-            {
-                result = true;
-            }
-            else if (code == 0xc4 || code == 0xc5 || code == 0xc6)
-            {
-                long count = code == 0xc4 ? buffer[o] : (code == 0xc5 ? ((buffer[o] << 8) | buffer[o + 1]) : ((buffer[o] << 24) | (buffer[o + 1] << 16) | (buffer[o + 2] << 8) | buffer[o + 3]));
-                o += code == 0xc4 ? 1 : (code == 0xc5 ? 2 : 4);
-                if (count < 0 || o + count > end) throw new EndOfStreamException();
-                byte[] bytes = new byte[count];
-                Array.Copy(buffer, o, bytes, 0, count);
-                o += (int)count;
-                result = bytes;
-            }
-            else if (code == 0xcc)
-            {
-                result = (long)buffer[o]; o += 1;
-            }
-            else if (code == 0xcd)
-            {
-                result = (long)((buffer[o] << 8) | buffer[o + 1]); o += 2;
-            }
-            else if (code == 0xce)
-            {
-                result = (long)((buffer[o] << 24) | (buffer[o + 1] << 16) | (buffer[o + 2] << 8) | buffer[o + 3]); o += 4;
-            }
-            else if (code == 0xcf)
-            {
-                ulong value = 0;
-                for (int i = 0; i < 8; i++) value = (value << 8) | buffer[o + i];
-                o += 8;
-                result = (long)value;
-            }
-            else if (code == 0xd0)
-            {
-                result = (long)(sbyte)buffer[o]; o += 1;
-            }
-            else if (code == 0xd1)
-            {
-                result = (long)(short)((buffer[o] << 8) | buffer[o + 1]); o += 2;
-            }
-            else if (code == 0xd2)
-            {
-                result = (long)(int)((buffer[o] << 24) | (buffer[o + 1] << 16) | (buffer[o + 2] << 8) | buffer[o + 3]); o += 4;
-            }
-            else if (code == 0xd3)
-            {
-                long value = 0;
-                for (int i = 0; i < 8; i++) value = (value << 8) | buffer[o + i];
-                o += 8;
-                result = value;
-            }
-            else if (code == 0xd9 || code == 0xda || code == 0xdb)
-            {
-                long count;
-                if (code == 0xd9) { count = buffer[o]; o += 1; }
-                else if (code == 0xda) { count = (buffer[o] << 8) | buffer[o + 1]; o += 2; }
-                else { count = (buffer[o] << 24) | (buffer[o + 1] << 16) | (buffer[o + 2] << 8) | buffer[o + 3]; o += 4; }
-                if (count < 0 || o + count > end) throw new EndOfStreamException();
-                result = Encoding.UTF8.GetString(buffer, o, (int)count);
-                o += (int)count;
-            }
-            else if (code == 0xdc || code == 0xdd)
-            {
-                long count;
-                if (code == 0xdc) { count = (buffer[o] << 8) | buffer[o + 1]; o += 2; }
-                else { count = (buffer[o] << 24) | (buffer[o + 1] << 16) | (buffer[o + 2] << 8) | buffer[o + 3]; o += 4; }
-                List<object> list = new List<object>();
-                for (long i = 0; i < count; i++)
-                {
-                    int itemConsumed;
-                    object item = DecodeMessagePack(buffer, o, end, out itemConsumed);
-                    o += itemConsumed;
-                    list.Add(item);
-                }
-                result = list;
-            }
-            else if (code == 0xde || code == 0xdf)
-            {
-                long count;
-                if (code == 0xde) { count = (buffer[o] << 8) | buffer[o + 1]; o += 2; }
-                else { count = (buffer[o] << 24) | (buffer[o + 1] << 16) | (buffer[o + 2] << 8) | buffer[o + 3]; o += 4; }
-                Dictionary<object, object> map = new Dictionary<object, object>();
-                for (long i = 0; i < count; i++)
-                {
-                    int keyConsumed;
-                    object key = DecodeMessagePack(buffer, o, end, out keyConsumed);
-                    o += keyConsumed;
-                    int valueConsumed;
-                    object item = DecodeMessagePack(buffer, o, end, out valueConsumed);
-                    o += valueConsumed;
-                    if (key is Dictionary<object, object> || key is List<object>) key = "complex_key";
-                    map[key] = item;
-                }
-                result = map;
-            }
-            else
-            {
-                throw new FormatException("unsupported_messagepack_code");
-            }
-            consumed = o - offset;
-            return result;
-        }
-
         private void DumpMemoryWindow(byte[] buffer, int start, int stop, long address, string mid)
         {
             try
@@ -1544,36 +936,6 @@ namespace CsAgent.Collector
                 Log.Info("debug.dump_written", "mid", mid, "bytes", (stop - start).ToString());
             }
             catch { }
-        }
-
-        private static string ExtractStringField(string text, string[] names)
-        {
-            foreach (string name in names)
-            {
-                string needle = "\"" + name + "\"";
-                int fieldPos = text.IndexOf(needle, StringComparison.Ordinal);
-                while (fieldPos >= 0)
-                {
-                    int colon = text.IndexOf(':', fieldPos + needle.Length);
-                    if (colon >= 0 && colon - fieldPos < 8)
-                    {
-                        int quote = text.IndexOf('"', colon + 1);
-                        if (quote >= 0)
-                        {
-                            int end = quote + 1;
-                            while (end < text.Length)
-                            {
-                                if (text[end] == '\\') { end += 2; continue; }
-                                if (text[end] == '"') break;
-                                end++;
-                            }
-                            if (end < text.Length) return text.Substring(quote + 1, end - quote - 1);
-                        }
-                    }
-                    fieldPos = text.IndexOf(needle, fieldPos + needle.Length, StringComparison.Ordinal);
-                }
-            }
-            return null;
         }
 
         private static uint FnvHash(byte[] buffer, int start, int length)
@@ -1643,6 +1005,11 @@ namespace CsAgent.Collector
                         continue;
                     }
                     int windowPid = GetWindowPid(window);
+                    try
+                    {
+                        OperatorIdentityDiscovery.FromWindowTitle(_config, window.Current.Name);
+                    }
+                    catch { }
                     if (_window == null || _propertyHandler == null || GetWindowPid(_window) != windowPid)
                     {
                         Unsubscribe();
@@ -1933,6 +1300,22 @@ namespace CsAgent.Collector
             payload["detection_source"] = message.DetectionSource;
             payload["direction"] = message.Direction;
             payload["message_type"] = message.MessageType;
+            if (!string.IsNullOrWhiteSpace(message.PlatformSessionId)) payload["platform_session_id"] = message.PlatformSessionId;
+            if (!string.IsNullOrWhiteSpace(message.SenderId)) payload["sender_id"] = message.SenderId;
+            if (!string.IsNullOrWhiteSpace(message.ReceiverId)) payload["receiver_id"] = message.ReceiverId;
+            payload["sender_role"] = string.IsNullOrWhiteSpace(message.SenderRole) ? "unknown" : message.SenderRole;
+            payload["receiver_role"] = string.IsNullOrWhiteSpace(message.ReceiverRole) ? "unknown" : message.ReceiverRole;
+            string actorId = string.Equals(message.Direction, "out", StringComparison.OrdinalIgnoreCase)
+                ? (message.OperatorAccount ?? _config.OperatorAccount)
+                : message.BuyerId;
+            string actorType = string.Equals(message.Direction, "out", StringComparison.OrdinalIgnoreCase) ? "agent" : "customer";
+            payload["actor"] = new Dictionary<string, object>
+            {
+                ["id"] = actorId ?? "",
+                ["type"] = actorType,
+                ["sender_role"] = string.IsNullOrWhiteSpace(message.SenderRole) ? "unknown" : message.SenderRole,
+                ["receiver_role"] = string.IsNullOrWhiteSpace(message.ReceiverRole) ? "unknown" : message.ReceiverRole
+            };
             if (message.Sequence != 0) payload["sequence"] = message.Sequence;
             if (message.MemoryAddress != 0) payload["memory_address"] = message.MemoryAddress.ToString("X16");
 

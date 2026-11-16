@@ -206,6 +206,22 @@ class IngestionService:
         message = payload.get("message") or {}
         actor = payload.get("actor") or {}
         source = payload.get("source") or {}
+        direction = str(payload.get("direction") or "").strip().lower()
+        actor_id = str(actor.get("id") or "").strip() or None
+        default_actor_type = (
+            "agent"
+            if direction == "out" or (account_id and actor_id and actor_id == account_id)
+            else "customer"
+        )
+        actor_type = str(actor.get("type") or default_actor_type)
+        if actor_type == "agent" and not actor_id:
+            actor_id = account_id
+        buyer_id = (
+            str(payload.get("buyer_id") or "").strip()
+            or (actor_id if actor_type == "customer" else "")
+            or None
+        )
+        order_ids = [str(item) for item in (payload.get("order_ids") or []) if str(item).strip()]
         occurred_at = parse_timestamp(envelope.get("occurred_at") or row["occurred_at"])
         resolution = self.sessions.resolve(
             platform=platform,
@@ -221,6 +237,34 @@ class IngestionService:
         if resolution.state == "ambiguous":
             # The event is accepted as a platform fact, but it must not create a
             # falsely bound session when the customer-service account is unknown.
+            # Order evidence is still persisted for the conversation so the next
+            # request can resolve the association instead of losing it.
+            if conversation_id:
+                try:
+                    ambiguous_event = PlatformEvent(
+                        event_id=str(envelope["event_id"]),
+                        platform=platform,
+                        shop_id=shop_id,
+                        conversation_id=conversation_id,
+                        event_type="message" if envelope.get("message_type") == "platform.message.created" else "customer_update",
+                        occurred_at=occurred_at,
+                        collector_id=str(envelope.get("producer_instance") or "") or None,
+                        operator_account=account_id,
+                        buyer_id=buyer_id,
+                        order_ids=order_ids,
+                        message_text=str(message.get("text") or "") or None,
+                        attachments=[Attachment.model_validate(item) for item in attachments if isinstance(item, dict)],
+                        payload={"standard_event": True},
+                    )
+                    self.store.update_conversation(ambiguous_event)
+                except Exception as exc:  # noqa: BLE001 - association evidence is best-effort
+                    log_event(
+                        LOGGER,
+                        logging.INFO,
+                        "platform.event.ambiguous_snapshot_skipped",
+                        event_id=envelope["event_id"],
+                        error_type=type(exc).__name__,
+                    )
             log_event(
                 LOGGER,
                 logging.INFO,
@@ -236,8 +280,8 @@ class IngestionService:
                 event_id=str(envelope["event_id"]),
                 source_message_id=str(message.get("source_message_id") or "") or None,
                 occurred_at=occurred_at,
-                actor_type=str(actor.get("type") or "customer"),
-                actor_id=str(actor.get("id") or "") or None,
+                actor_type=actor_type,
+                actor_id=actor_id,
                 message_type=str(message.get("type") or "text"),
                 text=str(message.get("text") or "") or None,
                 attachments=attachments if isinstance(attachments, list) else [],
@@ -263,6 +307,7 @@ class IngestionService:
                     collector_id=str(envelope.get("producer_instance") or "") or None,
                     operator_account=account_id,
                     buyer_id=str(actor.get("id") or "") or None,
+                    order_ids=order_ids,
                     message_text=str(message.get("text") or "") or None,
                     attachments=[
                         Attachment.model_validate(item) for item in attachments if isinstance(item, dict)
@@ -283,6 +328,9 @@ class IngestionService:
         """Adapter for the pre-v1 collector protocol."""
 
         source_message_id = str(event.payload.get("mid") or event.event_id)
+        direction = str(event.payload.get("direction") or "").strip().lower()
+        actor_type = "agent" if direction == "out" else "customer"
+        actor_id = event.operator_account if actor_type == "agent" else event.buyer_id
         envelope = {
             "schema_version": "1.0",
             "event_id": event.event_id,
@@ -300,7 +348,7 @@ class IngestionService:
                 "shop_id": event.shop_id,
                 "account_id": event.operator_account,
                 "conversation_id": event.conversation_id,
-                "actor": {"type": "customer", "id": event.buyer_id},
+                "actor": {"type": actor_type, "id": actor_id},
                 "message": {
                     "source_message_id": source_message_id,
                     "type": "text",
@@ -309,6 +357,7 @@ class IngestionService:
                 },
                 "source": {"capture": "legacy_adapter", "confidence": 0.9, "process_pid": None},
                 "mid": source_message_id,
+                "order_ids": list(event.order_ids or []),
             },
         }
         inserted, _ = self.store.save_standard_event(

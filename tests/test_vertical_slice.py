@@ -155,6 +155,136 @@ def test_collector_identity_and_heartbeat() -> None:
     assert any(item["collector_id"] == "collector-test-1" for item in collectors.json()["items"])
 
 
+def test_outbound_operator_reply_is_stored_as_agent_message() -> None:
+    client = TestClient(app)
+    event_id = f"qn-operator-reply-{uuid4()}"
+    response = client.post(
+        "/v1/platform/events",
+        json={
+            "event_id": event_id,
+            "platform": "taobao",
+            "shop_id": "shop-test",
+            "conversation_id": "shop-test.1-buyer.1#operator-reply",
+            "event_type": "message",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "collector_id": "collector-test-1",
+            "operator_account": "agent-test",
+            "buyer_id": "buyer-test",
+            "message_text": "一个月哦亲亲",
+            "payload": {"source": "qianniu_local_collector", "mid": event_id, "direction": "out"},
+        },
+    )
+    assert response.status_code == 200
+    session_id = response.json()["session_id"]
+    assert session_id
+
+    messages = client.get(f"/v1/sessions/{session_id}/messages")
+    assert messages.status_code == 200
+    items = messages.json()["items"]
+    assert items[-1]["actor_type"] == "agent"
+    assert items[-1]["text"] == "一个月哦亲亲"
+
+
+def test_session_list_contains_latest_push_sequence_for_auto_follow() -> None:
+    client = TestClient(app)
+    session_id = f"session-{uuid4()}"
+    response = client.post(
+        "/v1/platform/events",
+        json={
+            "event_id": f"qn-auto-follow-{uuid4()}",
+            "platform": "taobao",
+            "shop_id": "shop-test",
+            "conversation_id": f"shop-test.1-buyer.1#{session_id}",
+            "event_type": "message",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "operator_account": "agent-test",
+            "buyer_id": "buyer-test",
+            "message_text": "auto follow session test",
+            "payload": {"source": "qianniu_local_collector"},
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["accepted"] is True
+
+    sessions = client.get("/v1/sessions?limit=1").json()["items"]
+    assert sessions
+    assert "latest_push_sequence" in sessions[0]
+    assert int(sessions[0]["latest_push_sequence"]) >= 0
+
+
+def test_uia_session_focus_is_resolved_without_scheduling_decision() -> None:
+    client = TestClient(app)
+    event_id = f"qn-focus-source-{uuid4()}"
+    conversation_id = f"shop-test.1-buyer.1#focus-{uuid4().hex[:8]}"
+    created = client.post(
+        "/v1/platform/events",
+        json={
+            "event_id": event_id,
+            "platform": "taobao",
+            "shop_id": "shop-test",
+            "conversation_id": conversation_id,
+            "event_type": "message",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "operator_account": "agent-test",
+            "buyer_id": "buyer-focus",
+            "message_text": "买家问新疆多久到",
+            "payload": {"source": "qianniu_local_collector", "mid": event_id},
+        },
+    )
+    assert created.status_code == 200
+    assert created.json()["accepted"] is True
+
+    focused = client.post(
+        "/v1/sessions/focus/resolve",
+        json={
+            "platform": "taobao",
+            "shop_id": "shop-test",
+            "account_id": "agent-test",
+            "conversation_id": conversation_id,
+            "hint_text": "买家问新疆多久到",
+            "evidence": {"source": "uia_selected_row"},
+        },
+    )
+    assert focused.status_code == 200
+    body = focused.json()
+    assert body["matched"] is True
+    assert body["session_key"] == created.json()["session_key"]
+    assert body["candidates"][0]["latest_push_sequence"] >= 0
+
+    hinted = client.post(
+        "/v1/sessions/focus/resolve",
+        json={
+            "platform": "taobao",
+            "shop_id": "shop-test",
+            "buyer_id": "buyer-focus",
+            "hint_text": "买家问新疆多久到",
+        },
+    )
+    assert hinted.status_code == 200
+    assert hinted.json()["matched"] is True
+    assert hinted.json()["session_id"] == body["session_id"]
+
+
+def test_uia_focus_does_not_create_backend_session() -> None:
+    client = TestClient(app)
+    focused = client.post(
+        "/v1/sessions/focus/resolve",
+        json={
+            "platform": "taobao",
+            "shop_id": "shop-test",
+            "account_id": f"agent-unmatched-{uuid4().hex}",
+            "conversation_id": f"shop-test.1-buyer.1#focus-missing-{uuid4().hex}",
+            "evidence": {"source": "uia_selected_row"},
+        },
+    )
+    assert focused.status_code == 200
+    body = focused.json()
+    assert body["matched"] is False
+    assert body["session_id"] is None
+    assert body["session_key"] is None
+    assert body["candidates"] == []
+
+
 def test_collector_token_is_enforced_when_configured(monkeypatch) -> None:
     monkeypatch.setenv("CS_AGENT_COLLECTOR_TOKEN", "test-token")
     client = TestClient(app)

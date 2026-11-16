@@ -10,8 +10,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cs_agent.core.logging import log_event
-from cs_agent.schemas import DecisionRequest
-from cs_agent.services.decision import DecisionService
+from cs_agent.schemas import DecisionHistoryItem, DecisionRequest
+from cs_agent.services.agent_runtime import DecisionRuntime, create_decision_service
 from cs_agent.services.overlay import OverlayHub
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -35,7 +35,7 @@ class DecisionScheduler:
         self,
         store: SQLiteStore,
         *,
-        decision_service: DecisionService | None = None,
+        decision_service: DecisionRuntime | None = None,
         hub: OverlayHub | None = None,
         quiet_window_ms: int = 1200,
         max_wait_ms: int = 4000,
@@ -44,7 +44,7 @@ class DecisionScheduler:
         policy_version: str = "v1",
     ) -> None:
         self.store = store
-        self.decision_service = decision_service or DecisionService(store)
+        self.decision_service = decision_service or create_decision_service(store)
         self.hub = hub
         self.quiet_window_ms = quiet_window_ms
         self.max_wait_ms = max_wait_ms
@@ -146,6 +146,15 @@ class DecisionScheduler:
             product_ids=[str(item) for item in conversation.get("product_ids", [])],
             attachment_ids=attachments,
             reply_count=1,
+            history=[
+                DecisionHistoryItem(
+                    actor_type=str(item.get("actor_type") or "system"),
+                    actor_id=str(item["actor_id"]) if item.get("actor_id") else None,
+                    occurred_at=str(item.get("occurred_at") or "") or None,
+                    text=str(item.get("text") or ""),
+                )
+                for item in messages[-12:]
+            ],
         )
         try:
             result = await asyncio.wait_for(

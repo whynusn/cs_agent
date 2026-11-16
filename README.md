@@ -4,6 +4,8 @@ Windows-first customer service decision assistant.
 
 The active Qianniu ingestion path is the **local message collector**. The collector runs beside the Qianniu PC client, collects locally available buyer message events, and posts normalized events to this service. Browser workbench capture, direct IM WebSocket, ACCS H5, and official TOP API adapters were removed from the codebase because they were not reliable paths for current buyer messages.
 
+The living full-system architecture page is [docs/architecture.html](docs/architecture.html).
+
 ## Core flow
 
 ```text
@@ -24,12 +26,79 @@ The service keeps these capabilities:
 - event processing state, dead-letter isolation, and replay;
 - Excel knowledge-source import with source row preservation and proposal/approval workflow;
 - approved-knowledge-only lexical retrieval;
+- LangGraph decision runtime with context, retrieval, risk, evidence-selection, draft-generation, and finalization nodes;
+- recent conversation history injection into grounded model prompts;
 - deterministic decision assembly with `report` / `present` operator signals;
 - quiet-window decision batching and overlay push fan-out;
+- interaction-layer recent-session recommendation cache with WebSocket sync and HTTP fallback;
 - multi-endpoint OpenAI-compatible/Ollama routing with priority, circuit breaker, fallback, and call audit;
 - staged decision streaming over SSE;
 - Vite management console served directly by FastAPI;
 - Windows Overlay Companion for copy/confirm/dismiss/report actions.
+
+## Agent runtime
+
+The default decision runtime is LangGraph:
+
+```text
+load_context
+  → retrieve_knowledge
+  → assess_risk
+  → select_evidence
+  → plan_tools ──(no tool selected)──→ emit_partial
+  │ └──(tools selected)→ execute_tools ─→ emit_partial
+  → generate_draft
+  → finalize
+```
+
+It reads canonical session history, injects the latest 12 turns into model context, retrieves only published knowledge, emits deterministic operator actions before model generation, and preserves local fallback when the model endpoint fails.
+
+Select the runtime with:
+
+```bash
+CS_AGENT_AGENT_RUNTIME=langgraph  # default
+CS_AGENT_AGENT_RUNTIME=legacy     # previous single-pass implementation
+```
+
+### Agent tools
+
+The graph has a tool planning/execution stage. A tool receives a read-only
+`ToolContext` (message, conversation, orders, products, attachments, retrieved
+knowledge, uploaded image data URLs, and the SQLite store) and returns a
+structured `ToolResult`. Tool output is injected into the grounded model prompt
+and returned as `tool_results` in the decision response.
+
+Register a Python tool before starting the backend:
+
+```python
+from cs_agent.services.agent_tools import FunctionTool, register_agent_tool
+
+async def query_product_cost(context):
+    return {
+        "product_id": context.product_ids[0],
+        "cost": 128.50,
+        "currency": "CNY",
+    }
+
+register_agent_tool(FunctionTool(
+    name="product_cost_query",
+    description="查询商品成本，用于补偿方案测算",
+    func=query_product_cost,
+    should_run=lambda context: bool(context.product_ids),
+))
+```
+
+For an external HTTP tool, use `HttpAgentTool` and provide an endpoint plus an
+optional `should_run` predicate and `payload_builder`. Tool failures and
+timeouts are isolated: the graph continues with a structured error result and
+the prompt explicitly forbids inventing missing tool data.
+
+Inspect the current registry and graph:
+
+```bash
+curl http://127.0.0.1:8765/v1/agent/tools
+curl http://127.0.0.1:8765/v1/agent/graph
+```
 
 ## Run
 
@@ -138,8 +207,14 @@ The Vite dev server proxies `/health` and `/v1` to FastAPI on port `8765`.
 
 The Windows collector source and deployment scripts are in [collector/windows](collector/windows/README.md). It combines UIA triggers, bounded memory scanning, full-scan recovery, local outbox persistence, and idempotent POST delivery.
 
-## Windows Overlay Companion
+## Windows Native interaction
 
-The overlay client is in [windows_overlay](windows_overlay/README.md). It polls or subscribes to `/v1/overlay/ws`, displays the reply draft and action steps, and records `copy`, `edit`, `confirm`, `dismiss`, or `report`. It never sends to Qianniu automatically.
+The primary Windows interaction path is now the native overlay embedded in `native/csagent-agent.exe`:
 
-Set `CS_AGENT_OVERLAY_TOKEN` on the backend and pass the same token to the overlay for authenticated local deployment.
+- Rust/Win32 topmost overlay card, with no WebView and no Python runtime;
+- focus-bound presentation for the currently selected Qianniu session;
+- reply draft display plus copy/dismiss/close actions;
+- drag, topmost placement, DPI scaling, and copy feedback;
+- no automatic sending to Qianniu.
+
+The legacy `windows_shell/` and `windows_overlay/` WinForms implementations have been removed. See [native/README.md](native/README.md) for the native build and deployment details.

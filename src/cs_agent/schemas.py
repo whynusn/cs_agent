@@ -191,6 +191,45 @@ class SessionResolveResponse(BaseModel):
     candidates: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class SessionFocusResolveRequest(BaseModel):
+    """A UIA focus observation from the interaction layer, not a collector event."""
+
+    platform: str
+    shop_id: str
+    account_id: str | None = None
+    conversation_id: str | None = None
+    buyer_id: str | None = None
+    hint_text: str | None = None
+    recent_texts: list[str] = Field(default_factory=list)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionFocusCandidate(BaseModel):
+    """A canonical session that may correspond to the observed UI focus."""
+
+    session_id: str
+    session_key: str
+    account_id: str | None = None
+    conversation_id: str | None = None
+    state: str
+    last_seen_at: datetime | None = None
+    latest_push_sequence: int = 0
+    confidence: float = 0.0
+    match_reason: list[str] = Field(default_factory=list)
+
+
+class SessionFocusResolveResponse(BaseModel):
+    """Result of mapping a UIA focus observation to canonical sessions."""
+
+    matched: bool
+    session_id: str | None = None
+    session_key: str | None = None
+    latest_push_sequence: int = 0
+    confidence: float = 0.0
+    match_reason: list[str] = Field(default_factory=list)
+    candidates: list[SessionFocusCandidate] = Field(default_factory=list)
+
+
 class KnowledgeProposalRequest(BaseModel):
     """Create or update a knowledge item through reviewable proposal."""
 
@@ -259,6 +298,15 @@ class CollectorHeartbeat(BaseModel):
     occurred_at: datetime | None = None
 
 
+class DecisionHistoryItem(BaseModel):
+    """One prior turn injected into grounded decision context."""
+
+    actor_type: str = "customer"
+    actor_id: str | None = None
+    occurred_at: str | None = None
+    text: str = ""
+
+
 class DecisionRequest(BaseModel):
     """Input for local context assembly."""
 
@@ -271,6 +319,7 @@ class DecisionRequest(BaseModel):
     product_ids: list[str] = Field(default_factory=list)
     attachment_ids: list[str] = Field(default_factory=list)
     reply_count: int = Field(default=1, ge=1, le=5)
+    history: list[DecisionHistoryItem] = Field(default_factory=list)
 
 
 class OperatorSignal(BaseModel):
@@ -300,6 +349,7 @@ class DecisionResponse(BaseModel):
     context_revision: int
     model_name: str | None = None
     generation_status: str = "local_grounded"
+    tool_results: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class LLMConfigResponse(BaseModel):

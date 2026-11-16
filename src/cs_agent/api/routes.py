@@ -34,10 +34,14 @@ from cs_agent.schemas import (
     LLMConfigUpdate,
     PlatformEvent,
     PlatformEventResponse,
+    SessionFocusCandidate,
+    SessionFocusResolveRequest,
+    SessionFocusResolveResponse,
     SessionResolveRequest,
     SessionResolveResponse,
 )
-from cs_agent.services.decision import DecisionService
+from cs_agent.services.agent_runtime import LangGraphDecisionService, create_decision_service
+from cs_agent.services.agent_tools import default_tool_registry
 from cs_agent.services.ingestion import EventValidationError, IngestionService
 from cs_agent.services.knowledge import KnowledgeService
 from cs_agent.services.knowledge_workflow import KnowledgeWorkflowError, KnowledgeWorkflowService
@@ -80,6 +84,21 @@ def _authenticate_collector(request: Request, provided_collector_id: str | None 
     if configured_shop and header_shop and header_shop != configured_shop:
         raise HTTPException(status_code=403, detail="collector shop is not allowed")
     return collector_id
+
+
+def _is_outbound_customer_service_message(event: object) -> bool:
+    """Whether an event is an operator reply that should not trigger a new AI draft."""
+
+    # FastAPI supplies a PlatformEvent model for the single-event endpoint, while
+    # the batch endpoint supplies the original JSON dictionaries.
+    payload = getattr(event, "payload", None)
+    if payload is None and isinstance(event, dict):
+        payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    direction = str(payload.get("direction") or "").strip().lower()
+    actor = payload.get("actor") if isinstance(payload.get("actor"), dict) else {}
+    return direction == "out" or str(actor.get("type") or "").strip().lower() in {"agent", "operator", "customer_service"}
 
 
 def _schedule_decision(request: Request, session_id: str | None, revision: int | None) -> None:
@@ -254,7 +273,8 @@ async def ingest_platform_event(
     if collector_id and not event.collector_id:
         event.collector_id = collector_id
     result = IngestionService(store).ingest_legacy(event)
-    _schedule_decision(request, result.session_id, result.context_revision)
+    if not _is_outbound_customer_service_message(event):
+        _schedule_decision(request, result.session_id, result.context_revision)
     return result
 
 
@@ -285,7 +305,8 @@ async def ingest_platform_event_batch(
             duplicates.append(result.event_id or event_id)
         elif result.accepted:
             accepted.append(result.event_id or event_id)
-            _schedule_decision(request, result.session_id, result.context_revision)
+            if not _is_outbound_customer_service_message(event):
+                _schedule_decision(request, result.session_id, result.context_revision)
     return EventBatchResponse(
         batch_id=batch.batch_id or f"batch_{uuid4().hex[:12]}",
         accepted=accepted,
@@ -309,6 +330,99 @@ async def resolve_session(
         evidence=request.evidence,
     )
     return SessionResolveResponse(**resolution.as_dict())
+
+
+def _session_focus_candidate(row: dict[str, object], reason: str, confidence: float) -> SessionFocusCandidate:
+    """Convert a stored session row into an interaction-layer focus candidate."""
+
+    return SessionFocusCandidate(
+        session_id=str(row.get("session_id") or ""),
+        session_key=str(row.get("session_key") or ""),
+        account_id=str(row.get("account_id") or "") or None,
+        conversation_id=str(row.get("conversation_id") or "") or None,
+        state=str(row.get("state") or "active"),
+        last_seen_at=str(row.get("last_seen_at") or "") or None,  # type: ignore[arg-type]
+        latest_push_sequence=int(row.get("latest_push_sequence") or 0),
+        confidence=confidence,
+        match_reason=[reason],
+    )
+
+
+@router.post("/v1/sessions/focus/resolve", response_model=SessionFocusResolveResponse)
+async def resolve_session_focus(
+    request: SessionFocusResolveRequest, store: SQLiteStore = Depends(get_store)
+) -> SessionFocusResolveResponse:
+    """Map an interaction-layer UIA focus observation to canonical sessions.
+
+    This endpoint never schedules decisions.  It exists only so the presentation
+    layer can subscribe to the business session currently shown by Qianniu.
+    """
+
+    platform = request.platform.strip()
+    shop_id = request.shop_id.strip()
+    if not platform or not shop_id:
+        raise HTTPException(status_code=400, detail="platform and shop_id are required")
+
+    conversation_id = (request.conversation_id or "").strip()
+    account_id = (request.account_id or "").strip()
+    buyer_id = (request.buyer_id or "").strip()
+    if conversation_id and account_id:
+        # A UIA focus observation is a presentation-layer routing hint.  It may
+        # match an existing canonical session, but it must not create backend
+        # session state; collector facts own session creation.
+        existing = store.get_session_by_identity(platform, shop_id, account_id, conversation_id)
+        if existing:
+            latest_push = store.latest_overlay_push(str(existing["session_id"]))
+            existing["latest_push_sequence"] = int(latest_push.get("sequence") or 0) if latest_push else 0
+            return SessionFocusResolveResponse(
+                matched=True,
+                session_id=str(existing["session_id"]),
+                session_key=str(existing["session_key"]),
+                latest_push_sequence=existing["latest_push_sequence"],
+                confidence=0.99,
+                match_reason=["explicit_identity", "match_only"],
+                candidates=[_session_focus_candidate(existing, "explicit_identity", 0.99)],
+            )
+
+    candidates: list[SessionFocusCandidate] = []
+    seen: set[str] = set()
+
+    def add_rows(rows: list[dict[str, object]], reason: str, confidence: float) -> None:
+        for row in rows:
+            session_id = str(row.get("session_id") or "")
+            if not session_id or session_id in seen:
+                continue
+            seen.add(session_id)
+            candidates.append(_session_focus_candidate(row, reason, confidence))
+
+    if conversation_id:
+        add_rows(
+            store.find_sessions_with_push_sequence(platform, shop_id, conversation_id),
+            "conversation_id",
+            0.95,
+        )
+    if buyer_id:
+        add_rows(store.find_sessions_by_participant(platform, shop_id, buyer_id), "buyer_actor_id", 0.85)
+    if not candidates:
+        hint = (request.hint_text or "").strip()
+        for text in ([hint] if hint else []) + request.recent_texts:
+            add_rows(store.find_sessions_by_message_text(platform, shop_id, text), "ui_message_hint", 0.55)
+            if len(candidates) >= 20:
+                break
+
+    if len(candidates) == 1:
+        best = candidates[0]
+        return SessionFocusResolveResponse(
+            matched=True,
+            session_id=best.session_id,
+            session_key=best.session_key,
+            latest_push_sequence=best.latest_push_sequence,
+            confidence=best.confidence,
+            match_reason=best.match_reason,
+            candidates=candidates,
+        )
+
+    return SessionFocusResolveResponse(matched=False, candidates=candidates[:20])
 
 
 @router.get("/v1/sessions")
@@ -367,6 +481,29 @@ async def list_overlay_pushes(
         "items": [item["payload"] for item in items],
         "total": len(items),
         "last_sequence": max((int(item["sequence"]) for item in items), default=after_sequence),
+    }
+
+
+@router.get("/v1/overlay/recent-cache")
+async def recent_overlay_cache(
+    request: Request,
+    token: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    store: SQLiteStore = Depends(get_store),
+) -> dict[str, object]:
+    """Return a bootstrap snapshot of recent sessions and their newest pushes.
+
+    The interaction layer uses this to render the last known reply instantly when
+    the operator switches conversations.  It is only a cache bootstrap; live
+    correctness is still reconciled by per-session push sequences and revisions.
+    """
+
+    _authorize_overlay(token)
+    items = store.list_recent_session_cache(limit)
+    return {
+        "items": items,
+        "total": len(items),
+        "server_time": datetime.now(UTC).isoformat(),
     }
 
 
@@ -431,6 +568,36 @@ async def overlay_websocket(
                     details={"session_key": session_key},
                 )
                 await websocket.send_json({"type": "ack", "push_id": push_id, "action": action})
+            elif message_type in {"sync", "cache_state"}:
+                # Full-duplex cache reconciliation.  The client reports the
+                # highest contiguous per-session push sequence it has; the server
+                # replies only with later pushes.  Timestamps are not used as the
+                # authority because LLM latency and clock skew make them ambiguous.
+                requested = message.get("sessions")
+                requested_items = requested if isinstance(requested, list) else []
+                synced = 0
+                for entry in requested_items[:50]:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_key = str(entry.get("session_key") or "").strip()
+                    if not entry_key:
+                        continue
+                    try:
+                        after_sequence = max(0, int(entry.get("last_sequence") or 0))
+                    except (TypeError, ValueError):
+                        after_sequence = 0
+                    missing = store.list_overlay_pushes(entry_key, after_sequence, limit=200)
+                    for item in missing:
+                        await websocket.send_json(item["payload"])
+                        synced += 1
+                await websocket.send_json(
+                    {
+                        "type": "sync_complete",
+                        "requested_sessions": len(requested_items[:50]),
+                        "sent_pushes": synced,
+                        "server_time": datetime.now(UTC).isoformat(),
+                    }
+                )
             elif message_type == "ping":
                 await websocket.send_json({"type": "pong", "server_time": datetime.now(UTC).isoformat()})
     except WebSocketDisconnect:
@@ -463,11 +630,39 @@ async def list_collectors() -> dict[str, object]:
     return {"items": items, "total": len(items)}
 
 
+@router.get("/v1/debug/overlay-hub")
+async def debug_overlay_hub() -> dict[str, object]:
+    """Return live Overlay WebSocket connection counts for troubleshooting."""
+
+    from cs_agent.main import runtime
+
+    return runtime.overlay_hub.snapshot()
+
+
+@router.get("/v1/agent/tools")
+async def list_agent_tools() -> dict[str, object]:
+    """List tools available to the LangGraph decision runtime."""
+
+    items = default_tool_registry().describe_tools()
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/v1/agent/graph")
+async def describe_agent_graph() -> dict[str, object]:
+    """Return the current agent graph and registered tools for diagnostics."""
+
+    return {
+        "runtime": os.getenv("CS_AGENT_AGENT_RUNTIME", "langgraph"),
+        "graph": LangGraphDecisionService.graph_definition(),
+        "tools": default_tool_registry().describe_tools(),
+    }
+
+
 @router.post("/v1/context/decision", response_model=DecisionResponse)
 async def build_decision_context(request: DecisionRequest, store: SQLiteStore = Depends(get_store)) -> DecisionResponse:
     """Build a grounded local recommendation and operator signals."""
 
-    return await DecisionService(store).decide(request)
+    return await create_decision_service(store).decide(request)
 
 
 @router.post("/v1/context/decision/stream")
@@ -488,7 +683,7 @@ async def stream_decision_context(request: DecisionRequest, store: SQLiteStore =
 
         async def produce() -> None:
             try:
-                result = await DecisionService(store).decide(
+                result = await create_decision_service(store).decide(
                     request, on_stage=stage, on_token=token, on_partial=partial
                 )
                 await queue.put({"event": "result", "data": result.model_dump(mode="json")})

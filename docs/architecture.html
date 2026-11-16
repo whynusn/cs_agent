@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CS Agent 架构图</title>
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --panel: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #d8e0ec;
+      --primary: #2563eb;
+      --green: #0f766e;
+      --indigo: #4f46e5;
+      --orange: #ea580c;
+      --violet: #7c3aed;
+      --slate: #64748b;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+    }
+
+    .page {
+      max-width: 1780px;
+      margin: 0 auto;
+      padding: 22px 18px 40px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 14px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 26px;
+      letter-spacing: -.01em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 4px;
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      border: 1px solid #b9c5d6;
+      background: #fff;
+      color: #334155;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .btn:hover { border-color: var(--primary); color: var(--primary); }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 10px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--line);
+      background: #fff;
+      color: #334155;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 650;
+    }
+
+    .dot { width: 9px; height: 9px; border-radius: 50%; }
+
+    .diagram-card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, .05);
+      overflow: hidden;
+    }
+
+    .diagram-scroll {
+      overflow: auto;
+    }
+
+    svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 1500px;
+      background: #f8fafc;
+    }
+
+    @media print {
+      body { background: white; }
+      .toolbar { display: none; }
+      .diagram-card { border: 0; box-shadow: none; }
+      .diagram-scroll { max-height: none; overflow: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <div>
+        <h1>CS Agent 系统架构图</h1>
+        <div class="subtitle">Windows-first · 本机事实采集 · 可靠事件 · Session/决策 · Native Overlay · v1.3 · 2026-11-16</div>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="zoomOut">缩小</button>
+        <button class="btn" id="zoomReset">100%</button>
+        <button class="btn" id="zoomIn">放大</button>
+      </div>
+    </header>
+
+    <div class="legend">
+      <span class="chip"><i class="dot" style="background:#2563eb"></i>交互 / API</span>
+      <span class="chip"><i class="dot" style="background:#0f766e"></i>事件事实流</span>
+      <span class="chip"><i class="dot" style="background:#4f46e5"></i>焦点信号</span>
+      <span class="chip"><i class="dot" style="background:#ea580c"></i>LLM / 知识</span>
+      <span class="chip"><i class="dot" style="background:#64748b"></i>平台资源</span>
+      <span class="chip">● 已落地</span>
+      <span class="chip">◐ Plan A / 进行中</span>
+      <span class="chip">◇ 预留</span>
+    </div>
+
+    <div class="diagram-card">
+      <div class="diagram-scroll">
+        <svg id="architecture" viewBox="0 0 1900 1530" role="img" aria-labelledby="archTitle archDesc">
+          <title id="archTitle">CS Agent 系统架构图</title>
+          <desc id="archDesc">千牛本机采集、焦点跟随、核心后端、决策调度、LLM 网关、知识库、Overlay 与运维链路。</desc>
+          <defs>
+            <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L9,3 z" fill="#334155"></path>
+            </marker>
+            <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L9,3 z" fill="#2563eb"></path>
+            </marker>
+            <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L9,3 z" fill="#0f766e"></path>
+            </marker>
+            <marker id="arrowIndigo" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L9,3 z" fill="#4f46e5"></path>
+            </marker>
+            <marker id="arrowOrange" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L9,3 z" fill="#ea580c"></path>
+            </marker>
+            <marker id="arrowSlate" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L9,3 z" fill="#64748b"></path>
+            </marker>
+            <style>
+              .layer { stroke-width: 2; rx: 20; }
+              .node { fill: #ffffff; stroke-width: 1.5; rx: 12; }
+              .node:hover rect { stroke-width: 2.5; }
+              .layer-title { font-size: 19px; font-weight: 750; fill: #0f172a; }
+              .layer-sub { font-size: 12px; fill: #64748b; }
+              .node-title { font-size: 15px; font-weight: 750; fill: #0f172a; }
+              .node-text { font-size: 12.5px; fill: #475569; }
+              .status { font-size: 10.5px; font-weight: 750; }
+              .wire { fill: none; stroke-width: 2; }
+              .wire-label { font-size: 11.5px; font-weight: 700; fill: #334155; paint-order: stroke; stroke: #f8fafc; stroke-width: 4px; stroke-linejoin: round; }
+              .blue { stroke: #2563eb; }
+              .green { stroke: #0f766e; }
+              .indigo { stroke: #4f46e5; }
+              .orange { stroke: #ea580c; }
+              .slate { stroke: #64748b; }
+              .blue-text { fill: #2563eb; }
+              .green-text { fill: #0f766e; }
+              .indigo-text { fill: #4f46e5; }
+              .orange-text { fill: #ea580c; }
+              .slate-text { fill: #64748b; }
+            </style>
+          </defs>
+
+          <rect width="1900" height="1530" fill="#f8fafc"></rect>
+
+          <!-- ================= interaction layer ================= -->
+          <rect class="layer" x="40" y="130" width="1820" height="260" rx="20" fill="#eff6ff" stroke="#2563eb"></rect>
+          <text class="layer-title" x="64" y="168">用户交互层</text>
+          <text class="layer-sub" x="180" y="168">Native Overlay 为主交互；管理台用于运维；旧 WinForms Shell/Overlay 已移除</text>
+
+          <g class="node" transform="translate(70,205)">
+            <title>frontend：Vite + TypeScript 管理控制台</title>
+            <rect width="330" height="150" rx="12" fill="#ffffff" stroke="#93c5fd"></rect>
+            <text class="node-title" x="18" y="30">管理控制台</text>
+            <text class="status" x="220" y="30" fill="#2563eb">● 保留 · 管理台</text>
+            <text class="node-text" x="18" y="58">Vite + TypeScript</text>
+            <text class="node-text" x="18" y="82">Session / 知识 / LLM 调试</text>
+            <text class="node-text" x="18" y="106">决策与事件排查</text>
+            <text class="node-text" x="18" y="130">不保存密钥</text>
+          </g>
+
+
+
+          <g class="node" transform="translate(810,205)">
+            <title>native agent 内嵌 Win32 Overlay</title>
+            <rect width="680" height="150" rx="12" fill="#ffffff" stroke="#93c5fd"></rect>
+            <text class="node-title" x="18" y="30">Native Overlay</text>
+            <text class="status" x="480" y="30" fill="#0f766e">● 目标方向 · 基础已实现</text>
+            <text class="node-text" x="18" y="58">csagent-agent.exe 内嵌 Rust/Win32 卡片，无 WebView / 无 Python 常驻</text>
+            <text class="node-text" x="18" y="82">低资源常驻 / 拖动 / 置顶 / DPI 适配</text>
+            <text class="node-text" x="18" y="106">按焦点展示当前 Session 与回复草稿</text>
+            <text class="node-text" x="18" y="130">当前动作：copy / dismiss / close；不自动发送千牛</text>
+          </g>
+
+          <g class="node" transform="translate(1560,205)">
+            <title>客服或运营人员</title>
+            <rect width="280" height="150" rx="12" fill="#ffffff" stroke="#93c5fd"></rect>
+            <text class="node-title" x="18" y="30">客服 / 运营</text>
+            <text class="status" x="200" y="30" fill="#64748b">● 用户</text>
+            <text class="node-text" x="18" y="58">查看推荐与上下文</text>
+            <text class="node-text" x="18" y="82">编辑 / 确认 / 上报</text>
+            <text class="node-text" x="18" y="106">审批知识提案</text>
+            <text class="node-text" x="18" y="130">配置 LLM / Collector</text>
+          </g>
+
+          <!-- interaction -> core arrows -->
+          <path class="wire blue" marker-end="url(#arrowBlue)" d="M235 360 C235 455 175 470 168 535"></path>
+          <text class="wire-label blue-text" x="132" y="458">REST / SSE</text>
+
+          <path class="wire blue" marker-end="url(#arrowBlue)" d="M1365 360 C1365 470 1420 520 1435 535"></path>
+          <text class="wire-label blue-text" x="1320" y="458">Native local API</text>
+
+          <!-- ================= core layer ================= -->
+          <rect class="layer" x="40" y="470" width="1820" height="370" rx="20" fill="#ecfdf5" stroke="#0f766e"></rect>
+          <text class="layer-title" x="64" y="508">核心服务层</text>
+          <text class="layer-sub" x="180" y="508">唯一管理事件状态、Session、决策、推送与审计</text>
+
+          <g class="node" transform="translate(70,540)">
+            <title>API Gateway：FastAPI 或 Native HTTP</title>
+            <rect width="350" height="125" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">API Gateway / Routes</text>
+            <text class="status" x="270" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">FastAPI + Native HTTP</text>
+            <text class="node-text" x="18" y="78">REST / WebSocket / SSE</text>
+            <text class="node-text" x="18" y="102">Token auth · loopback</text>
+          </g>
+
+          <g class="node" transform="translate(450,540)">
+            <title>Ingestion 与 Session 服务</title>
+            <rect width="370" height="125" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">Ingestion &amp; Sessions</text>
+            <text class="status" x="290" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">事件校验 / 幂等 / batch ack</text>
+            <text class="node-text" x="18" y="78">session_key 四元组</text>
+            <text class="node-text" x="18" y="102">dead-letter / replay</text>
+          </g>
+
+          <g class="node" transform="translate(850,540)">
+            <title>决策调度与 Agent Runtime</title>
+            <rect width="370" height="125" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">Scheduler &amp; Agent Runtime</text>
+            <text class="status" x="290" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">quiet window / max wait</text>
+            <text class="node-text" x="18" y="78">LangGraph · tools · risk</text>
+            <text class="node-text" x="18" y="102">revision stale guard</text>
+          </g>
+
+          <g class="node" transform="translate(1250,540)">
+            <title>LLM Gateway</title>
+            <rect width="280" height="125" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">LLM Gateway</text>
+            <text class="status" x="200" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">OpenAI-compatible / Ollama</text>
+            <text class="node-text" x="18" y="78">priority / circuit / fallback</text>
+            <text class="node-text" x="18" y="102">call audit</text>
+          </g>
+
+          <g class="node" transform="translate(1560,540)">
+            <title>知识库与检索</title>
+            <rect width="280" height="125" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">Knowledge &amp; Retrieval</text>
+            <text class="status" x="200" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">proposal / approve / reject</text>
+            <text class="node-text" x="18" y="78">approved-only 检索</text>
+            <text class="node-text" x="18" y="102">evidence / source row</text>
+          </g>
+
+          <g class="node" transform="translate(70,685)">
+            <title>Overlay Hub</title>
+            <rect width="350" height="115" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">Overlay Hub</text>
+            <text class="status" x="270" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">recent cache / WS sync</text>
+            <text class="node-text" x="18" y="78">push replay / ack / action</text>
+            <text class="node-text" x="18" y="102">过期与焦点切换处理</text>
+          </g>
+
+          <g class="node" transform="translate(450,685)">
+            <title>SQLite 存储</title>
+            <rect width="370" height="115" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">SQLite WAL Storage</text>
+            <text class="status" x="290" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">events / sessions / messages</text>
+            <text class="node-text" x="18" y="78">decisions / knowledge / pushes</text>
+            <text class="node-text" x="18" y="102">short txn / checkpoint</text>
+          </g>
+
+          <g class="node" transform="translate(850,685)">
+            <title>审计与可观测</title>
+            <rect width="370" height="115" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">Audit &amp; Observability</text>
+            <text class="status" x="290" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">决策 / 知识 / LLM / 动作审计</text>
+            <text class="node-text" x="18" y="78">脱敏 JSONL 日志</text>
+            <text class="node-text" x="18" y="102">dead-letter / focus history</text>
+          </g>
+
+          <g class="node" transform="translate(1250,685)">
+            <title>Native Agent Core</title>
+            <rect width="280" height="115" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">Native Agent Core</text>
+            <text class="status" x="200" y="28" fill="#2563eb">◐ Plan A</text>
+            <text class="node-text" x="18" y="54">Rust HTTP + SQLite store</text>
+            <text class="node-text" x="18" y="78">Native Overlay + focus API</text>
+            <text class="node-text" x="18" y="102">无 Python / 无 WebView</text>
+          </g>
+
+          <g class="node" transform="translate(1560,685)">
+            <title>决策与上下文缓存</title>
+            <rect width="280" height="115" rx="12" fill="#ffffff" stroke="#5eead4"></rect>
+            <text class="node-title" x="18" y="28">Decision Context</text>
+            <text class="status" x="200" y="28" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="54">最近消息 + 摘要</text>
+            <text class="node-text" x="18" y="78">结构化事实 / 风险</text>
+            <text class="node-text" x="18" y="102">token budget</text>
+          </g>
+
+          <!-- core internal arrows -->
+          <path class="wire green" marker-end="url(#arrowGreen)" d="M420 602 L445 602"></path>
+          <text class="wire-label green-text" x="422" y="592">events</text>
+
+          <path class="wire green" marker-end="url(#arrowGreen)" d="M245 665 L245 680"></path>
+          <text class="wire-label green-text" x="253" y="672">push</text>
+
+          <path class="wire green" marker-end="url(#arrowGreen)" d="M635 665 C635 680 635 685 635 690"></path>
+          <text class="wire-label green-text" x="643" y="672">persist</text>
+
+          <path class="wire orange" marker-end="url(#arrowOrange)" d="M1220 630 H1235 V673 H1390 V668"></path>
+          <text class="wire-label orange-text" x="1270" y="666">generate</text>
+
+          <path class="wire orange" marker-end="url(#arrowOrange)" d="M1700 665 L1700 676 L1035 676 L1035 668"></path>
+          <text class="wire-label orange-text" x="1150" y="684">approved knowledge</text>
+
+          <path class="wire blue" marker-end="url(#arrowBlue)" d="M245 810 L245 680"></path>
+          <text class="wire-label blue-text" x="253" y="748">ws push</text>
+
+          <!-- ================= adapter layer ================= -->
+          <rect class="layer" x="40" y="900" width="1820" height="290" rx="20" fill="#eef2ff" stroke="#4f46e5"></rect>
+          <text class="layer-title" x="64" y="938">平台适配层</text>
+          <text class="layer-sub" x="180" y="938">只生产事实和焦点线索，不做业务决策</text>
+
+          <g class="node" transform="translate(70,970)">
+            <title>C# Qianniu Collector</title>
+            <rect width="350" height="180" rx="12" fill="#ffffff" stroke="#a5b4fc"></rect>
+            <text class="node-title" x="18" y="30">C# Qianniu Collector</text>
+            <text class="status" x="270" y="30" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="58">.NET Framework 4</text>
+            <text class="node-text" x="18" y="82">UIA 触发 + 受限内存扫描</text>
+            <text class="node-text" x="18" y="106">MessagePack / JSON 解析</text>
+            <text class="node-text" x="18" y="130">outbox / batch / retry</text>
+            <text class="node-text" x="18" y="154">heartbeat</text>
+          </g>
+
+          <g class="node" transform="translate(450,970)">
+            <title>Rust Native Collector</title>
+            <rect width="350" height="180" rx="12" fill="#ffffff" stroke="#a5b4fc"></rect>
+            <text class="node-title" x="18" y="30">Rust Native Collector</text>
+            <text class="status" x="270" y="30" fill="#2563eb">◐ Plan A</text>
+            <text class="node-text" x="18" y="58">身份自动发现 longNick / UID</text>
+            <text class="node-text" x="18" y="82">私有内存热区扫描</text>
+            <text class="node-text" x="18" y="106">1 MiB page hash 跳过</text>
+            <text class="node-text" x="18" y="130">MessagePack / JSON 解析</text>
+            <text class="node-text" x="18" y="154">batch sender</text>
+          </g>
+
+          <g class="node" transform="translate(830,970)">
+            <title>Focus Orchestrator</title>
+            <rect width="390" height="180" rx="12" fill="#ffffff" stroke="#a5b4fc"></rect>
+            <text class="node-title" x="18" y="30">Focus Orchestrator</text>
+            <text class="status" x="310" y="30" fill="#2563eb">◐ 进行中</text>
+            <text class="node-text" x="18" y="58">统一 trigger channel</text>
+            <text class="node-text" x="18" y="82">filesystem / UIA / memory / timer</text>
+            <text class="node-text" x="18" y="106">LogReader 独占 offset + tail</text>
+            <text class="node-text" x="18" y="130">按触发路由最便宜探针</text>
+            <text class="node-text" x="18" y="154">match-only focus resolve</text>
+          </g>
+
+          <g class="node" transform="translate(1250,970)">
+            <title>UIA 与 Native Log 探针</title>
+            <rect width="280" height="180" rx="12" fill="#ffffff" stroke="#a5b4fc"></rect>
+            <text class="node-title" x="18" y="30">UIA / Log Probe</text>
+            <text class="status" x="200" y="30" fill="#0f766e">● 已落地</text>
+            <text class="node-text" x="18" y="58">UIA event 订阅</text>
+            <text class="node-text" x="18" y="82">app.log RDCW</text>
+            <text class="node-text" x="18" y="106">FindFirst fallback</text>
+            <text class="node-text" x="18" y="130">tail liveness check</text>
+            <text class="node-text" x="18" y="154">focus history trace</text>
+          </g>
+
+          <g class="node" transform="translate(1560,970)">
+            <title>Memory Focus Probe</title>
+            <rect width="280" height="180" rx="12" fill="#ffffff" stroke="#a5b4fc"></rect>
+            <text class="node-title" x="18" y="30">Memory Focus Probe</text>
+            <text class="status" x="200" y="30" fill="#b45309">◇ 预留</text>
+            <text class="node-text" x="18" y="58">热区变化触发</text>
+            <text class="node-text" x="18" y="82">辅助识别当前焦点</text>
+            <text class="node-text" x="18" y="106">默认关闭</text>
+            <text class="node-text" x="18" y="130">等待稳定焦点签名</text>
+            <text class="node-text" x="18" y="154">避免历史会话误判</text>
+          </g>
+
+          <!-- platform -> adapter arrows -->
+          <path class="wire slate" marker-end="url(#arrowSlate)" d="M260 1300 C260 1240 250 1200 245 1155"></path>
+          <text class="wire-label slate-text" x="158" y="1235">UIA + memory</text>
+
+          <path class="wire green" marker-end="url(#arrowGreen)" d="M430 1300 C500 1240 570 1200 625 1155"></path>
+          <text class="wire-label green-text" x="483" y="1235">process memory</text>
+
+          <path class="wire indigo" marker-end="url(#arrowIndigo)" d="M1040 1300 C1040 1240 1035 1200 1030 1155"></path>
+          <text class="wire-label indigo-text" x="952" y="1235">app.log events</text>
+
+          <path class="wire indigo" marker-end="url(#arrowIndigo)" d="M655 1300 L655 1228 L1700 1228 L1700 1155"></path>
+          <text class="wire-label indigo-text" x="1335" y="1220">hot region trigger</text>
+
+          <!-- adapter -> core arrows -->
+          <path class="wire green" marker-end="url(#arrowGreen)" d="M245 965 C260 900 380 870 500 835"></path>
+          <text class="wire-label green-text" x="287" y="893">batch events</text>
+
+          <path class="wire green" marker-end="url(#arrowGreen)" d="M625 965 L635 835"></path>
+          <text class="wire-label green-text" x="638" y="893">batch events</text>
+
+          <path class="wire indigo" marker-end="url(#arrowIndigo)" d="M1025 965 C960 900 850 870 745 835"></path>
+          <text class="wire-label indigo-text" x="826" y="893">focus resolve</text>
+
+          <path class="wire indigo" marker-end="url(#arrowIndigo)" d="M1390 965 L1390 948 L1025 948 L1025 965"></path>
+          <text class="wire-label indigo-text" x="1145" y="940">UIA trigger</text>
+
+          <path class="wire indigo" marker-end="url(#arrowIndigo)" d="M1700 1150 L1700 1175 L1025 1175 L1025 1152"></path>
+          <text class="wire-label indigo-text" x="1290" y="1168">memory trigger</text>
+
+          <!-- ================= resources layer ================= -->
+          <rect class="layer" x="40" y="1250" width="1820" height="240" rx="20" fill="#f1f5f9" stroke="#64748b"></rect>
+          <text class="layer-title" x="64" y="1288">平台、本地与外部资源</text>
+          <text class="layer-sub" x="300" y="1288">千牛客户端、本机数据与外部模型服务</text>
+
+          <g class="node" transform="translate(70,1315)">
+            <title>千牛客户端</title>
+            <rect width="380" height="145" rx="12" fill="#ffffff" stroke="#cbd5e1"></rect>
+            <text class="node-title" x="18" y="30">千牛客户端</text>
+            <text class="status" x="300" y="30" fill="#64748b">● 外部程序</text>
+            <text class="node-text" x="18" y="58">AliWorkbench / Qianniu</text>
+            <text class="node-text" x="18" y="82">Qt + Chromium</text>
+            <text class="node-text" x="18" y="106">会话 / 消息 / 账号上下文</text>
+            <text class="node-text" x="18" y="130">UIA 可达性不稳定</text>
+          </g>
+
+          <g class="node" transform="translate(480,1315)">
+            <title>千牛进程内存</title>
+            <rect width="350" height="145" rx="12" fill="#ffffff" stroke="#cbd5e1"></rect>
+            <text class="node-title" x="18" y="30">进程内存</text>
+            <text class="status" x="270" y="30" fill="#64748b">● 本机资源</text>
+            <text class="node-text" x="18" y="58">MessagePack / JSON 记录</text>
+            <text class="node-text" x="18" y="82">sender / receiver / targetId</text>
+            <text class="node-text" x="18" y="106">longNick / login UID</text>
+            <text class="node-text" x="18" y="130">热区与页哈希</text>
+          </g>
+
+          <g class="node" transform="translate(860,1315)">
+            <title>app.log 与 UIA 信号</title>
+            <rect width="360" height="145" rx="12" fill="#ffffff" stroke="#cbd5e1"></rect>
+            <text class="node-title" x="18" y="30">app.log / UIA 信号</text>
+            <text class="status" x="280" y="30" fill="#64748b">● 本机资源</text>
+            <text class="node-text" x="18" y="58">SetActiveCid</text>
+            <text class="node-text" x="18" y="82">im.uiutil.onConversationChange</text>
+            <text class="node-text" x="18" y="106">Selection / Structure / Focus</text>
+            <text class="node-text" x="18" y="130">焦点变化证据</text>
+          </g>
+
+          <g class="node" transform="translate(1250,1315)">
+            <title>本地文件与数据库</title>
+            <rect width="280" height="145" rx="12" fill="#ffffff" stroke="#cbd5e1"></rect>
+            <text class="node-title" x="18" y="30">本地文件 / DB</text>
+            <text class="status" x="200" y="30" fill="#64748b">● 本机资源</text>
+            <text class="node-text" x="18" y="58">outbox / dead-letter</text>
+            <text class="node-text" x="18" y="82">SQLite WAL</text>
+            <text class="node-text" x="18" y="106">focus verbose log</text>
+            <text class="node-text" x="18" y="130">shell / agent logs</text>
+          </g>
+
+          <g class="node" transform="translate(1560,1315)">
+            <title>外部 LLM 服务</title>
+            <rect width="280" height="145" rx="12" fill="#ffffff" stroke="#cbd5e1"></rect>
+            <text class="node-title" x="18" y="30">外部 LLM 服务</text>
+            <text class="status" x="200" y="30" fill="#64748b">● 外部服务</text>
+            <text class="node-text" x="18" y="58">OpenAI-compatible</text>
+            <text class="node-text" x="18" y="82">Ollama / 本地端点</text>
+            <text class="node-text" x="18" y="106">隐私分级 / 超时 / 熔断</text>
+            <text class="node-text" x="18" y="130">失败降级到规则</text>
+          </g>
+
+          <!-- LLM gateway -> external llm -->
+          <path class="wire orange" marker-end="url(#arrowOrange)" d="M1530 615 H1878 V1380 H1845"></path>
+          <text class="wire-label orange-text" transform="rotate(90 1872 1000)" x="1872" y="1000">HTTPS / API</text>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const svg = document.getElementById('architecture');
+      const base = { x: 0, y: 0, w: 1900, h: 1530 };
+      let view = { ...base };
+      let drag = null;
+
+      const apply = () => {
+        svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`);
+      };
+
+      const zoom = factor => {
+        const cx = view.x + view.w / 2;
+        const cy = view.y + view.h / 2;
+        const w = Math.min(3600, Math.max(700, view.w * factor));
+        const h = w * base.h / base.w;
+        view = { x: cx - w / 2, y: cy - h / 2, w, h };
+        apply();
+      };
+
+      document.getElementById('zoomIn').addEventListener('click', () => zoom(0.8));
+      document.getElementById('zoomOut').addEventListener('click', () => zoom(1.25));
+      document.getElementById('zoomReset').addEventListener('click', () => { view = { ...base }; apply(); });
+
+      svg.addEventListener('pointerdown', event => {
+        drag = { x: event.clientX, y: event.clientY, view: { ...view } };
+        svg.setPointerCapture(event.pointerId);
+      });
+
+      svg.addEventListener('pointermove', event => {
+        if (!drag) return;
+        const rect = svg.getBoundingClientRect();
+        const scale = drag.view.w / rect.width;
+        view.x = drag.view.x - (event.clientX - drag.x) * scale;
+        view.y = drag.view.y - (event.clientY - drag.y) * scale;
+        apply();
+      });
+
+      const stopDrag = () => { drag = null; };
+      svg.addEventListener('pointerup', stopDrag);
+      svg.addEventListener('pointercancel', stopDrag);
+      svg.addEventListener('wheel', event => {
+        if (!event.ctrlKey && !event.metaKey) return;
+        event.preventDefault();
+        zoom(event.deltaY > 0 ? 1.1 : 0.9);
+      }, { passive: false });
+    })();
+  </script>
+</body>
+</html>

@@ -236,6 +236,11 @@ class SQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_overlay_pushes_session_seq
                     ON overlay_pushes (session_id, sequence);
 
+                CREATE TABLE IF NOT EXISTS session_push_counters (
+                    session_id TEXT PRIMARY KEY,
+                    value INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS overlay_actions (
                     action_id TEXT PRIMARY KEY,
                     push_id TEXT NOT NULL,
@@ -245,6 +250,16 @@ class SQLiteStore:
                     payload TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
                 );
+                """
+            )
+            # Existing databases start from their current high-water marks so
+            # deleting old push rows can never reuse a sequence later.
+            self._connection.execute(
+                """
+                INSERT OR IGNORE INTO session_push_counters (session_id, value)
+                SELECT session_id, COALESCE(MAX(sequence), 0)
+                FROM overlay_pushes
+                GROUP BY session_id
                 """
             )
             self._migrate_platform_events()
@@ -851,9 +866,236 @@ class SQLiteStore:
     def list_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM sessions ORDER BY last_seen_at DESC LIMIT ?", (limit,)
+                """
+                SELECT s.*,
+                       COALESCE((
+                           SELECT MAX(p.sequence)
+                           FROM overlay_pushes p
+                           WHERE p.session_id = s.session_id
+                       ), 0) AS latest_push_sequence
+                FROM sessions s
+                ORDER BY s.last_seen_at DESC
+                LIMIT ?
+                """,
+                (limit,),
             ).fetchall()
         return [_row_dict(row) or {} for row in rows]
+
+    def find_sessions_by_participant(
+        self, platform: str, shop_id: str, participant_id: str, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Find sessions where an actor_id (normally a buyer) has appeared."""
+
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT s.*,
+                       COALESCE((
+                           SELECT MAX(p.sequence)
+                           FROM overlay_pushes p
+                           WHERE p.session_id = s.session_id
+                       ), 0) AS latest_push_sequence
+                FROM sessions s
+                WHERE s.platform = ? AND s.shop_id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM session_messages m
+                      WHERE m.session_id = s.session_id AND m.actor_id = ?
+                  )
+                ORDER BY s.last_seen_at DESC
+                LIMIT ?
+                """,
+                (platform, shop_id, participant_id, limit),
+            ).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def find_sessions_by_message_text(
+        self, platform: str, shop_id: str, text: str, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Find sessions containing a message similar to a UI-visible text hint."""
+
+        needle = (text or "").strip()
+        if len(needle) < 2:
+            return []
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT s.*,
+                       COALESCE((
+                           SELECT MAX(p.sequence)
+                           FROM overlay_pushes p
+                           WHERE p.session_id = s.session_id
+                       ), 0) AS latest_push_sequence
+                FROM sessions s
+                WHERE s.platform = ? AND s.shop_id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM session_messages m
+                      WHERE m.session_id = s.session_id AND m.text LIKE ?
+                  )
+                ORDER BY s.last_seen_at DESC
+                LIMIT ?
+                """,
+                (platform, shop_id, f"%{needle}%", limit),
+            ).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def find_sessions_with_push_sequence(
+        self, platform: str, shop_id: str, conversation_id: str, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Find canonical sessions by conversation identity, with overlay cursors."""
+
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT s.*,
+                       COALESCE((
+                           SELECT MAX(p.sequence)
+                           FROM overlay_pushes p
+                           WHERE p.session_id = s.session_id
+                       ), 0) AS latest_push_sequence
+                FROM sessions s
+                WHERE s.platform = ? AND s.shop_id = ? AND s.conversation_id = ?
+                ORDER BY s.last_seen_at DESC
+                LIMIT ?
+                """,
+                (platform, shop_id, conversation_id, limit),
+            ).fetchall()
+        return [_row_dict(row) or {} for row in rows]
+
+    def latest_overlay_push(self, session_id: str) -> dict[str, Any] | None:
+        """Return the newest persisted push for one session."""
+
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT * FROM overlay_pushes
+                WHERE session_id = ?
+                ORDER BY sequence DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+        item = _row_dict(row)
+        if not item:
+            return None
+        if isinstance(item.get("payload"), str):
+            item["payload"] = json.loads(item["payload"])
+        payload = item.get("payload")
+        if isinstance(payload, dict):
+            payload["push_id"] = item.get("push_id")
+            payload["session_id"] = item.get("session_id")
+            payload["session_key"] = item.get("session_key")
+            payload["decision_id"] = item.get("decision_id")
+            payload["sequence"] = item.get("sequence")
+            payload["expires_at"] = item.get("expires_at")
+        return item
+
+    def latest_customer_session_message(self, session_id: str) -> dict[str, Any] | None:
+        """Return the newest customer message; used to detect stale advice."""
+
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT * FROM session_messages
+                WHERE session_id = ? AND actor_type = 'customer'
+                ORDER BY occurred_at DESC, event_id DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+        return _row_dict(row)
+
+    def latest_session_message(self, session_id: str) -> dict[str, Any] | None:
+        """Return the newest stored message for one session."""
+
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT * FROM session_messages
+                WHERE session_id = ?
+                ORDER BY occurred_at DESC, event_id DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+        return _row_dict(row)
+
+    def list_recent_session_cache(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return recent sessions with their newest recommendation and message.
+
+        The overlay keeps this snapshot locally so a session switch can render a
+        cached reply immediately, then reconcile using monotonic sequences.
+        """
+
+        items: list[dict[str, Any]] = []
+        for session in self.list_sessions(limit):
+            session_id = str(session.get("session_id") or "")
+            push = self.latest_overlay_push(session_id)
+            message = self.latest_session_message(session_id)
+            customer_message = (
+                message
+                if message and message.get("actor_type") == "customer"
+                else self.latest_customer_session_message(session_id)
+            )
+
+            def _time(value: Any) -> datetime | None:
+                if not value:
+                    return None
+                try:
+                    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+                except ValueError:
+                    return None
+
+            customer_at = _time(customer_message.get("occurred_at")) if customer_message else None
+            push_at = _time(push.get("created_at")) if push else None
+            recommendation_pending = bool(customer_at and (push_at is None or customer_at > push_at))
+            push_payload = push.get("payload") if push else None
+            decision = push_payload.get("decision") if isinstance(push_payload, dict) else None
+            items.append(
+                {
+                    "session_id": session_id,
+                    "session_key": session.get("session_key"),
+                    "platform": session.get("platform"),
+                    "shop_id": session.get("shop_id"),
+                    "account_id": session.get("account_id"),
+                    "conversation_id": session.get("conversation_id"),
+                    "state": session.get("state"),
+                    "revision": int(session.get("revision") or 0),
+                    "last_seen_at": session.get("last_seen_at"),
+                    "latest_push_sequence": int(session.get("latest_push_sequence") or 0),
+                    "latest_push": push_payload,
+                    "latest_push_created_at": push.get("created_at") if push else None,
+                    "latest_push_context_revision": (
+                        int(decision.get("context_revision") or 0)
+                        if isinstance(decision, dict)
+                        else 0
+                    ),
+                    "latest_message": (
+                        {
+                            "event_id": message.get("event_id"),
+                            "occurred_at": message.get("occurred_at"),
+                            "actor_type": message.get("actor_type"),
+                            "actor_id": message.get("actor_id"),
+                            "message_type": message.get("message_type"),
+                            "text": message.get("text"),
+                        }
+                        if message
+                        else None
+                    ),
+                    "latest_customer_message": (
+                        {
+                            "event_id": customer_message.get("event_id"),
+                            "occurred_at": customer_message.get("occurred_at"),
+                            "actor_id": customer_message.get("actor_id"),
+                            "text": customer_message.get("text"),
+                        }
+                        if customer_message
+                        else None
+                    ),
+                    "recommendation_pending": recommendation_pending,
+                }
+            )
+        return items
 
     def touch_session(self, session_id: str) -> None:
         with self._lock, self._connection:
@@ -1075,11 +1317,32 @@ class SQLiteStore:
 
         push_id = f"push_{uuid4().hex}"
         created_at = _utc_now().isoformat()
+        stored_payload = dict(payload)
         with self._lock, self._connection:
-            row = self._connection.execute(
-                "SELECT COUNT(*) AS count FROM overlay_pushes WHERE session_id = ?", (session_id,)
+            # Use a dedicated monotonic counter, not COUNT(*).  Historical push
+            # cleanup must never make a later push reuse an older sequence.
+            self._connection.execute(
+                """
+                INSERT INTO session_push_counters (session_id, value)
+                VALUES (?, 1)
+                ON CONFLICT(session_id) DO UPDATE
+                SET value = session_push_counters.value + 1
+                """,
+                (session_id,),
+            )
+            counter_row = self._connection.execute(
+                "SELECT value FROM session_push_counters WHERE session_id = ?", (session_id,)
             ).fetchone()
-            sequence = int(row["count"]) + 1
+            sequence = int(counter_row["value"]) if counter_row else 1
+            # The database owns the canonical identity and per-session sequence.
+            # Client-supplied fixture fields must never shadow them, otherwise an
+            # old test push can suppress newer real pushes during WebSocket replay.
+            stored_payload["push_id"] = push_id
+            stored_payload["session_id"] = session_id
+            stored_payload["session_key"] = session_key
+            stored_payload["decision_id"] = decision_id
+            stored_payload["sequence"] = sequence
+            payload = stored_payload
             self._connection.execute(
                 """
                 INSERT INTO overlay_pushes (
@@ -1117,11 +1380,35 @@ class SQLiteStore:
         if session_key:
             query += " AND session_key = ?"
             params.append(session_key)
-        query += " ORDER BY sequence LIMIT ?"
+        if session_key:
+            # Session sequences are monotonic within that session.
+            query += " ORDER BY sequence LIMIT ?"
+        else:
+            # Wildcard replay crosses sessions whose sequences are independent;
+            # global sequence ordering would bury a fresh push beneath an old
+            # session with a larger revision.  Creation time is the stable
+            # replay order for monitoring connections.
+            query += " ORDER BY created_at, sequence LIMIT ?"
         params.append(limit)
         with self._lock:
             rows = self._connection.execute(query, params).fetchall()
-        return [_row_dict(row) or {} for row in rows]
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = _row_dict(row) or {}
+            if isinstance(item.get("payload"), str):
+                item["payload"] = json.loads(item["payload"])
+            payload = item.get("payload")
+            if isinstance(payload, dict):
+                # Repair legacy rows whose embedded fixture sequence differs from
+                # the canonical database sequence (for example an old test push
+                # with payload.sequence=999 but database.sequence=1).
+                payload["push_id"] = item.get("push_id")
+                payload["session_id"] = item.get("session_id")
+                payload["session_key"] = item.get("session_key")
+                payload["decision_id"] = item.get("decision_id")
+                payload["sequence"] = item.get("sequence")
+            items.append(item)
+        return items
 
     def acknowledge_overlay_push(self, push_id: str, action: str | None = None) -> bool:
         with self._lock, self._connection:

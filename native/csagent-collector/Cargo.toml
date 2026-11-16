@@ -1,0 +1,18 @@
+[package]
+name = "csagent-collector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Low-memory Qianniu memory/UIA collector"
+
+[dependencies]
+csagent-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

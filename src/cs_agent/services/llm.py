@@ -232,11 +232,15 @@ def decision_prompt(
     conversation: dict[str, Any],
     reply_count: int = 1,
     image_data_urls: list[str] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    tool_results: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str | list[dict[str, Any]]]:
     """Build a compact grounded prompt; callers keep evidence IDs locally."""
 
     system = (
-        "你是电商售后客服决策助手。只依据给出的知识证据和会话事实回答。"
+        "你是电商售后客服决策助手。只依据给出的知识证据、工具结果、近期对话和会话事实回答。"
+        "工具结果是系统实时查询得到的辅助事实；工具失败、跳过或为空时不要编造工具数据，也不要声称已经查询成功。"
+        "近期对话按时间顺序提供，仅用于理解语境；不要复述历史，也不要把历史中的旧状态当成当前事实。"
         "只输出可以直接发给客户的中文纯文本。不要输出标题、Markdown、代码块、注解、处理要点、"
         "人工确认说明或‘回复草稿’字样。知识中的条件句只能作为条件，不能当成已经发生的事实。"
         "不要编造订单状态、物流节点、金额、承诺或已执行动作；缺少事实时向客户询问必要信息，"
@@ -247,7 +251,15 @@ def decision_prompt(
         + "回复要短、口语化、像真实客服在聊天，不要写‘购物体验’‘为了准确核实情况’‘我们收到了’‘这个问题我们认’‘面子工程’等内部或书面套话，不要把客户重新推回取证流程。若知识模板中出现XX元而事实没有提供金额，必须保留XX元占位，不要改写成‘相应补偿’。当图片或文字只描述做工、表面不精细且没有显示结构性损坏时，优先沿用‘实在是很不好意思亲亲，出厂的时候确实没有做好，是我们的问题。您放心，这个不影响使用的’这类人工口吻。"
     )
     context = json.dumps(
-        {"客户消息": message, "会话事实": conversation, "知识证据": evidence, "回复数量": reply_count}, ensure_ascii=False
+        {
+            "客户消息": message,
+            "近期对话": history or [],
+            "会话事实": conversation,
+            "工具结果": tool_results or [],
+            "知识证据": evidence,
+            "回复数量": reply_count,
+        },
+        ensure_ascii=False,
     )
     if image_data_urls:
         user: str | list[dict[str, Any]] = [{"type": "text", "text": context}]

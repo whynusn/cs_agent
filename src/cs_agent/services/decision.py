@@ -122,22 +122,24 @@ def _topic(text: str, unit: KnowledgeUnit | None) -> str:
 
 
 def _recommended_action(request: DecisionRequest, best: KnowledgeUnit | None, order_ids: list[str]) -> str:
-    topic = _topic(request.message, best)
-    prefix = "检查系统是否已关联唯一订单；" if len(order_ids) != 1 else ""
+    """Return a very short operator action hint; details remain in action steps."""
+
+    if len(order_ids) != 1:
+        return "核对订单"
     if any(token in request.message for token in ("图片", "照片")):
-        return prefix + "先查看清晰图片并确认破损位置和程度，不要直接套用轻微破损话术。"
+        return "查看图片"
+    topic = _topic(request.message, best)
     if topic == "配件缺失":
-        return prefix + "核对缺少的配件和数量，确认订单后优先补发，补发运费由商家承担。"
+        return "核对配件"
     if topic == "物流时效":
-        return prefix + "先查询真实物流节点，再按平台返回的节点和预计时效回复客户。"
+        return "查询物流"
     if topic == "商品破损":
-        return prefix + "先确认破损程度；轻微划痕或掉漆先提供修复方案，再按授权范围处理补偿。"
+        return "确认破损"
     if topic == "退换货":
-        return prefix + "先确认问题和订单状态，再根据售后规则判断补救、换货或退货路径。"
+        return "处理退换"
     if best:
-        content = re.split(r"[。；;]", best.content, maxsplit=1)[0].strip()
-        return prefix + f"按“{best.title}”执行：{content}。"
-    return prefix + "先补充问题类型和订单信息，再给出处理方案。"
+        return "按知识处理"
+    return "补充信息"
 
 
 def _action_steps(request: DecisionRequest, best: KnowledgeUnit | None, order_ids: list[str]) -> list[str]:
@@ -317,6 +319,7 @@ class DecisionService:
                             for item in generation_candidates
                         ],
                         conversation, request.reply_count, image_data_urls,
+                        history=[item.model_dump() for item in request.history],
                     )
                     if on_stage:
                         await on_stage("开始生成客服可读草稿")

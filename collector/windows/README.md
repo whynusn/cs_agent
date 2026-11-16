@@ -13,6 +13,15 @@ build.bat
 
 `build.bat` uses the installed .NET Framework 4 `csc.exe`; no SDK or Python is required.
 
+On a Linux build machine with the .NET SDK, the same collector can be cross-compiled with:
+
+```bash
+cd collector/windows
+dotnet publish QianniuCollector.csproj -c Release -o publish
+```
+
+The checked-in project uses `EnableWindowsTargeting=true`, targets `net48`, and produces `publish/QianniuCollector.exe`.
+
 ## Configure
 
 Copy `collector.ini.example` to `collector.ini` beside `QianniuCollector.exe`, then set at least `shop_id`. If the service is configured with `CS_AGENT_COLLECTOR_TOKEN`, also set `server.token`.
