@@ -165,7 +165,7 @@ fn file_loop(patterns: Vec<String>, trigger: Arc<TriggerSignal>, running: Arc<At
             }
         }
         if watchers.is_empty() && !signaled {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
 }

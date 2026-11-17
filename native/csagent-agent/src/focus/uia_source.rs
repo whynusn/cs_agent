@@ -13,6 +13,10 @@ use crate::overlay::OverlayState;
 use crate::store::Store;
 
 #[cfg(windows)]
+use super::render::render_focus_with_reset;
+#[cfg(windows)]
+use super::resolve::{resolve_observation, resolve_observation_assist};
+#[cfg(windows)]
 use super::*;
 
 /// Check whether the foreground window belongs to a configured focus process.
@@ -62,14 +66,14 @@ impl UiaEventKind {
 
 #[cfg(windows)]
 #[derive(Debug, Clone)]
-struct UiaEventSignal {
+pub(super) struct UiaEventSignal {
     kind: UiaEventKind,
     at_millis: u64,
 }
 
 #[cfg(windows)]
-struct UiaEventBridge {
-    sender: std::sync::Mutex<std::sync::mpsc::Sender<FocusTrigger>>,
+pub(super) struct UiaEventBridge {
+    pub(super) sender: std::sync::Mutex<std::sync::mpsc::Sender<FocusTrigger>>,
 }
 
 #[cfg(windows)]
@@ -234,7 +238,7 @@ unsafe fn subscribe_uia_events(
 /// require a message pump; this thread also refreshes subscriptions when the
 /// Qianniu top-level window handle changes.
 #[cfg(windows)]
-fn spawn_uia_event_listener(
+pub(super) fn spawn_uia_event_listener(
     process_names: Vec<String>,
     bridge: Arc<UiaEventBridge>,
     status: Arc<Mutex<String>>,
@@ -492,7 +496,7 @@ pub(super) unsafe fn poll_uia_primary(
 }
 
 #[cfg(windows)]
-fn record_uia_signals(
+pub(super) fn record_uia_signals(
     focus_state: &FocusState,
     signals: &[UiaEventSignal],
     counts: &mut [u64; 4],

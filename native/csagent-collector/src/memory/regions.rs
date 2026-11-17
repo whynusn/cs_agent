@@ -29,7 +29,7 @@ const MAX_REGION_BYTES: usize = 1024 * MIB;
 pub(super) struct RegionHits {
     minimum_address: u64,
     maximum_address: u64,
-    maximum_sequence: u64,
+    pub(super) maximum_sequence: u64,
     hits: usize,
 }
 

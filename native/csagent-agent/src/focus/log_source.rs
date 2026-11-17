@@ -8,6 +8,8 @@ use crate::config::AgentConfig;
 
 use super::resolve::extract_conversation_id;
 #[cfg(windows)]
+use super::resolve::resolve_conversation_id;
+#[cfg(windows)]
 use super::*;
 
 /// Single owner of app.log offset, pending tail and parsing state. Multiple

@@ -148,7 +148,7 @@ struct App {
 }
 
 /// Run the native overlay loop, mapping Win32 errors to strings.
-pub(super) fn run(state: Arc<Mutex<OverlayState>>) -> Result<(), String> {
+pub(super) fn run(state: Arc<Mutex<OverlayState>>) -> std::result::Result<(), String> {
     run_native(state).map_err(|error| error.to_string())
 }
 

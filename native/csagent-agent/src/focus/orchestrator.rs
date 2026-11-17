@@ -11,6 +11,15 @@ use crate::overlay::OverlayState;
 use crate::store::Store;
 
 #[cfg(windows)]
+use super::log_source::LogReader;
+#[cfg(windows)]
+use super::memory_source::MemoryReader;
+#[cfg(windows)]
+use super::uia_source::{
+    record_uia_signals, spawn_uia_event_listener, uia_probe_loop, UiaEventBridge, UiaEventSignal,
+    UiaProbeRequest, UiaScanOrigin,
+};
+#[cfg(windows)]
 use super::*;
 
 #[cfg(windows)]
