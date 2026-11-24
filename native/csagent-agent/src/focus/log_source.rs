@@ -19,6 +19,7 @@ pub(super) struct LogReader {
     path: Option<PathBuf>,
     position: u64,
     pending_tail: Vec<u8>,
+    last_diag_at: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -39,6 +40,7 @@ impl LogReader {
             path,
             position,
             pending_tail: Vec::new(),
+            last_diag_at: None,
         }
     }
 
@@ -61,15 +63,23 @@ impl LogReader {
         }
     }
 
-    pub(super) fn read_tail(&mut self, context: &FocusContext) {
+    /// Read newly appended log bytes. `origin` marks which trigger drove the
+    /// read (`event` = directory notification, `poll` = fallback timer) so the
+    /// trace shows which path actually delivered each switch. Returns whether
+    /// new bytes were read.
+    pub(super) fn read_tail(&mut self, context: &FocusContext, origin: &str) -> bool {
         use std::io::{Read, Seek, SeekFrom};
+        use std::time::Instant;
 
         let Some(path) = self.path.as_ref() else {
-            return;
+            return false;
         };
+        let started = Instant::now();
         let Some(mut file) = open_log_shared(path) else {
-            return;
+            self.trace_read_diagnostic(context, started, "open_failed", 0);
+            return false;
         };
+        let open_us = started.elapsed().as_micros() as u64;
         let file_length = file.metadata().map(|value| value.len()).unwrap_or(0);
         if file_length < self.position {
             // Rotated or truncated; start over with the new file.
@@ -77,21 +87,33 @@ impl LogReader {
             self.pending_tail.clear();
         }
         if file_length == self.position {
-            return;
+            self.trace_read_diagnostic(context, started, "no_new_bytes", file_length);
+            return false;
         }
         if file.seek(SeekFrom::Start(self.position)).is_err() {
-            return;
+            self.trace_read_diagnostic(context, started, "seek_failed", file_length);
+            return false;
         }
         let mut bytes = Vec::new();
         if file.read_to_end(&mut bytes).is_err() {
-            return;
+            self.trace_read_diagnostic(context, started, "read_failed", file_length);
+            return false;
         }
+        let read_us = (started.elapsed().as_micros() as u64).saturating_sub(open_us);
         self.position += bytes.len() as u64;
         self.pending_tail.extend_from_slice(&bytes);
         if !bytes.is_empty() {
-            context
-                .focus_state
-                .record_trace("log_read", format!("bytes={}", bytes.len()));
+            context.focus_state.record_trace(
+                "log_read",
+                format!(
+                    "src={origin} bytes={} open_us={open_us} read_us={read_us} total_us={}",
+                    bytes.len(),
+                    started.elapsed().as_micros() as u64
+                ),
+            );
+        } else {
+            self.trace_read_diagnostic(context, started, "read_empty", file_length);
+            return false;
         }
         let complete_end = self
             .pending_tail
@@ -120,7 +142,7 @@ impl LogReader {
             let marker = event_marker.unwrap_or("unknown-log-marker");
             context.focus_state.record_trace(
                 "log_event",
-                format!("marker={marker} conversation_id={conversation_id}"),
+                format!("src={origin} marker={marker} conversation_id={conversation_id}"),
             );
             resolve_conversation_id(
                 &context.config,
@@ -131,6 +153,34 @@ impl LogReader {
                 FocusSource::NativeLog,
             );
         }
+        true
+    }
+
+    /// Rate-limited diagnostic for reads that found nothing new or failed, so
+    /// high-frequency directory events do not flood the 50-entry trace ring.
+    fn trace_read_diagnostic(
+        &mut self,
+        context: &FocusContext,
+        started: std::time::Instant,
+        stage: &str,
+        file_length: u64,
+    ) {
+        let now = std::time::Instant::now();
+        if self
+            .last_diag_at
+            .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_diag_at = Some(now);
+        context.focus_state.record_trace(
+            "log_read_diag",
+            format!(
+                "stage={stage} elapsed_us={} file_len={file_length} pos={}",
+                started.elapsed().as_micros() as u64,
+                self.position
+            ),
+        );
     }
 }
 

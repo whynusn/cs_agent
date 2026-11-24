@@ -144,10 +144,25 @@ pub(super) fn orchestrator_loop(
         match trigger {
             FocusTrigger::NativeLogChanged => {
                 context.focus_state.record_trace("fs_event", "app.log");
-                log_reader.read_tail(&context);
+                // A directory notification can land slightly before the log
+                // bytes are visible to our shared read. Retry briefly instead
+                // of letting the switch wait for the next fallback tick.
+                let mut attempts = 0u32;
+                loop {
+                    attempts += 1;
+                    if log_reader.read_tail(&context, "event") || attempts >= 5 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if attempts > 1 {
+                    context
+                        .focus_state
+                        .record_trace("log_read_retries", format!("attempts={attempts}"));
+                }
             }
             FocusTrigger::NativeLogPoll => {
-                log_reader.read_tail(&context);
+                log_reader.read_tail(&context, "poll");
             }
             FocusTrigger::Uia(signal) => {
                 record_uia_signals(

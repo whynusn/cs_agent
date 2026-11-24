@@ -34,6 +34,25 @@ pub struct AgentConfig {
     pub focus_verbose_log: bool,
     /// Append-only file used by the detailed focus log when enabled.
     pub focus_verbose_log_path: Option<PathBuf>,
+    /// CEF DevTools push channel (Plan B). Qianniu's chat UI is a CEF web
+    /// view that exposes no UIA selection events; when Qianniu is started with
+    /// `--remote-debugging-port`, this channel probes the selected conversation
+    /// row over the DevTools protocol and can switch focus within ~300ms.
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows CDP focus source reads this")
+    )]
+    pub focus_cdp_enabled: bool,
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows CDP focus source reads this")
+    )]
+    pub focus_cdp_url: String,
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows CDP focus source reads this")
+    )]
+    pub focus_cdp_probe_interval_ms: u64,
     #[cfg_attr(
         not(windows),
         expect(dead_code, reason = "read only by the Windows log watcher")
@@ -102,6 +121,10 @@ impl AgentConfig {
             focus_verbose_log: env_bool("CS_AGENT_FOCUS_VERBOSE_LOG", false),
             focus_verbose_log_path,
             focus_watch_mode: env_string("CS_AGENT_FOCUS_WATCH_MODE", "auto").to_ascii_lowercase(),
+            focus_cdp_enabled: env_bool("CS_AGENT_FOCUS_CDP_ENABLED", false),
+            focus_cdp_url: env_string("CS_AGENT_FOCUS_CDP_URL", "http://127.0.0.1:9222"),
+            focus_cdp_probe_interval_ms: env_parse("CS_AGENT_FOCUS_CDP_PROBE_INTERVAL_MS", 300)
+                .clamp(100, 5_000),
             relay_url: std::env::var("CS_AGENT_RELAY_URL")
                 .ok()
                 .map(|value| value.trim().to_string())

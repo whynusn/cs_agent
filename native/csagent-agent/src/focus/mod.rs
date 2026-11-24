@@ -6,6 +6,8 @@
 //! overlay presentation domain.  It never creates a backend session and never
 //! starts or stops a decision.
 
+#[cfg(windows)]
+mod cdp_source;
 mod log_source;
 mod memory_source;
 mod orchestrator;
@@ -71,6 +73,11 @@ pub enum FocusSource {
     /// log event is still pending. Native log events always override it.
     #[cfg_attr(not(windows), allow(dead_code))]
     UiaAssist,
+    /// CEF DevTools push assist: observes the selected conversation row over
+    /// the DevTools protocol (Qianniu's CEF view exposes no UIA selection
+    /// events). Switches focus early like the UIA assist; native log wins back.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    CdpAssist,
     #[cfg_attr(not(windows), allow(dead_code))]
     NativeLog,
 }
@@ -78,7 +85,7 @@ pub enum FocusSource {
 impl FocusSource {
     fn priority(self) -> u8 {
         match self {
-            Self::Uia | Self::UiaAssist => 1,
+            Self::Uia | Self::UiaAssist | Self::CdpAssist => 1,
             Self::NativeLog => 2,
         }
     }
@@ -87,6 +94,7 @@ impl FocusSource {
         match self {
             Self::Uia => "uia",
             Self::UiaAssist => "uia-assist",
+            Self::CdpAssist => "cdp-assist",
             Self::NativeLog => "native-log",
         }
     }
@@ -95,6 +103,7 @@ impl FocusSource {
     fn trigger(self) -> &'static str {
         match self {
             Self::Uia | Self::UiaAssist => "timer-poll",
+            Self::CdpAssist => "cdp-push",
             Self::NativeLog => "file-event",
         }
     }
@@ -264,6 +273,14 @@ impl FocusState {
         self.set_resolved_source_inner(FocusSource::UiaAssist, Some(session_key), status, true)
     }
 
+    /// Apply a CEF DevTools push observation (Plan B). Same assist semantics
+    /// as the UIA hint: it may switch focus early, and a later native-log
+    /// event still overrides it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_resolved_cdp_assist(&self, session_key: String, status: String) -> bool {
+        self.set_resolved_source_inner(FocusSource::CdpAssist, Some(session_key), status, true)
+    }
+
     fn set_resolved_source_inner(
         &self,
         source: FocusSource,
@@ -401,6 +418,20 @@ pub fn spawn(
             .name("csagent-qianniu-log-focus".to_string())
             .spawn(move || log_watcher_loop(log_context, log_sender))
             .ok();
+        if config.focus_cdp_enabled {
+            let cdp_context = context.clone();
+            std::thread::Builder::new()
+                .name("csagent-cdp-focus".to_string())
+                .spawn(move || {
+                    cdp_source::run_cdp_loop(
+                        config.clone(),
+                        cdp_context.store.clone(),
+                        cdp_context.focus_state.clone(),
+                        cdp_context.overlay_state.clone(),
+                    )
+                })
+                .ok();
+        }
         std::thread::Builder::new()
             .name("csagent-focus-orchestrator".to_string())
             .spawn(move || orchestrator_loop(context, receiver))
@@ -524,9 +555,32 @@ mod tests {
         focus_state.set_resolved_source(
             FocusSource::NativeLog,
             Some("v1/native-new".to_string()),
-            "千牛日志".to_string(),
+            "千牛日志事件".to_string(),
         );
         assert_eq!(focus_state.current(), Some("v1/native-new".to_string()));
+    }
+
+    #[test]
+    fn cdp_assist_can_switch_early_but_native_log_wins_back() {
+        let focus_state = FocusState::new();
+        focus_state.set_resolved_source(
+            FocusSource::NativeLog,
+            Some("v1/native-old".to_string()),
+            "千牛日志".to_string(),
+        );
+        assert!(
+            focus_state.set_resolved_cdp_assist("v1/cdp".to_string(), "CDP 推送命中".to_string(),)
+        );
+        assert_eq!(focus_state.current(), Some("v1/cdp".to_string()));
+        assert_eq!(focus_state.snapshot().source, Some(FocusSource::CdpAssist));
+
+        focus_state.set_resolved_source(
+            FocusSource::NativeLog,
+            Some("v1/native-new".to_string()),
+            "千牛日志事件".to_string(),
+        );
+        assert_eq!(focus_state.current(), Some("v1/native-new".to_string()));
+        assert_eq!(focus_state.snapshot().source, Some(FocusSource::NativeLog));
     }
 
     #[test]
