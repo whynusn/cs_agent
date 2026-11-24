@@ -31,6 +31,10 @@ pub fn render_focus(
                 ..OverlayState::default()
             };
         }
+        // The native window caches the last paint and only re-reads the state
+        // on an explicit refresh message.  Without this nudge it would keep
+        // showing the previous conversation after focus clears.
+        crate::overlay::request_refresh();
         return;
     };
 

@@ -789,4 +789,51 @@ mod tests {
         assert_eq!(state.draft, "");
         assert_eq!(state.status, "等待千牛会话");
     }
+
+    #[test]
+    fn switching_to_uncaptured_conversation_resets_overlay_presentation() {
+        let store = temp_store();
+        let focus_state = FocusState::new();
+        let overlay_state = Arc::new(Mutex::new(OverlayState::default()));
+        let conversation_a = "2223047093745.1-2218407736478.1#11001@cntaobao";
+        let conversation_b = "2210908689876.1-2218407736478.1#11001@cntaobao";
+        store
+            .ingest_batch(&EventBatchRequest {
+                batch_id: None,
+                events: vec![event("evt-a", conversation_a, "A会话买家消息")],
+            })
+            .expect("ingest");
+
+        let key_a = store
+            .resolve_focus(&FocusResolveRequest {
+                platform: "taobao".to_string(),
+                shop_id: "unknown-shop".to_string(),
+                conversation_id: Some(conversation_a.to_string()),
+                account_id: Some("tb940472610424".to_string()),
+                buyer_id: None,
+                hint_text: None,
+                recent_texts: Vec::new(),
+            })
+            .expect("resolve a")
+            .session_key
+            .expect("key a");
+        focus_state.set_resolved_source(
+            FocusSource::NativeLog,
+            Some(key_a),
+            "千牛会话焦点".to_string(),
+        );
+        render_focus(&store, &overlay_state, &focus_state, None);
+        assert_eq!(overlay_state.lock().unwrap().customer_text, "A会话买家消息");
+
+        // The operator selects conversation B, which has no captured
+        // messages: focus clears and the overlay must drop A's content
+        // instead of continuing to display it.
+        focus_state.set_resolved_source(FocusSource::NativeLog, None, "暂无采集记录".to_string());
+        render_focus_with_reset(&store, &overlay_state, &focus_state, None, true);
+
+        let state = overlay_state.lock().unwrap().clone();
+        assert_eq!(state.customer_text, "");
+        assert_eq!(state.draft, "");
+        assert_eq!(state.status, "暂无采集记录");
+    }
 }

@@ -40,7 +40,9 @@ pub(super) fn resolve_conversation_id(
     let status = if response.matched {
         format!("千牛会话焦点 · {conversation_id}")
     } else {
-        format!("UIA 会话未匹配 · {conversation_id}")
+        // Short enough for the overlay status pill; the conversation id is
+        // already recorded in the focus trace and audit history.
+        "暂无采集记录".to_string()
     };
     let changed = focus_state.set_resolved_source(source, response.session_key.clone(), status);
     if changed {
