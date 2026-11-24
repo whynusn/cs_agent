@@ -344,10 +344,13 @@ pub(super) fn log_watcher_loop(
 
     let retry_interval =
         std::time::Duration::from_millis(context.config.focus_log_poll_interval_ms);
+    // The fallback poll cadence follows the configured poll interval. A 1s
+    // floor here used to quantize switch latency to whole seconds whenever
+    // the change notifications went quiet, so it was removed: waiting on an
+    // event handle is a kernel wait and costs nothing at 250ms.
     let wait_timeout = context
         .config
         .focus_log_poll_interval_ms
-        .max(1_000)
         .min(u32::MAX as u64) as u32;
     eprintln!(
         "csagent-agent: qianniu log focus watching {} mode={}",
