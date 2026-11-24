@@ -107,28 +107,21 @@ impl Store {
             request.conversation_id.as_deref(),
             request.account_id.as_deref(),
         ) {
-            if let Some(candidate) = find_candidate(
-                &connection,
-                "platform = ?1 AND shop_id = ?2 AND conversation_id = ?3 AND account_id = ?4",
-                params![
-                    request.platform,
-                    request.shop_id,
-                    conversation_id,
-                    account_id
-                ],
-                &["explicit_identity", "match_only"],
-                0.99,
-            )? {
-                return Ok(FocusResolveResponse {
-                    matched: true,
-                    session_id: Some(candidate.session_id.clone()),
-                    session_key: Some(candidate.session_key.clone()),
-                    latest_push_sequence: candidate.latest_push_sequence,
-                    confidence: candidate.confidence,
-                    match_reason: candidate.match_reason.clone(),
-                    candidates: vec![candidate],
-                });
-            }
+            add_candidates(
+                &mut candidates,
+                find_candidate(
+                    &connection,
+                    "platform = ?1 AND shop_id = ?2 AND conversation_id = ?3 AND account_id = ?4",
+                    params![
+                        request.platform,
+                        request.shop_id,
+                        conversation_id,
+                        account_id
+                    ],
+                    &["explicit_identity", "match_only"],
+                    0.99,
+                )?,
+            );
         }
 
         if let Some(conversation_id) = request.conversation_id.as_deref() {
@@ -157,30 +150,129 @@ impl Store {
                 let mut candidate: FocusCandidate = row?;
                 candidate.confidence = 0.85;
                 candidate.match_reason = vec!["buyer_actor_id".to_string()];
-                candidates.push(candidate);
+                add_candidates(&mut candidates, Some(candidate));
             }
         }
 
-        let matched = candidates.len() == 1;
+        // The agent's configured shop id can be a placeholder (for example
+        // `unknown-shop`) while ingested events carry the real shop id, and a
+        // stale empty session under the placeholder shop must not shadow the
+        // real one. Also consider the same conversation across shops.
+        if let (Some(conversation_id), Some(account_id)) = (
+            request.conversation_id.as_deref(),
+            request.account_id.as_deref(),
+        ) {
+            add_candidates(
+                &mut candidates,
+                find_candidate(
+                    &connection,
+                    "platform = ?1 AND conversation_id = ?2 AND account_id = ?3",
+                    params![request.platform, conversation_id, account_id],
+                    &["conversation_id_cross_shop"],
+                    0.9,
+                )?,
+            );
+        }
+        if let Some(conversation_id) = request.conversation_id.as_deref() {
+            add_candidates(
+                &mut candidates,
+                find_candidate(
+                    &connection,
+                    "platform = ?1 AND conversation_id = ?2",
+                    params![request.platform, conversation_id],
+                    &["conversation_id_cross_shop"],
+                    0.85,
+                )?,
+            );
+        }
+
+        // Sessions holding actual conversation content (non-empty buyer/agent
+        // texts or pushes) win over empty shadows of the same conversation.
+        let has_content = |session_id: &str| -> bool {
+            connection
+                .query_row(
+                    "SELECT (EXISTS (SELECT 1 FROM messages WHERE session_id = ?1 AND TRIM(text) <> '')) \
+                     OR (EXISTS (SELECT 1 FROM overlay_pushes WHERE session_id = ?1))",
+                    params![session_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                == 1
+        };
+
+        // When several shop-scoped rows describe the same logical
+        // conversation, follow the one with the most recent activity: the
+        // configured shop id can be a placeholder, and an exact match on it
+        // must not pin focus to a stale shadow of the live conversation.
+        let latest_activity = |session_id: &str| -> String {
+            connection
+                .query_row(
+                    "SELECT COALESCE(MAX(ts), '') FROM (\
+                     SELECT occurred_at AS ts FROM messages \
+                     WHERE session_id = ?1 AND TRIM(text) <> '' \
+                     UNION ALL \
+                     SELECT created_at AS ts FROM overlay_pushes WHERE session_id = ?1)",
+                    params![session_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap_or_default()
+        };
+
+        let mut pool: Vec<(&FocusCandidate, String)> = candidates
+            .iter()
+            .filter(|candidate| has_content(&candidate.session_id))
+            .map(|candidate| (candidate, latest_activity(&candidate.session_id)))
+            .collect();
+        if pool.is_empty() {
+            pool = candidates.iter().map(|c| (c, String::new())).collect();
+        }
+        pool.sort_by(|(left, left_activity), (right, right_activity)| {
+            right_activity
+                .cmp(left_activity)
+                .then(
+                    right
+                        .confidence
+                        .partial_cmp(&left.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(right.latest_push_sequence.cmp(&left.latest_push_sequence))
+        });
+
+        // Candidates for one conversation under several shop ids are the same
+        // logical conversation; only distinct conversations stay ambiguous.
+        let chosen = match pool.first() {
+            Some((best, _)) => {
+                let conversations: std::collections::HashSet<Option<&str>> = pool
+                    .iter()
+                    .map(|(c, _)| c.conversation_id.as_deref())
+                    .collect();
+                let matched = conversations.len() == 1;
+                (
+                    matched,
+                    matched.then(|| best.session_id.clone()),
+                    matched.then(|| best.session_key.clone()),
+                    if matched {
+                        best.latest_push_sequence
+                    } else {
+                        0
+                    },
+                    if matched { best.confidence } else { 0.0 },
+                    if matched {
+                        best.match_reason.clone()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }
+            None => (false, None, None, 0, 0.0, Vec::new()),
+        };
         Ok(FocusResolveResponse {
-            matched,
-            session_id: matched.then(|| candidates[0].session_id.clone()),
-            session_key: matched.then(|| candidates[0].session_key.clone()),
-            latest_push_sequence: if matched {
-                candidates[0].latest_push_sequence
-            } else {
-                0
-            },
-            confidence: if matched {
-                candidates[0].confidence
-            } else {
-                0.0
-            },
-            match_reason: if matched {
-                candidates[0].match_reason.clone()
-            } else {
-                Default::default()
-            },
+            matched: chosen.0,
+            session_id: chosen.1,
+            session_key: chosen.2,
+            latest_push_sequence: chosen.3,
+            confidence: chosen.4,
+            match_reason: chosen.5,
             candidates: candidates.into_iter().take(20).collect(),
         })
     }
@@ -205,7 +297,8 @@ fn find_candidate(
     confidence: f32,
 ) -> Result<Option<FocusCandidate>, StoreError> {
     let sql = format!(
-        "SELECT session_id, session_key, account_id, conversation_id, state, latest_push_sequence FROM sessions WHERE {where_clause} LIMIT 1"
+        "SELECT session_id, session_key, account_id, conversation_id, state, latest_push_sequence FROM sessions \
+         WHERE {where_clause} ORDER BY latest_push_sequence DESC, created_at DESC LIMIT 1"
     );
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query_map(params, map_candidate_row)?;

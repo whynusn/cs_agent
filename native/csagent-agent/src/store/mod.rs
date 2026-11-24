@@ -278,4 +278,108 @@ mod tests {
             Some("v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u".to_string())
         );
     }
+
+    #[test]
+    fn focus_resolution_falls_back_across_shops() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-1".to_string()),
+            events: vec![event("evt-1", "customer", "你好")],
+        };
+        store.ingest_batch(&batch).expect("ingest");
+
+        // The agent's configured shop id can be a placeholder while the
+        // ingested session carries the real shop id; focus must still land on
+        // the session that actually holds the messages and pushes.
+        let request = FocusResolveRequest {
+            platform: "taobao".to_string(),
+            shop_id: "unknown-shop".to_string(),
+            conversation_id: Some("conversation".to_string()),
+            account_id: Some("operator".to_string()),
+            buyer_id: None,
+            hint_text: None,
+            recent_texts: Vec::new(),
+        };
+        let response = store.resolve_focus(&request).expect("resolve");
+
+        assert!(response.matched);
+        assert_eq!(
+            response.session_key,
+            Some("v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u".to_string())
+        );
+    }
+
+    #[test]
+    fn focus_resolution_prefers_content_over_same_conversation_shadow() {
+        let store = open_store();
+        let real = EventBatchRequest {
+            batch_id: Some("batch-1".to_string()),
+            events: vec![event("evt-1", "customer", "你好")],
+        };
+        store.ingest_batch(&real).expect("ingest real session");
+        let mut shadow_event = event("evt-2", "customer", "");
+        shadow_event.payload.shop_id = "unknown-shop".to_string();
+        shadow_event.payload.message = None;
+        let shadow = EventBatchRequest {
+            batch_id: Some("batch-2".to_string()),
+            events: vec![shadow_event],
+        };
+        store.ingest_batch(&shadow).expect("ingest shadow session");
+
+        let request = FocusResolveRequest {
+            platform: "taobao".to_string(),
+            shop_id: "unknown-shop".to_string(),
+            conversation_id: Some("conversation".to_string()),
+            account_id: Some("operator".to_string()),
+            buyer_id: None,
+            hint_text: None,
+            recent_texts: Vec::new(),
+        };
+        let response = store.resolve_focus(&request).expect("resolve");
+
+        assert!(response.matched);
+        assert_eq!(
+            response.session_key,
+            Some("v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u".to_string())
+        );
+    }
+
+    #[test]
+    fn focus_resolution_prefers_recent_activity_over_stale_shadow() {
+        let store = open_store();
+        // A stale session under the placeholder shop matches the configured
+        // identity exactly but has been inactive for days; the live session
+        // under the real shop id must win the focus.
+        let mut stale_event = event("evt-1", "agent", "都是这样的");
+        stale_event.payload.shop_id = "unknown-shop".to_string();
+        let stale = EventBatchRequest {
+            batch_id: Some("batch-1".to_string()),
+            events: vec![stale_event],
+        };
+        store.ingest_batch(&stale).expect("ingest stale session");
+        let mut live_event = event("evt-2", "customer", "你好");
+        live_event.occurred_at = "2026-11-24T08:00:00Z".to_string();
+        let live = EventBatchRequest {
+            batch_id: Some("batch-2".to_string()),
+            events: vec![live_event],
+        };
+        store.ingest_batch(&live).expect("ingest live session");
+
+        let request = FocusResolveRequest {
+            platform: "taobao".to_string(),
+            shop_id: "unknown-shop".to_string(),
+            conversation_id: Some("conversation".to_string()),
+            account_id: Some("operator".to_string()),
+            buyer_id: None,
+            hint_text: None,
+            recent_texts: Vec::new(),
+        };
+        let response = store.resolve_focus(&request).expect("resolve");
+
+        assert!(response.matched);
+        assert_eq!(
+            response.session_key,
+            Some("v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u".to_string())
+        );
+    }
 }
