@@ -46,9 +46,11 @@ pub(super) enum FocusTrigger {
     TimerFallback,
 }
 
-/// Reserved memory data-source probe. The trigger route is live, but scanning
-/// stays disabled until a stable Qianniu focus-memory signature is validated.
-
+/// Memory data-source probe: when enabled, `scan_hot` starts a background
+/// poller over Qianniu's pending log buffers (validated signature:
+/// `SetActiveCid cid=...`, visible ~100ms before the app.log flush). The
+/// trigger arm below stays as a manual re-entry point; the poller resolves
+/// switches directly on its own thread.
 #[cfg(windows)]
 pub(super) fn orchestrator_loop(
     context: FocusContext,
@@ -85,6 +87,9 @@ pub(super) fn orchestrator_loop(
     let mut last_listener_status = String::new();
     let mut last_status_check = std::time::Instant::now() - std::time::Duration::from_secs(1);
     log_reader.bootstrap(&context);
+    // Idempotent: starts the pending-log-buffer poller when the memory assist
+    // is enabled, otherwise records the one-off "disabled" trace.
+    memory_reader.scan_hot(&context);
 
     loop {
         let native_log_active = context.focus_state.native_log_active();

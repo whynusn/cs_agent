@@ -258,6 +258,7 @@ fn route(
                 crate::focus::FocusSource::Uia => "uia",
                 crate::focus::FocusSource::UiaAssist => "uia-assist",
                 crate::focus::FocusSource::CdpAssist => "cdp-assist",
+                crate::focus::FocusSource::MemoryBuffer => "memory-buffer",
                 crate::focus::FocusSource::NativeLog => "native-log",
             });
             let overlay_refresh = overlay_state.lock().ok().map(|state| {

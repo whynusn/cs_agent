@@ -21,13 +21,21 @@ pub struct AgentConfig {
     /// Optional low-latency UIA assist while native log events are healthy.
     /// Zero disables it; a positive value is the assist polling interval.
     pub focus_uia_assist_interval_ms: u64,
-    /// Reserved switch for the memory hot-region focus probe. It remains off
-    /// until a stable Qianniu focus-memory signature is validated.
+    /// Opt-in memory hot-region focus probe. Validated on Qianniu: the
+    /// logger's pending buffers expose `SetActiveCid` lines ~100ms before the
+    /// app.log flush, so this channel beats the file watcher on switches.
+    /// Off by default.
     #[cfg_attr(
         not(windows),
         expect(dead_code, reason = "only the Windows focus orchestrator reads this")
     )]
     pub focus_memory_assist_enabled: bool,
+    /// Poll cadence of the memory hot-region focus probe.
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows focus orchestrator reads this")
+    )]
+    pub focus_memory_poll_interval_ms: u64,
     pub qianniu_log_path: Option<String>,
     pub focus_log_poll_interval_ms: u64,
     /// Emit detailed stderr logs for every focus observation and switch.
@@ -113,6 +121,8 @@ impl AgentConfig {
             focus_uia_assist_interval_ms: env_parse("CS_AGENT_FOCUS_UIA_ASSIST_INTERVAL_MS", 0)
                 .min(5_000),
             focus_memory_assist_enabled: env_bool("CS_AGENT_FOCUS_MEMORY_ASSIST", false),
+            focus_memory_poll_interval_ms: env_parse("CS_AGENT_FOCUS_MEMORY_POLL_MS", 100)
+                .clamp(20, 5_000),
             qianniu_log_path: std::env::var("CS_AGENT_QIANNIU_LOG_PATH")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),

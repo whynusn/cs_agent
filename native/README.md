@@ -55,7 +55,7 @@ also posted an immediate refresh
 message when focus changes. There is no periodic overlay poll: a one-shot Win32 timer
 only handles temporary copy-feedback expiry.
 
-Focus triggers are coordinated by one orchestrator. Filesystem, UIA, reserved memory
+Focus triggers are coordinated by one orchestrator. Filesystem, UIA, memory
 hot-region and timer triggers enter a single channel; file offsets and the pending log
 tail are owned exclusively by the orchestrator's `LogReader`, so multiple triggers can
 request a log check without double-reading or losing bytes. The dispatcher routes a
@@ -68,10 +68,14 @@ While native log focus is healthy, an optional UIA event/assist path is controll
 `250`). When enabled, a dedicated STA thread subscribes to `ElementSelected`,
 `SelectionItem.IsSelected`, structure-changed, and focus-changed events, then triggers a
 bounded selected-row scan. It is only an early hint: it never clears focus, and native
-log events still override it afterward. A memory hot-region probe route is also reserved
-behind `CS_AGENT_FOCUS_MEMORY_ASSIST` (default `0`); it remains disabled until a stable
-Qianniu focus-memory signature is validated, because unvalidated full-process scans can
-mistake historical conversation ids for the active focus.
+log events still override it afterward. A memory hot-region probe is available
+behind `CS_AGENT_FOCUS_MEMORY_ASSIST` (default `0`): a background thread polls
+Qianniu's pending log buffers via `ReadProcessMemory`, where a freshly composed
+`SetActiveCid` line becomes visible ~70–120 ms after a real conversation switch —
+before the `app.log` flush (134–191 ms during the switch burst, seconds when idle).
+The poll cadence follows `CS_AGENT_FOCUS_MEMORY_POLL_MS` (default `100`), candidate
+regions are rediscovered every 30 s, and traces carry only the conversation id and
+log uptime — never the surrounding buffer bytes.
 
 On the tested Qianniu/CEF build, the UIA tree exposes only top-level Qt/CEF windows and a
 legacy render window; it does not expose conversation rows or `SelectionItemPattern`.

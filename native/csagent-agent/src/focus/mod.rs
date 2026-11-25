@@ -78,6 +78,11 @@ pub enum FocusSource {
     /// events). Switches focus early like the UIA assist; native log wins back.
     #[cfg_attr(not(windows), allow(dead_code))]
     CdpAssist,
+    /// Pending-log-buffer probe: polls the logger's private heap buffers for
+    /// `SetActiveCid` lines before they flush to app.log. Carries the exact
+    /// canonical conversation id, so it ranks with the native log channel.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    MemoryBuffer,
     #[cfg_attr(not(windows), allow(dead_code))]
     NativeLog,
 }
@@ -86,7 +91,7 @@ impl FocusSource {
     fn priority(self) -> u8 {
         match self {
             Self::Uia | Self::UiaAssist | Self::CdpAssist => 1,
-            Self::NativeLog => 2,
+            Self::NativeLog | Self::MemoryBuffer => 2,
         }
     }
 
@@ -95,6 +100,7 @@ impl FocusSource {
             Self::Uia => "uia",
             Self::UiaAssist => "uia-assist",
             Self::CdpAssist => "cdp-assist",
+            Self::MemoryBuffer => "memory-buffer",
             Self::NativeLog => "native-log",
         }
     }
@@ -104,6 +110,7 @@ impl FocusSource {
         match self {
             Self::Uia | Self::UiaAssist => "timer-poll",
             Self::CdpAssist => "cdp-push",
+            Self::MemoryBuffer => "memory-poll",
             Self::NativeLog => "file-event",
         }
     }
@@ -455,7 +462,6 @@ pub fn spawn(
 }
 
 /// Shared dependencies used by all focus triggers and probes.
-
 #[cfg(windows)]
 pub(super) fn set_current_thread_priority_highest() {
     use windows::Win32::System::Threading::{
