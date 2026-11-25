@@ -18,15 +18,18 @@ use crate::normalize::dedup::SeenCache;
 #[cfg(windows)]
 use crate::metrics;
 #[cfg(windows)]
-use patterns::{reset_stats, stats};
-#[cfg(windows)]
 use regions::{hot_window, open_target, read_and_scan, region_hits, regions, RegionHits};
 #[cfg(windows)]
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::time::Instant;
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::CloseHandle;
+
+/// Hot windows watched between full scans. Chat messages span several small
+/// heap regions, so one window is not enough; keep the strongest few.
+#[cfg(windows)]
+const MAX_HOT_REGIONS: usize = 6;
 
 /// Active process handle and scan bookkeeping.
 #[cfg(windows)]
@@ -34,7 +37,7 @@ pub struct MemoryCollector {
     seen: Arc<SeenCache>,
     page_hashes: HashMap<usize, u64>,
     last_full_scan: Instant,
-    hot_region: Option<(usize, usize)>,
+    hot_regions: Vec<(usize, usize)>,
     last_status: String,
     last_regions: usize,
     last_scanned_bytes: u64,
@@ -48,7 +51,7 @@ impl MemoryCollector {
             seen,
             page_hashes: HashMap::new(),
             last_full_scan: Instant::now() - std::time::Duration::from_secs(3600),
-            hot_region: None,
+            hot_regions: Vec::new(),
             last_status: "starting".to_string(),
             last_regions: 0,
             last_scanned_bytes: 0,
@@ -62,7 +65,7 @@ impl MemoryCollector {
 
     /// Whether enough time has passed for a full recovery scan.
     pub fn should_force_full(&self, full_scan_interval_ms: u64) -> bool {
-        self.hot_region.is_none()
+        self.hot_regions.is_empty()
             || self.last_full_scan.elapsed().as_millis() as u64 >= full_scan_interval_ms
     }
 
@@ -86,19 +89,17 @@ impl MemoryCollector {
         if full_scan {
             self.last_full_scan = Instant::now();
             self.page_hashes.clear();
-            self.hot_region = None;
         }
         let region_list = if full_scan {
             regions(&handle)
         } else {
-            self.hot_region
-                .map(|region| vec![region])
-                .unwrap_or_default()
+            self.hot_regions.clone()
         };
 
         let mut events = Vec::new();
         let mut scanned_bytes = 0u64;
-        let mut candidate: Option<(usize, usize, RegionHits)> = None;
+        let mut candidates: Vec<(usize, usize, RegionHits)> = Vec::new();
+        let mut first_scanned: Option<(usize, usize)> = None;
         patterns::reset_stats();
 
         for &(base, size) in &region_list {
@@ -115,18 +116,12 @@ impl MemoryCollector {
                 &mut scanned_bytes,
             );
             if let Some(hits) = region_hits(&events[before..], base as u64) {
-                let replace = candidate.as_ref().map_or(true, |(_, old_size, old_hits)| {
-                    hits.maximum_sequence > old_hits.maximum_sequence
-                        || (hits.maximum_sequence == old_hits.maximum_sequence && size > *old_size)
-                });
-                if replace {
-                    candidate = Some((base, size, hits));
-                }
+                candidates.push((base, size, hits));
             }
-            if scanned && candidate.is_none() {
+            if scanned && first_scanned.is_none() {
                 // Even without accepted events, a region with fresh page changes is
                 // preferable to having no hot window at all.
-                candidate = Some((base, size, RegionHits::default()));
+                first_scanned = Some((base, size));
             }
             if events.len() >= config.max_events_per_scan {
                 break;
@@ -134,20 +129,59 @@ impl MemoryCollector {
         }
 
         if full_scan {
-            self.hot_region = candidate
-                .as_ref()
-                .and_then(|(base, size, hits)| hot_window(*base, *size, hits, config));
+            candidates.sort_by(|left, right| {
+                right
+                    .2
+                    .maximum_sequence
+                    .cmp(&left.2.maximum_sequence)
+                    .then(right.2.hits.cmp(&left.2.hits))
+                    .then(right.1.cmp(&left.1))
+            });
+            let mut windows: Vec<(usize, usize)> = Vec::new();
+            for (base, size, hits) in candidates.iter().take(MAX_HOT_REGIONS) {
+                if let Some(window) = hot_window(*base, *size, hits, config) {
+                    if !windows.contains(&window) {
+                        windows.push(window);
+                    }
+                }
+            }
+            if windows.is_empty() {
+                // No fresh evidence this pass: keep watching the previous
+                // windows, or bootstrap from the first readable region.
+                windows = self.hot_regions.clone();
+                if windows.is_empty() {
+                    if let Some((base, size)) = first_scanned {
+                        if let Some(window) = hot_window(base, size, &RegionHits::default(), config)
+                        {
+                            windows.push(window);
+                        }
+                    }
+                }
+            } else {
+                // Keep previously watched regions in the remaining slots so a
+                // conversation region does not lose coverage just because its
+                // older messages are already deduplicated.
+                for window in self.hot_regions.clone() {
+                    if windows.len() >= MAX_HOT_REGIONS {
+                        break;
+                    }
+                    if !windows.contains(&window) {
+                        windows.push(window);
+                    }
+                }
+            }
+            self.hot_regions = windows;
         }
         self.last_regions = region_list.len();
         self.last_scanned_bytes = scanned_bytes;
         let stats = patterns::stats();
         self.last_status = format!(
-            "{} pid={} regions={} scanned_kb={} hot={} events={} msg_candidates={} msg_events={} json_candidates={} json_events={} sig_candidates={} sig_events={}",
+            "{} pid={} regions={} scanned_kb={} hot_windows={} events={} msg_candidates={} msg_events={} json_candidates={} json_events={} sig_candidates={} sig_events={}",
             if full_scan { "full" } else { "hot" },
             process_id,
             self.last_regions,
             scanned_bytes / 1024,
-            self.hot_region.is_some(),
+            self.hot_regions.len(),
             events.len(),
             stats.msgpack_candidates,
             stats.msgpack_events,
@@ -166,7 +200,7 @@ impl MemoryCollector {
 
     fn reset_state(&mut self, reason: &str) {
         self.page_hashes.clear();
-        self.hot_region = None;
+        self.hot_regions.clear();
         self.last_regions = 0;
         self.last_scanned_bytes = 0;
         self.last_status = reason.to_string();

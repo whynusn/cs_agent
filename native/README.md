@@ -139,8 +139,10 @@ Relay logs contain counts and status codes only — never payloads or tokens.
 3. Stop them with `stop-all.cmd`.
 
 The collector scans `Qianniu.exe`/`AliWorkbench.exe` by default. Its first full scan
-establishes a bounded hot memory window; later scans read only that window and skip
-unchanged 1 MiB pages, with a periodic full recovery scan. Activity from UIA, optional
+covers every committed private region of at least 64 KiB (real Qianniu chat records
+live in sub-megabyte heap regions) and keeps up to six hot windows around the
+regions that produced events; later scans read only those windows and skip
+unchanged pages, with a periodic full recovery scan. Activity from UIA, optional
 filesystem patterns, and optional UDP datagrams wakes the scanner immediately.
 
 ## Collector installation and configuration

@@ -24,13 +24,16 @@ use super::patterns::scan_buffer;
 
 const MIB: usize = 1024 * 1024;
 const MAX_REGION_BYTES: usize = 1024 * MIB;
+/// Real Qianniu chat records live in sub-megabyte private heap regions
+/// (measured 184-296 KB on the VM); a 1 MB floor silently skips them.
+const MIN_REGION_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RegionHits {
     minimum_address: u64,
     maximum_address: u64,
     pub(super) maximum_sequence: u64,
-    hits: usize,
+    pub(super) hits: usize,
 }
 
 pub(super) fn open_target(config: &CollectorConfig) -> Option<(HANDLE, u32)> {
@@ -113,7 +116,7 @@ pub(super) fn regions(handle: &HANDLE) -> Vec<(usize, usize)> {
             if size == 0 {
                 break;
             }
-            if is_readable_private(&info) && size >= MIB && size <= MAX_REGION_BYTES {
+            if is_readable_private(&info) && size >= MIN_REGION_BYTES && size <= MAX_REGION_BYTES {
                 result.push((base, size));
             }
             address = base.saturating_add(size);
