@@ -40,9 +40,10 @@ async def ingest_platform_event(
     if collector_id and not event.collector_id:
         event.collector_id = collector_id
     result = IngestionService(store).ingest_legacy(event)
-    if not is_outbound_customer_service_message(event):
+    schedulable = bool(result.session_id) and result.session_state not in {"provisional", "ambiguous"}
+    if schedulable and not is_outbound_customer_service_message(event):
         schedule_decision(request, result.session_id, result.context_revision)
-    else:
+    elif schedulable:
         refresh_pending_decision(request, result.session_id, result.context_revision)
     return result
 
@@ -74,6 +75,12 @@ async def ingest_platform_event_batch(
             duplicates.append(result.event_id or event_id)
         elif result.accepted:
             accepted.append(result.event_id or event_id)
+            schedulable = bool(result.session_id) and result.session_state not in {
+                "provisional",
+                "ambiguous",
+            }
+            if not schedulable:
+                continue
             if (
                 event.get("message_type") == "platform.message.created"
                 and not is_outbound_customer_service_message(event)

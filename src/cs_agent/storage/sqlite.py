@@ -1207,6 +1207,75 @@ class SQLiteStore:
         with self._lock, self._connection:
             self._connection.execute("UPDATE sessions SET state = ? WHERE session_id = ?", (state, session_id))
 
+    def get_session_by_key(self, session_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM sessions WHERE session_key = ?", (session_key,)
+            ).fetchone()
+        return _row_dict(row)
+
+    def promote_session_identity(
+        self,
+        session_id: str,
+        *,
+        conversation_id: str,
+        session_key: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        """Promote a provisional session to a real conversation in place.
+
+        Keeping the internal session_id preserves session_messages, decisions and
+        revision continuity while rebinding the external identity.
+        """
+
+        with self._lock, self._connection:
+            owner = self._connection.execute(
+                "SELECT session_id FROM sessions WHERE session_key = ?", (session_key,)
+            ).fetchone()
+            if owner is not None and str(owner["session_id"]) != session_id:
+                return False
+            updated = self._connection.execute(
+                """
+                UPDATE sessions
+                SET conversation_id = ?, session_key = ?, state = 'active', payload = ?
+                WHERE session_id = ? AND state = 'provisional'
+                """,
+                (conversation_id, session_key, json.dumps(payload, ensure_ascii=False), session_id),
+            )
+            if updated.rowcount != 1:
+                return False
+            self._connection.execute(
+                "UPDATE overlay_pushes SET session_key = ? WHERE session_id = ?",
+                (session_key, session_id),
+            )
+            self._connection.execute(
+                "UPDATE platform_events SET session_key = ? WHERE session_id = ?",
+                (session_key, session_id),
+            )
+            return True
+
+    def merge_session_payload(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        """Shallow-merge keys into sessions.payload under the store lock."""
+
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT payload FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            current: dict[str, Any] = {}
+            if row is not None and row["payload"]:
+                try:
+                    parsed = json.loads(row["payload"])
+                    if isinstance(parsed, dict):
+                        current = parsed
+                except ValueError:
+                    current = {}
+            current.update(patch)
+            self._connection.execute(
+                "UPDATE sessions SET payload = ? WHERE session_id = ?",
+                (json.dumps(current, ensure_ascii=False), session_id),
+            )
+            return current
+
     def bump_session_revision(self, session_id: str, occurred_at: str | None = None) -> int:
         now = occurred_at or _utc_now().isoformat()
         with self._lock, self._connection:

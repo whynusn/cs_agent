@@ -121,14 +121,6 @@ pub fn parse_json_like(
         .as_deref()
         .and_then(parse_time_ms)
         .unwrap_or_else(now_millis);
-    let conversation = first_non_empty([sid, cid]).unwrap_or_else(|| {
-        format!(
-            "{}.{}#{}",
-            config.shop_id,
-            buyer_field.clone().unwrap_or_else(|| "unknown".to_string()),
-            config.collector_id
-        )
-    });
     let sender = first_non_empty([
         sender_field
             .clone()
@@ -154,17 +146,39 @@ pub fn parse_json_like(
             .as_deref()
             .is_some_and(|v| is_operator_identity(v, config));
     let outgoing = sender_is_operator && !receiver_is_operator;
-    let buyer = buyer_field.or_else(|| {
+    let buyer = buyer_field.clone().or_else(|| {
         if outgoing {
             receiver.clone()
         } else {
             sender.clone()
         }
     });
-    let operator_account = if config.operator_account.is_empty() {
-        receiver.clone().or_else(|| sender.clone())?
-    } else {
+    let conversation = first_non_empty([sid, cid]).unwrap_or_else(|| {
+        let seller_num = config.operator_user_id.trim();
+        let buyer_num = buyer
+            .as_deref()
+            .and_then(|v| crate::normalize::msgpack_events::clean_ali_id(Some(v)));
+        if let Some(buyer_num) = buyer_num.filter(|v| {
+            crate::normalize::fact_events::looks_like_numeric_id(v)
+        }) {
+            if crate::normalize::fact_events::looks_like_numeric_id(seller_num) {
+                return format!("{buyer_num}.1-{seller_num}.1#11001@cntaobao");
+            }
+        }
+        format!(
+            "{}.{}#{}",
+            config.shop_id,
+            buyer.clone().unwrap_or_else(|| "unknown".to_string()),
+            config.collector_id
+        )
+    });
+    let operator_account = if !config.operator_account.is_empty() {
         config.operator_account.clone()
+    } else if outgoing {
+        // Outbound replies are sent BY the operator: prefer sender, never the buyer receiver.
+        sender.clone().or_else(|| receiver.clone())?
+    } else {
+        receiver.clone().or_else(|| sender.clone())?
     };
     let actor_id = sender_target.clone().or(sender.clone())?;
 
@@ -367,5 +381,59 @@ mod tests {
             "https://cdn.example.invalid/chat/a.png"
         );
         assert_eq!(attachments[0]["content_type"], "image/png");
+    }
+
+    #[test]
+    fn outbound_without_configured_operator_uses_sender_not_buyer_receiver() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tbshop".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-out","content":"好的亲亲","sid":"2223047093745.1-2223362706600.1#11001@cntaobao","sender":"tbshop","receiver":"2218407736478","timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+        // Now clear operator_account nickname but keep numeric operator user id.
+        config.operator_account = String::new();
+        config.operator_user_id = "tbshop".into();
+
+        let event = parse_json_like(
+            &config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+
+        assert!(event.is_operator_message());
+        assert_eq!(event.payload.account_id.as_deref(), Some("tbshop"));
+        assert_ne!(event.payload.account_id.as_deref(), event.payload.buyer_id.as_deref());
+    }
+
+    #[test]
+    fn missing_sid_composes_standard_cid_when_numeric_buyer_and_seller_exist() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-nocid","content":"催发货","buyerId":"2218407736478","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+
+        assert_eq!(
+            event.payload.conversation_id.as_deref(),
+            Some("2218407736478.1-2223362706600.1#11001@cntaobao")
+        );
     }
 }
