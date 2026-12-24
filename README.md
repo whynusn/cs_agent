@@ -71,7 +71,7 @@ and returned as `tool_results` in the decision response.
 Register a Python tool before starting the backend:
 
 ```python
-from cs_agent.services.agent_tools import FunctionTool, register_agent_tool
+from cs_agent.decision.tools import FunctionTool, register_agent_tool
 
 async def query_product_cost(context):
     return {
@@ -107,7 +107,7 @@ uv sync
 uv run uvicorn cs_agent.main:app --reload
 ```
 
-The default database is `data/cs_agent.sqlite3`. Set `CS_AGENT_DB_PATH` to use another path. Logs are redacted JSONL in `data/logs/cs-agent.jsonl`.
+The default database is `data/cs_agent.sqlite3`. Set `CS_AGENT_DB_PATH` to use another path. Set `CS_AGENT_CONTEXT_MAX_CHARS` to cap the JSON context sent to the model (default `24000`; `0` disables trimming). Logs are redacted JSONL in `data/logs/cs-agent.jsonl`.
 
 ## Memory-collector event API
 

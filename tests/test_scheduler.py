@@ -28,7 +28,14 @@ def _knowledge() -> KnowledgeUnit:
     )
 
 
-def _event(conversation_id: str, text: str, sequence: int = 1) -> dict:
+def _event(
+    conversation_id: str,
+    text: str,
+    sequence: int = 1,
+    *,
+    shop_id: str = "shop-001",
+    account_id: str = "agent-001",
+) -> dict:
     now = datetime.now(UTC)
     return {
         "schema_version": "1.0",
@@ -40,11 +47,11 @@ def _event(conversation_id: str, text: str, sequence: int = 1) -> dict:
         "occurred_at": now.isoformat(),
         "sent_at": now.isoformat(),
         "sequence": sequence,
-        "idempotency_key": f"qianniu|shop-001|agent-001|mid-{sequence}-{uuid4().hex}",
+        "idempotency_key": f"qianniu|{shop_id}|{account_id}|mid-{sequence}-{uuid4().hex}",
         "payload": {
             "platform": "qianniu",
-            "shop_id": "shop-001",
-            "account_id": "agent-001",
+            "shop_id": shop_id,
+            "account_id": account_id,
             "conversation_id": conversation_id,
             "actor": {"type": "customer", "id": "buyer-001"},
             "message": {
@@ -149,7 +156,15 @@ def test_scheduler_max_wait_flushes_before_quiet_window_elapses(tmp_path):
         asyncio.run(scenario())
 
 
-def _fact_event(conversation_id: str, message_type: str, key: str, fact: dict) -> dict:
+def _fact_event(
+    conversation_id: str,
+    message_type: str,
+    key: str,
+    fact: dict,
+    *,
+    shop_id: str = "shop-001",
+    account_id: str = "agent-001",
+) -> dict:
     now = datetime.now(UTC)
     return {
         "schema_version": "1.0",
@@ -164,8 +179,8 @@ def _fact_event(conversation_id: str, message_type: str, key: str, fact: dict) -
         "idempotency_key": f"fact|{uuid4().hex}",
         "payload": {
             "platform": "qianniu",
-            "shop_id": "shop-001",
-            "account_id": "agent-001",
+            "shop_id": shop_id,
+            "account_id": account_id,
             "conversation_id": conversation_id,
             key: fact,
         },
@@ -235,6 +250,64 @@ def test_scheduler_refreshes_pending_decision_after_fact_update(tmp_path):
         assert request.context_revision == updated_revision
         assert request.order_ids == ["order-1"]
         assert decision_service.requests[0].message == "物流怎么还没到？"
+
+    asyncio.run(scenario())
+
+
+def test_scheduler_builds_request_with_session_identity_scope(tmp_path):
+    async def scenario() -> None:
+        store = SQLiteStore(tmp_path / "scoped-scheduler.sqlite3")
+        store.add_knowledge(_knowledge())
+        conversation_id = f"conv-{uuid4().hex}"
+        first = store.ingestion.ingest_standard(
+            _event(
+                conversation_id,
+                "店铺A消息",
+                shop_id="shop-a",
+                account_id="agent-a",
+            )
+        )
+        second = store.ingestion.ingest_standard(
+            _event(
+                conversation_id,
+                "店铺B消息",
+                shop_id="shop-b",
+                account_id="agent-b",
+            )
+        )
+        assert first.session_id and second.session_id
+        assert first.session_id != second.session_id
+        store.ingestion.ingest_standard(
+            _fact_event(
+                conversation_id,
+                "platform.order.updated",
+                "order",
+                {"order_id": "order-b", "status": "PAID"},
+                shop_id="shop-b",
+                account_id="agent-b",
+            )
+        )
+        decision_service = CapturingDecisionService()
+        scheduler = DecisionScheduler(store, decision_service=decision_service)
+        await scheduler.run_now(first.session_id)
+        await scheduler.run_now(second.session_id)
+
+        assert len(decision_service.requests) == 2
+        request_a, request_b = decision_service.requests
+        assert (request_a.platform, request_a.shop_id, request_a.account_id) == (
+            "qianniu",
+            "shop-a",
+            "agent-a",
+        )
+        assert request_a.message == "店铺A消息"
+        assert request_a.order_ids == []
+        assert (request_b.platform, request_b.shop_id, request_b.account_id) == (
+            "qianniu",
+            "shop-b",
+            "agent-b",
+        )
+        assert request_b.message == "店铺B消息"
+        assert request_b.order_ids == ["order-b"]
 
     asyncio.run(scenario())
 
