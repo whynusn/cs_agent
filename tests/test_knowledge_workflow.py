@@ -30,6 +30,29 @@ def _create_payload() -> dict:
     }
 
 
+def test_proposal_preserves_shop_and_product_scope():
+    client = _client()
+    marker = uuid4().hex[:8]
+    payload = _create_payload()
+    payload.update(
+        {
+            "title": f"范围知识-{marker}",
+            "trigger": f"范围触发-{marker}",
+            "shop_ids": ["shop-1"],
+            "product_ids": ["sku-1"],
+        }
+    )
+    created = client.post("/v1/knowledge/proposals", json=payload).json()
+    assert created["proposed_payload"]["shop_ids"] == ["shop-1"]
+    assert created["proposed_payload"]["product_ids"] == ["sku-1"]
+    approved = client.post(f"/v1/knowledge/proposals/{created['proposal_id']}/approve")
+    assert approved.status_code == 200
+    items = client.get("/v1/knowledge", params={"status": "published"}).json()["items"]
+    item = next(item for item in items if item["title"] == f"范围知识-{marker}")
+    assert item["shop_ids"] == ["shop-1"]
+    assert item["product_ids"] == ["sku-1"]
+
+
 def test_create_approve_and_reject_proposals():
     client = _client()
     created = client.post("/v1/knowledge/proposals", json=_create_payload())

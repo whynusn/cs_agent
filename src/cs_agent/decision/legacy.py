@@ -59,7 +59,14 @@ class DecisionService:
             or {}
         )
         order_ids = request.order_ids or conversation.get("order_ids", [])
-        units = self.store.list_knowledge(tenant_id=request.tenant_id, status="published")
+        conversation_product_ids = [str(item) for item in (conversation.get("product_ids") or [])]
+        product_ids = list(dict.fromkeys([*request.product_ids, *conversation_product_ids]))
+        units = self.store.list_knowledge(
+            tenant_id=request.tenant_id,
+            status="published",
+            shop_id=request.shop_id,
+            product_ids=product_ids,
+        )
         facts = selected_facts(conversation, order_ids)
         candidates = retrieve(retrieval_query(request.message, request.history, facts), units, limit=5)
         if on_stage:
@@ -177,9 +184,6 @@ class DecisionService:
             llm_config = LLMService(self.store).config()
             if llm_config.enabled and llm_config.provider != "none":
                 try:
-                    conversation_product_ids = [
-                        str(item) for item in (conversation.get("product_ids") or [])
-                    ]
                     system, user = decision_prompt(
                         request.message,
                         knowledge_evidence(generation_candidates),
@@ -188,7 +192,7 @@ class DecisionService:
                         image_data_urls,
                         history=[item.model_dump() for item in request.history],
                         order_ids=order_ids,
-                        product_ids=list(dict.fromkeys([*request.product_ids, *conversation_product_ids])),
+                        product_ids=product_ids,
                         missing_facts=missing_facts,
                         risk_flags=sorted(risk_flags),
                         reply_cautions=_reply_cautions(

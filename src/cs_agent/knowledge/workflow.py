@@ -54,6 +54,8 @@ class KnowledgeWorkflowService:
             proposed = KnowledgeUnit(
                 knowledge_id=f"kn_{uuid4().hex[:16]}",
                 tenant_id="default",
+                shop_ids=_scope_ids(request.get("shop_ids")),
+                product_ids=_scope_ids(request.get("product_ids")),
                 kind=request.get("kind", "unknown"),
                 title=title,
                 trigger=str(request.get("trigger") or ""),
@@ -76,6 +78,8 @@ class KnowledgeWorkflowService:
                 "trigger": str(request.get("trigger") or base.trigger),
                 "content": content or base.content,
                 "notes": str(request.get("notes") or base.notes),
+                "shop_ids": _scope_ids(request.get("shop_ids")) or base.shop_ids,
+                "product_ids": _scope_ids(request.get("product_ids")) or base.product_ids,
                 "conditions": list(request.get("conditions") or base.conditions),
                 "constraints": list(request.get("constraints") or base.constraints),
                 "variables": list(request.get("variables") or base.variables),
@@ -197,6 +201,24 @@ class KnowledgeWorkflowService:
             "decided_by": item.get("decided_by"),
             "applied_knowledge_id": applied_knowledge_id or payload.get("applied_knowledge_id"),
         }
+
+
+def _scope_ids(value: Any) -> list[str]:
+    """Normalize optional shop/product scope identifiers."""
+
+    if not isinstance(value, list):
+        return []
+    cleaned: list[str] = []
+    for item in value[:50]:
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, int) and not isinstance(item, bool):
+            text = str(item)
+        else:
+            continue
+        if text and text not in cleaned:
+            cleaned.append(text[:100])
+    return cleaned
 
 
 def json_loads(raw: Any) -> Any:

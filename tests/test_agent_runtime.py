@@ -237,6 +237,41 @@ def test_context_projection_bounds_fact_fields_and_drops_unknown_keys():
     assert facts[0]["items"][0]["title"].endswith("…")
 
 
+def test_retrieval_filters_knowledge_by_shop_and_product_scope(tmp_path):
+    store = SQLiteStore(tmp_path / "scoped-knowledge.sqlite3")
+    marker = f"范围检索-{uuid4().hex}"
+    general = _knowledge(marker)
+    store.add_knowledge(general)
+    other_shop = _knowledge(marker)
+    other_shop.shop_ids = ["shop-other"]
+    store.add_knowledge(other_shop)
+    other_product = _knowledge(marker)
+    other_product.product_ids = ["sku-other"]
+    store.add_knowledge(other_product)
+    matching_product = _knowledge(marker)
+    matching_product.product_ids = ["sku-1"]
+    store.add_knowledge(matching_product)
+
+    request = DecisionRequest(
+        platform="manual",
+        shop_id="shop-test",
+        conversation_id=f"conv-{uuid4().hex}",
+        message=marker,
+        order_ids=["order-1"],
+        product_ids=["sku-1"],
+    )
+    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    assert general.knowledge_id in result.evidence_ids
+    assert matching_product.knowledge_id in result.evidence_ids
+    assert other_shop.knowledge_id not in result.evidence_ids
+    assert other_product.knowledge_id not in result.evidence_ids
+
+    unscoped_request = request.model_copy(update={"product_ids": []})
+    unscoped_result = asyncio.run(LangGraphDecisionService(store).decide(unscoped_request))
+    assert general.knowledge_id in unscoped_result.evidence_ids
+    assert matching_product.knowledge_id not in unscoped_result.evidence_ids
+
+
 def test_retrieval_uses_request_tenant(tmp_path):
     store = SQLiteStore(tmp_path / "tenant-retrieval.sqlite3")
     marker = f"租户知识-{uuid4().hex}"

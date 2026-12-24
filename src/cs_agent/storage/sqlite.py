@@ -437,7 +437,12 @@ class SQLiteStore:
         """Insert or replace one knowledge unit."""
 
         if not unit.source_key:
-            raw = "\n".join((unit.kind, unit.title, unit.trigger, unit.content, unit.notes))
+            parts = [unit.kind, unit.title, unit.trigger, unit.content, unit.notes]
+            if unit.shop_ids:
+                parts.append("shops:" + ",".join(unit.shop_ids))
+            if unit.product_ids:
+                parts.append("products:" + ",".join(unit.product_ids))
+            raw = "\n".join(parts)
             unit = unit.model_copy(update={"source_key": self._semantic_key(unit.tenant_id, raw)})
         with self._lock, self._connection:
             existing_id = None
@@ -472,8 +477,15 @@ class SQLiteStore:
             )
         return unit
 
-    def list_knowledge(self, tenant_id: str = "default", status: str | None = None) -> list[KnowledgeUnit]:
-        """List knowledge units for a tenant."""
+    def list_knowledge(
+        self,
+        tenant_id: str = "default",
+        status: str | None = None,
+        *,
+        shop_id: str | None = None,
+        product_ids: list[str] | None = None,
+    ) -> list[KnowledgeUnit]:
+        """List knowledge units for a tenant, optionally scoped to shop/products."""
 
         query = "SELECT payload FROM knowledge_units WHERE tenant_id = ?"
         params: list[Any] = [tenant_id]
@@ -483,12 +495,21 @@ class SQLiteStore:
         query += " ORDER BY created_at, knowledge_id"
         with self._lock:
             rows = self._connection.execute(query, params).fetchall()
+        wanted_products = set(product_ids or []) if product_ids is not None else None
         items: list[KnowledgeUnit] = []
         seen: set[str] = set()
         for row in rows:
             try:
                 item = KnowledgeUnit.model_validate_json(row["payload"])
             except ValueError:
+                continue
+            if shop_id and item.shop_ids and shop_id not in item.shop_ids:
+                continue
+            if (
+                wanted_products is not None
+                and item.product_ids
+                and (not wanted_products or not wanted_products.intersection(item.product_ids))
+            ):
                 continue
             identity = item.source_key or item.knowledge_id
             if identity in seen:

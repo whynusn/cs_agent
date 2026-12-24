@@ -261,7 +261,15 @@ class LangGraphDecisionService:
 
     async def _retrieve_knowledge(self, state: AgentState) -> dict[str, Any]:
         request = state["request"]
-        units = self.store.list_knowledge(tenant_id=request.tenant_id, status="published")
+        conversation = state.get("conversation", {})
+        conversation_product_ids = [str(item) for item in (conversation.get("product_ids") or [])]
+        product_ids = list(dict.fromkeys([*request.product_ids, *conversation_product_ids]))
+        units = self.store.list_knowledge(
+            tenant_id=request.tenant_id,
+            status="published",
+            shop_id=request.shop_id,
+            product_ids=product_ids,
+        )
         facts = state.get("facts")
         if facts is None:
             facts = selected_facts(state.get("conversation", {}), state.get("order_ids", []))

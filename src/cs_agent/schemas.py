@@ -37,6 +37,8 @@ class KnowledgeUnit(BaseModel):
     knowledge_id: str
     tenant_id: str = "default"
     domain: str = "customer_service"
+    shop_ids: list[str] = Field(default_factory=list)
+    product_ids: list[str] = Field(default_factory=list)
     kind: KnowledgeKind
     title: str
     trigger: str = ""
@@ -242,6 +244,8 @@ class KnowledgeProposalRequest(BaseModel):
     trigger: str = ""
     content: str = Field(min_length=1)
     notes: str = ""
+    shop_ids: list[str] = Field(default_factory=list)
+    product_ids: list[str] = Field(default_factory=list)
     conditions: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     variables: list[str] = Field(default_factory=list)
