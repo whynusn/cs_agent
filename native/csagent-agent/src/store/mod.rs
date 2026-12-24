@@ -104,6 +104,11 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_overlay_pushes_session_sequence
                 ON overlay_pushes(session_key, sequence);
+
+            CREATE TABLE IF NOT EXISTS relay_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             "#,
         )?;
         let push_columns: Vec<String> = connection
@@ -628,5 +633,30 @@ mod tests {
         assert!(!store.upsert_push_value(&current).expect("replay push"));
         let (pushes, _) = store.list_pushes(None, 0, 10).expect("list pushes");
         assert_eq!(pushes.len(), 1);
+    }
+
+    #[test]
+    fn global_push_cursor_is_monotonic_and_persisted() {
+        let store = open_store();
+        assert_eq!(store.last_push_cursor(), 0);
+        let mut server = server_push(
+            "v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u",
+            "srv-session-uuid",
+            1,
+            2,
+            "服务端草稿",
+        );
+        server["cursor"] = serde_json::json!(42);
+        assert!(store
+            .upsert_push_value(&server)
+            .expect("upsert with cursor"));
+        assert_eq!(store.last_push_cursor(), 42);
+        assert!(!store.advance_push_cursor(41).expect("older cursor ignored"));
+        assert!(store.advance_push_cursor(57).expect("advance cursor"));
+        assert_eq!(store.last_push_cursor(), 57);
+        assert!(!store
+            .advance_push_cursor(57)
+            .expect("duplicate cursor ignored"));
+        assert_eq!(store.last_push_cursor(), 57);
     }
 }

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -102,6 +104,7 @@ class SessionService:
         shop_id = (shop_id or "").strip()
         account_id = (account_id or "").strip() or None
         conversation_id = (conversation_id or "").strip() or None
+        buyer_id = str((evidence or {}).get("buyer_id") or "").strip() or None
         if not platform or not shop_id:
             raise ValueError("platform and shop_id are required")
 
@@ -117,6 +120,17 @@ class SessionService:
                     confidence=0.99,
                     match_reason=["platform", "shop_id", "account_id", "conversation_id"],
                 )
+            if buyer_id:
+                promoted = self._promote_matching_provisional(
+                    platform=platform,
+                    shop_id=shop_id,
+                    account_id=account_id,
+                    conversation_id=conversation_id,
+                    buyer_id=buyer_id,
+                    evidence=evidence or {},
+                )
+                if promoted is not None:
+                    return promoted
             session_id = uuid7()
             key = session_key(platform, shop_id, account_id, conversation_id)
             self.store.create_session(
@@ -156,7 +170,44 @@ class SessionService:
             )
 
         if account_id and not conversation_id:
-            provisional_conversation = f"{_PROVISIONAL_PREFIX}{uuid.uuid4().hex}"
+            if buyer_id:
+                # Reuse an existing active session already associated with this buyer
+                # (e.g. events whose conversation id was dropped by the capture layer).
+                active_match = self._find_recent_active_for_buyer(
+                    platform=platform,
+                    shop_id=shop_id,
+                    account_id=account_id,
+                    buyer_id=buyer_id,
+                )
+                if active_match is not None:
+                    self.store.touch_session(str(active_match["session_id"]))
+                    return SessionResolution(
+                        matched=True,
+                        state=str(active_match["state"]),
+                        session_id=str(active_match["session_id"]),
+                        session_key=str(active_match["session_key"]),
+                        confidence=0.8,
+                        match_reason=["buyer_active_session_fallback"],
+                    )
+                digest = hashlib.sha256(
+                    f"{platform}|{shop_id}|{account_id}|{buyer_id}".encode()
+                ).hexdigest()[:24]
+                provisional_conversation = f"{_PROVISIONAL_PREFIX}{digest}"
+            else:
+                provisional_conversation = f"{_PROVISIONAL_PREFIX}{uuid.uuid4().hex}"
+            existing_prov = self.store.get_session_by_identity(
+                platform, shop_id, account_id, provisional_conversation
+            )
+            if existing_prov:
+                self.store.touch_session(str(existing_prov["session_id"]))
+                return SessionResolution(
+                    matched=existing_prov["state"] != "provisional",
+                    state=str(existing_prov["state"]),
+                    session_id=str(existing_prov["session_id"]),
+                    session_key=str(existing_prov["session_key"]),
+                    confidence=0.6 if existing_prov["state"] == "provisional" else 0.9,
+                    match_reason=["stable_provisional_buyer"],
+                )
             session_id = uuid7()
             key = session_key(platform, shop_id, account_id, provisional_conversation)
             self.store.create_session(
@@ -167,7 +218,7 @@ class SessionService:
                 account_id=account_id,
                 conversation_id=provisional_conversation,
                 state="provisional",
-                payload={"evidence": evidence or {}, "provisional": True},
+                payload={"evidence": evidence or {}, "provisional": True, "buyer_id": buyer_id},
             )
             self.store.add_audit(
                 actor="session-service",
@@ -190,4 +241,93 @@ class SessionService:
             state="ambiguous",
             confidence=0.1,
             match_reason=["missing_account_and_conversation"],
+        )
+
+    @staticmethod
+    def _payload_dict(row: dict[str, Any]) -> dict[str, Any]:
+        raw = row.get("payload")
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                return {}
+        return {}
+
+    def _row_buyer_id(self, row: dict[str, Any]) -> str:
+        payload = self._payload_dict(row)
+        buyer = payload.get("buyer_id") or self._payload_dict(
+            {"payload": payload.get("evidence")}
+        ).get("buyer_id")
+        return str(buyer or "").strip()
+
+    def _find_recent_active_for_buyer(
+        self, *, platform: str, shop_id: str, account_id: str, buyer_id: str
+    ) -> dict[str, Any] | None:
+        for row in self.store.find_sessions(platform, shop_id, account_id=account_id):
+            if row.get("state") == "provisional":
+                continue
+            if self._row_buyer_id(row) == buyer_id:
+                return row
+        return None
+
+    def _promote_matching_provisional(
+        self,
+        *,
+        platform: str,
+        shop_id: str,
+        account_id: str,
+        conversation_id: str,
+        buyer_id: str,
+        evidence: dict[str, Any],
+    ) -> SessionResolution | None:
+        matches = [
+            row
+            for row in self.store.find_sessions(platform, shop_id, account_id=account_id)
+            if row.get("state") == "provisional" and self._row_buyer_id(row) == buyer_id
+        ]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        old_key = str(row["session_key"])
+        new_key = session_key(platform, shop_id, account_id, conversation_id)
+        payload = self._payload_dict(row)
+        payload.update(
+            {
+                "provisional": False,
+                "buyer_id": buyer_id,
+                "previous_session_key": old_key,
+                "promotion_evidence": evidence,
+            }
+        )
+        promoted = self.store.promote_session_identity(
+            str(row["session_id"]),
+            conversation_id=conversation_id,
+            session_key=new_key,
+            payload=payload,
+        )
+        if not promoted:
+            return None
+        self.store.add_audit(
+            actor="session-service",
+            action="session.provisional_promoted",
+            object_type="session",
+            object_id=str(row["session_id"]),
+            details={
+                "platform": platform,
+                "shop_id": shop_id,
+                "old_session_key": old_key,
+                "new_session_key": new_key,
+                "conversation_id": conversation_id,
+            },
+        )
+        return SessionResolution(
+            matched=True,
+            state="active",
+            session_id=str(row["session_id"]),
+            session_key=new_key,
+            confidence=0.92,
+            match_reason=["promoted_provisional", "buyer_id"],
         )

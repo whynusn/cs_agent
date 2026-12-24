@@ -293,7 +293,7 @@ class IngestionService:
             shop_id=shop_id,
             account_id=account_id,
             conversation_id=conversation_id,
-            evidence={"producer_instance": envelope.get("producer_instance"), "source": source},
+            evidence={"producer_instance": envelope.get("producer_instance"), "source": source, "buyer_id": buyer_id},
         )
         session_id = resolution.session_id
         raw_attachments = (

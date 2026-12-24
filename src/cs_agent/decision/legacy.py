@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from cs_agent.core.logging import log_event
 from cs_agent.decision.context import (
     fact_consistency_issues,
+    has_order_intent,
     knowledge_evidence,
     retrieval_query,
     selected_facts,
@@ -59,7 +60,12 @@ class DecisionService:
             )
             or {}
         )
-        order_ids = request.order_ids or conversation.get("order_ids", [])
+        if getattr(request, "restrict_order_ids", False):
+            order_ids = [str(item).strip() for item in request.order_ids if str(item).strip()]
+        else:
+            order_ids = [
+                str(item) for item in (request.order_ids or conversation.get("order_ids", []))
+            ]
         conversation_product_ids = [str(item) for item in (conversation.get("product_ids") or [])]
         product_ids = list(dict.fromkeys([*request.product_ids, *conversation_product_ids]))
         units = self.store.list_knowledge(
@@ -84,7 +90,7 @@ class DecisionService:
             order_count=len(order_ids),
             attachment_count=len(request.attachment_ids),
         )
-        if len(order_ids) != 1:
+        if len(order_ids) > 1 or (not order_ids and has_order_intent(request.message)):
             missing_facts.append("订单关联未完成")
             signals.append(
                 OperatorSignal(
@@ -202,6 +208,7 @@ class DecisionService:
                             primary, order_ids, has_attachment, _topic(request.message, best), None
                         ),
                         attachment_count=len(request.attachment_ids),
+                        history_summary=request.history_summary,
                     )
                     if on_stage:
                         await on_stage("开始生成客服可读草稿")

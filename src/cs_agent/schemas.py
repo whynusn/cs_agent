@@ -330,6 +330,8 @@ class DecisionRequest(BaseModel):
     reply_count: int = Field(default=1, ge=1, le=5)
     history: list[DecisionHistoryItem] = Field(default_factory=list)
     context_revision: int | None = None
+    restrict_order_ids: bool = False
+    history_summary: str | None = None
 
     @model_validator(mode="after")
     def _derive_attachment_ids(self) -> "DecisionRequest":

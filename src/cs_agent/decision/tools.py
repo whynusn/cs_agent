@@ -314,7 +314,19 @@ def _order_fact_lookup(context: ToolContext) -> dict[str, Any] | None:
     facts = _selected_order_facts(context)
     if not facts:
         return None
+    timestamps = context.conversation.get("fact_timestamps")
+    timestamps = timestamps if isinstance(timestamps, dict) else {}
+    observed_at = max(
+        (
+            str(timestamps.get(f"{kind}:{order_id}") or "")
+            for order_id in context.order_ids
+            for kind in ("order", "logistics")
+        ),
+        default="",
+    ) or None
     return {
+        "source": "session_snapshot",
+        "observed_at": observed_at,
         "association_status": str(context.conversation.get("association_status") or ""),
         "order_ids": list(context.order_ids),
         "facts": facts,
@@ -331,7 +343,7 @@ def _builtin_tools() -> list[AgentTool]:
     return [
         FunctionTool(
             name="order_fact_lookup",
-            description="读取当前会话中与当前订单关联的订单/物流事实（只读）",
+            description="读取当前会话中已缓存的订单/物流事实快照（只读，非平台实时查询）",
             func=_order_fact_lookup,
             should_run=_order_fact_should_run,
             timeout_seconds=2.0,

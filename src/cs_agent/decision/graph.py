@@ -12,6 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from cs_agent.core.logging import log_event
 from cs_agent.decision.context import (
     fact_consistency_issues,
+    has_order_intent,
     knowledge_evidence,
     retrieval_query,
     selected_facts,
@@ -219,12 +220,17 @@ class LangGraphDecisionService:
             )
             or {}
         )
-        order_ids = request.order_ids or conversation.get("order_ids", [])
+        if getattr(request, "restrict_order_ids", False):
+            order_ids = [str(item).strip() for item in request.order_ids if str(item).strip()]
+        else:
+            order_ids = [
+                str(item) for item in (request.order_ids or conversation.get("order_ids", []))
+            ]
         facts = selected_facts(conversation, order_ids)
         signals: list[OperatorSignal] = []
         missing_facts: list[str] = []
 
-        if len(order_ids) != 1:
+        if len(order_ids) > 1 or (not order_ids and has_order_intent(request.message)):
             missing_facts.append("订单关联未完成")
             signals.append(
                 OperatorSignal(
@@ -548,6 +554,7 @@ class LangGraphDecisionService:
             risk_flags=sorted(state.get("risk_flags", set())),
             reply_cautions=pre_cautions,
             attachment_count=len(request.attachment_ids),
+            history_summary=request.history_summary,
         )
 
     async def _finalize(self, state: AgentState) -> dict[str, Any]:

@@ -24,6 +24,16 @@ _MAX_ORDER_IDS = 10
 _MAX_EVIDENCE_TEXT = 2000
 _MAX_EVIDENCE_LIST_ITEMS = 10
 _DEFAULT_CONTEXT_MAX_CHARS = 24000
+_TERMINAL_ORDER_STATUSES = frozenset({
+    "交易成功", "已完成", "已关闭", "交易关闭", "退款成功", "已退款", "退货退款成功",
+    "成功", "关闭", "完成", "trade_success", "finished", "completed", "closed",
+    "success", "refund_success", "refunded", "cancelled", "canceled",
+})
+_ORDER_INTENT_TOKENS = (
+    "订单", "单号", "快递", "物流", "发货", "签收", "收货", "退款", "退货",
+    "换货", "售后", "运单", "什么时候到", "没收到", "未收到", "催单",
+    "补偿", "发票", "破损", "少发", "漏发", "错发",
+)
 _FACT_FIELDS = {
     "order": ("kind", "order_id", "status", "product_ids", "amount", "pay_time", "created_at", "items"),
     "logistics": ("kind", "order_id", "company", "status", "mail_no", "nodes"),
@@ -133,9 +143,8 @@ def selected_facts(conversation: dict[str, Any], order_ids: list[str]) -> list[d
     indexed = facts_by_order(conversation)
     timestamps = conversation.get("fact_timestamps")
     timestamps = timestamps if isinstance(timestamps, dict) else {}
-    relevant_order_ids = (
-        [order_id for order_id in order_ids if order_id in indexed] if order_ids else list(indexed)
-    )
+    # An explicit empty list means "no relevant order", not "all historical orders".
+    relevant_order_ids = [order_id for order_id in order_ids if order_id in indexed]
     selected: list[dict[str, Any]] = []
     for order_id in relevant_order_ids[:_MAX_ORDER_IDS]:
         for kind in _FACT_KINDS:
@@ -158,14 +167,69 @@ def fact_consistency_issues(conversation: dict[str, Any], order_ids: list[str]) 
     if len(order_ids) == 1 and indexed and order_ids[0] not in indexed:
         issues.append("当前订单事实缺失")
     association_status = conversation.get("association_status")
-    if (
-        len(order_ids) == 1
-        and isinstance(association_status, str)
-        and association_status
-        and association_status != "confirmed"
-    ):
+    if len(order_ids) == 1 and association_status == "missing":
         issues.append("订单关联未确认")
     return issues
+
+
+def has_order_intent(message: str) -> bool:
+    """Whether the customer turn asks about an order, shipment, or after-sales."""
+
+    text = str(message or "")
+    return any(token in text for token in _ORDER_INTENT_TOKENS)
+
+
+def resolve_relevant_order_ids(
+    conversation: dict[str, Any],
+    message: str,
+) -> list[str]:
+    """Narrow a multi-order conversation down to at most one relevant order.
+
+    An order number explicitly named in the current message wins. Otherwise
+    prefer the newest unfinished order, falling back to the most recently
+    updated order. Returning ``[]`` is meaningful: it means no order was
+    confidently linked, so no historical order facts should be injected.
+    """
+
+    if not isinstance(conversation, dict):
+        return []
+    raw_ids = conversation.get("order_ids")
+    candidates = [str(item).strip() for item in raw_ids if str(item).strip()] if isinstance(raw_ids, list) else []
+    candidates.extend(order_id for order_id in facts_by_order(conversation) if order_id and order_id != "_")
+    candidates = list(dict.fromkeys(candidates))
+    if not candidates:
+        return []
+    if len(candidates) == 1:
+        return [candidates[0]]
+
+    text = str(message or "")
+    mentions = [
+        (text.find(order_id), order_id)
+        for order_id in sorted(candidates, key=len, reverse=True)
+        if order_id and order_id in text
+    ]
+    if mentions:
+        mentions.sort(key=lambda item: item[0])
+        return [mentions[-1][1]]
+
+    indexed = facts_by_order(conversation)
+    timestamps = conversation.get("fact_timestamps")
+    timestamps = timestamps if isinstance(timestamps, dict) else {}
+
+    def _rank(order_id: str) -> tuple[int, str, str]:
+        order_fact = indexed.get(order_id, {}).get("order")
+        status = str((order_fact or {}).get("status") or "").strip().lower()
+        unfinished = 0 if status in _TERMINAL_ORDER_STATUSES else 1
+        latest = max(
+            (
+                str(timestamps.get(f"{kind}:{order_id}") or "")
+                for kind in _FACT_KINDS
+            ),
+            default="",
+        )
+        return (unfinished, latest, order_id)
+
+    return [max(candidates, key=_rank)]
 
 
 def session_context(

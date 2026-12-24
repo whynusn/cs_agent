@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from cs_agent.core.logging import log_event
+from cs_agent.decision.context import resolve_relevant_order_ids
+from cs_agent.decision.drafting import _MAX_ATTACHMENT_IMAGES
 from cs_agent.decision.graph import DecisionRuntime, create_decision_service
+from cs_agent.decision.summary import get_history_summary, maybe_update_history_summary
+from cs_agent.llm.gateway import LLMGateway
 from cs_agent.overlay.hub import OverlayHub
 from cs_agent.overlay.pushes import create_and_publish_push
 from cs_agent.schemas import Attachment, DecisionHistoryItem, DecisionRequest
@@ -52,7 +56,43 @@ class DecisionScheduler:
         self.decision_timeout_ms = decision_timeout_ms
         self.policy_version = policy_version
         self._pending: dict[str, PendingDecision] = {}
-        self._semaphore = asyncio.Semaphore(max_concurrent_sessions)
+        self._active = 0
+        self._slot_condition = asyncio.Condition()
+        self._focus_waiting: set[str] = set()
+        self._focused_session_key: str | None = None
+        self._summary_tasks: dict[str, asyncio.Task[str | None]] = {}
+        self.llm_gateway = LLMGateway.for_store(store)
+
+    def _is_focused(self, session_key: str | None) -> bool:
+        return bool(session_key and self._focused_session_key == session_key)
+
+    async def set_focused_session(self, session_key: str | None) -> None:
+        """Prioritize the conversation currently visible in the native overlay."""
+
+        self._focused_session_key = session_key or None
+        async with self._slot_condition:
+            self._slot_condition.notify_all()
+
+    async def _acquire_slot(self, session_key: str | None) -> None:
+        """Reserve a decision slot; focused sessions jump ahead of background ones."""
+
+        focused = self._is_focused(session_key)
+        async with self._slot_condition:
+            if focused:
+                self._focus_waiting.add(session_key or "")
+            try:
+                await self._slot_condition.wait_for(
+                    lambda: self._active < self.max_concurrent_sessions
+                    and (focused or not self._focus_waiting)
+                )
+                self._active += 1
+            finally:
+                self._focus_waiting.discard(session_key or "")
+
+    async def _release_slot(self) -> None:
+        async with self._slot_condition:
+            self._active = max(0, self._active - 1)
+            self._slot_condition.notify_all()
 
     async def submit(self, session_id: str, revision: int | None = None) -> asyncio.Task[None]:
         """Schedule or reschedule a decision, preserving the max-wait deadline."""
@@ -66,7 +106,8 @@ class DecisionScheduler:
         if existing and not existing.task.done():
             existing.task.cancel()
         elapsed = time.monotonic() - first_enqueued_at
-        quiet_seconds = self.quiet_window_ms / 1000
+        quiet_ms = self.quiet_window_ms // 3 if self._is_focused(str(session["session_key"])) else self.quiet_window_ms
+        quiet_seconds = quiet_ms / 1000
         max_wait_seconds = self.max_wait_ms / 1000
         delay = max(0.0, min(quiet_seconds, max_wait_seconds - elapsed))
         task = asyncio.create_task(
@@ -101,7 +142,10 @@ class DecisionScheduler:
         try:
             if delay:
                 await asyncio.sleep(delay)
-            async with self._semaphore:
+            session = self.store.get_session(session_id)
+            session_key = str(session["session_key"]) if session else None
+            await self._acquire_slot(session_key)
+            try:
                 current = self.store.get_session(session_id)
                 if current is None or int(current["revision"]) != revision:
                     log_event(
@@ -113,6 +157,8 @@ class DecisionScheduler:
                     )
                     return
                 await self._make_decision(session_id, revision)
+            finally:
+                await self._release_slot()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - scheduler must survive one bad session
@@ -148,37 +194,50 @@ class DecisionScheduler:
             )
             or {}
         )
-        attachments = []
+        attachments: list[str] = []
         latest_attachments: list[Attachment] = []
-        if latest:
-            for item in latest.get("attachments") or []:
-                if not isinstance(item, dict) or not item.get("attachment_id"):
+        seen_attachment_ids: set[str] = set()
+        # Look back over the most recent customer turns (newest first) so a text
+        # follow-up can still see the photo the customer sent earlier.
+        for item in reversed(customer_messages[-6:]):
+            for raw in item.get("attachments") or []:
+                if not isinstance(raw, dict) or not raw.get("attachment_id"):
                     continue
                 try:
-                    attachment = Attachment.model_validate(item)
+                    attachment = Attachment.model_validate(raw)
                 except ValueError:
                     continue
-                if attachment.attachment_id not in attachments:
-                    attachments.append(attachment.attachment_id)
-                    latest_attachments.append(attachment)
+                if attachment.attachment_id in seen_attachment_ids:
+                    continue
+                seen_attachment_ids.add(attachment.attachment_id)
+                attachments.append(attachment.attachment_id)
+                latest_attachments.append(attachment)
+                if len(attachments) >= _MAX_ATTACHMENT_IMAGES:
+                    break
+            if len(attachments) >= _MAX_ATTACHMENT_IMAGES:
+                break
         latest_event_id = str(latest.get("event_id") or "") if latest else ""
         prior_messages = [
             item for item in messages
             if not latest_event_id or str(item.get("event_id") or "") != latest_event_id
         ]
+        message_text = str((latest or {}).get("text") or "请根据会话上下文生成客服处理建议。")
+        relevant_order_ids = resolve_relevant_order_ids(conversation, message_text)
         request = DecisionRequest(
             tenant_id="default",
             platform=str(session["platform"]),
             shop_id=str(session["shop_id"]),
             account_id=account_id,
             conversation_id=conversation_id,
-            message=str((latest or {}).get("text") or "请根据会话上下文生成客服处理建议。"),
-            order_ids=[str(item) for item in conversation.get("order_ids", [])],
+            message=message_text,
+            order_ids=relevant_order_ids,
+            restrict_order_ids=True,
             product_ids=[str(item) for item in conversation.get("product_ids", [])],
             attachment_ids=attachments,
             attachments=latest_attachments,
             reply_count=1,
             context_revision=revision,
+            history_summary=get_history_summary(self.store, session_id),
             history=[
                 DecisionHistoryItem(
                     message_id=str(item.get("source_message_id") or "") or None,
@@ -212,6 +271,7 @@ class DecisionScheduler:
             policy_version=self.policy_version,
             result=payload,
         )
+        self._schedule_summary_update(session_id)
         if saved is None or self.hub is None:
             return saved
         await create_and_publish_push(
@@ -224,3 +284,31 @@ class DecisionScheduler:
             revision=revision,
         )
         return saved
+
+    def _schedule_summary_update(self, session_id: str) -> None:
+        """Refresh the rolling summary off the critical decision path."""
+
+        previous = self._summary_tasks.get(session_id)
+        if previous and not previous.done():
+            return
+        task = asyncio.create_task(
+            self._run_summary_update(session_id), name=f"history-summary-{session_id}"
+        )
+        self._summary_tasks[session_id] = task
+
+    async def _run_summary_update(self, session_id: str) -> str | None:
+        try:
+            return await maybe_update_history_summary(
+                self.store, session_id, gateway=self.llm_gateway
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - summary is strictly best-effort
+            log_event(
+                LOGGER,
+                logging.WARNING,
+                "decision.summary.failed",
+                session_id=session_id,
+                error_type=type(exc).__name__,
+            )
+            return None
