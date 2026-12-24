@@ -3,7 +3,9 @@
 //! This parser deliberately accepts only a small, typed projection. It never
 //! forwards the surrounding response, request headers, or arbitrary JSON.
 
-use csagent_proto::{LogisticsFact, LogisticsNode, OrderFact, PlatformEvent, PlatformEventPayload};
+use csagent_proto::{
+    CustomerProfile, LogisticsFact, LogisticsNode, OrderFact, PlatformEvent, PlatformEventPayload,
+};
 use serde_json::Value;
 
 use crate::config::CollectorConfig;
@@ -110,6 +112,169 @@ fn parse_reception_detail(
     events
 }
 
+#[derive(Debug, Clone)]
+struct BuyerContext {
+    account_id: String,
+    buyer_id: Option<String>,
+    conversation_id: String,
+}
+
+fn resolve_buyer_context(
+    config: &CollectorConfig,
+    buyer: &Value,
+    seller_id: Option<&str>,
+) -> Option<BuyerContext> {
+    let account_id = non_empty(Some(config.operator_account.clone()))
+        .or_else(|| string_at(buyer, &["sellerNick", "seller_nick", "accountId"]))?;
+    let seller_id = seller_id.filter(|value| looks_like_numeric_id(value))?;
+    let buyer_number_id = code_at(buyer, &["buyerId", "buyer_id", "buyerNumberId"])?;
+    if !looks_like_numeric_id(&buyer_number_id) {
+        return None;
+    }
+    let conversation_id = format!("{buyer_number_id}.1-{seller_id}.1#11001@cntaobao");
+    if !looks_like_conversation(&conversation_id) {
+        return None;
+    }
+    let buyer_id = string_at(buyer, &["snsNick", "buyerNick", "buyer_nick"])
+        .or_else(|| Some(buyer_number_id.clone()));
+    Some(BuyerContext {
+        account_id,
+        buyer_id,
+        conversation_id,
+    })
+}
+
+fn buyer_updated_at(buyer: &Value) -> Option<u64> {
+    number_at(
+        buyer,
+        &[
+            "modifiedTime",
+            "updateTime",
+            "updatedAt",
+            "timestamp",
+            "createTime",
+        ],
+    )
+}
+
+/// Extract only the bounded profile fields accepted by the Python projection.
+fn customer_profile_from_buyer(buyer: &Value) -> Option<CustomerProfile> {
+    let map = buyer.as_object()?;
+    let text = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(100).collect())
+            .unwrap_or_default()
+    };
+    let number = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|key| match map.get(*key) {
+                Some(Value::Number(value)) => value.as_u64(),
+                Some(Value::String(value)) => value.trim().parse::<u64>().ok(),
+                _ => None,
+            })
+            .filter(|value| *value <= 1_000_000)
+    };
+    let tags = map
+        .get("tags")
+        .or_else(|| map.get("buyerTags"))
+        .or_else(|| map.get("buyer_tags"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            let mut cleaned: Vec<String> = Vec::new();
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    continue;
+                };
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let text: String = text.chars().take(50).collect();
+                if !cleaned.contains(&text) {
+                    cleaned.push(text);
+                }
+                if cleaned.len() >= 10 {
+                    break;
+                }
+            }
+            cleaned
+        })
+        .unwrap_or_default();
+    let profile = CustomerProfile {
+        buyer_nick: text(&["buyerNick", "buyer_nick"]),
+        nickname: text(&["nickname", "nickName"]),
+        sns_nick: text(&["snsNick", "sns_nick"]),
+        display_name: text(&["displayName", "display_name"]),
+        member_level: text(&["memberLevel", "member_level", "buyerLevel", "buyer_level"]),
+        level: text(&["level"]),
+        order_count: number(&["orderCount", "order_count"]),
+        total_orders: number(&["totalOrders", "total_orders"]),
+        tags,
+    };
+    if profile.is_empty() {
+        None
+    } else {
+        Some(profile)
+    }
+}
+
+fn build_customer_event(
+    config: &CollectorConfig,
+    context: &BuyerContext,
+    profile: CustomerProfile,
+    occurred_at: Option<u64>,
+    address: u64,
+) -> Option<PlatformEvent> {
+    if profile.is_empty() {
+        return None;
+    }
+    let stable = serde_json::to_vec(&(
+        "customer",
+        &config.platform,
+        &config.shop_id,
+        &context.account_id,
+        &context.conversation_id,
+        &context.buyer_id,
+        &profile,
+    ))
+    .ok()?;
+    let hash = fnv1a(&stable);
+    let timestamp = normalize_timestamp(occurred_at.unwrap_or_else(now_millis));
+    Some(PlatformEvent {
+        schema_version: csagent_proto::PROTOCOL_VERSION.to_string(),
+        event_id: format!("qn-customer-{hash:016x}"),
+        message_type: "platform.customer.updated".to_string(),
+        producer: "csagent-native-collector".to_string(),
+        producer_instance: config.producer_instance.clone(),
+        trace_id: None,
+        causation_id: None,
+        occurred_at: csagent_proto::unix_millis_to_rfc3339(timestamp),
+        sent_at: csagent_proto::unix_millis_to_rfc3339(timestamp),
+        sequence: timestamp,
+        idempotency_key: format!("qn-customer-{hash:016x}"),
+        payload: PlatformEventPayload {
+            platform: config.platform.clone(),
+            shop_id: config.shop_id.clone(),
+            account_id: Some(context.account_id.clone()),
+            buyer_id: context.buyer_id.clone(),
+            customer_profile: Some(profile),
+            conversation_id: Some(context.conversation_id.clone()),
+            actor: None,
+            message: None,
+            order: None,
+            logistics: None,
+            source: Some(serde_json::json!({
+                "detection_source": "memory_customer_profile",
+                "memory_address": format!("{address:016x}"),
+                "fact_kind": "customer",
+            })),
+        },
+    })
+}
+
 fn parse_buyer_trades(
     config: &CollectorConfig,
     buyer: &Value,
@@ -117,27 +282,11 @@ fn parse_buyer_trades(
     seller_id: Option<&str>,
     address: u64,
 ) -> Vec<PlatformEvent> {
-    let account_id = non_empty(Some(config.operator_account.clone()))
-        .or_else(|| string_at(buyer, &["sellerNick", "seller_nick", "accountId"]));
-    let Some(account_id) = account_id else {
+    let Some(context) = resolve_buyer_context(config, buyer, seller_id) else {
         return Vec::new();
     };
-    let Some(seller_id) = seller_id.filter(|value| looks_like_numeric_id(value)) else {
-        return Vec::new();
-    };
-    let Some(buyer_number_id) = code_at(buyer, &["buyerId", "buyer_id", "buyerNumberId"]) else {
-        return Vec::new();
-    };
-    if !looks_like_numeric_id(&buyer_number_id) {
-        return Vec::new();
-    }
-    let conversation_id = format!("{buyer_number_id}.1-{seller_id}.1#11001@cntaobao");
-    if !looks_like_conversation(&conversation_id) {
-        return Vec::new();
-    }
-    let buyer_id = string_at(buyer, &["snsNick", "buyerNick", "buyer_nick"])
-        .or_else(|| Some(buyer_number_id.clone()));
-    let mut events = Vec::new();
+    let profile = customer_profile_from_buyer(buyer);
+    let mut order_events = Vec::new();
     for trade in trades {
         let Some(order_id) = order_id_at(
             trade,
@@ -173,19 +322,35 @@ fn parse_buyer_trades(
         };
         if let Some(event) = build_fact_event(
             config,
-            &account_id,
-            buyer_id.clone(),
-            &conversation_id,
+            &context.account_id,
+            context.buyer_id.clone(),
+            &context.conversation_id,
             updated_at,
             "order",
             "platform.order.updated",
             Some(order),
             None,
             address,
+            profile.clone(),
         ) {
-            events.push(event);
+            order_events.push(event);
         }
     }
+    let mut events = Vec::new();
+    if !order_events.is_empty() || trades.is_empty() {
+        if let Some(profile) = profile.as_ref() {
+            if let Some(event) = build_customer_event(
+                config,
+                &context,
+                profile.clone(),
+                buyer_updated_at(buyer),
+                address,
+            ) {
+                events.push(event);
+            }
+        }
+    }
+    events.extend(order_events);
     events
 }
 
@@ -277,6 +442,7 @@ fn parse_legacy_fact(
         order,
         logistics_fact,
         address,
+        customer_profile_from_buyer(object),
     )
 }
 
@@ -292,8 +458,9 @@ fn build_fact_event(
     order: Option<OrderFact>,
     logistics: Option<LogisticsFact>,
     address: u64,
+    customer_profile: Option<CustomerProfile>,
 ) -> Option<PlatformEvent> {
-    build_fact_event_with_meta(
+    build_fact_event_with_profile(
         config,
         account_id,
         buyer_id,
@@ -306,6 +473,7 @@ fn build_fact_event(
         address,
         "memory_order_fact",
         None,
+        customer_profile,
     )
 }
 
@@ -323,6 +491,39 @@ pub(crate) fn build_fact_event_with_meta(
     address: u64,
     detection_source: &str,
     process_pid: Option<u32>,
+) -> Option<PlatformEvent> {
+    build_fact_event_with_profile(
+        config,
+        account_id,
+        buyer_id,
+        conversation_id,
+        updated_at,
+        kind,
+        message_type,
+        order,
+        logistics,
+        address,
+        detection_source,
+        process_pid,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fact_event_with_profile(
+    config: &CollectorConfig,
+    account_id: &str,
+    buyer_id: Option<String>,
+    conversation_id: &str,
+    updated_at: Option<u64>,
+    kind: &str,
+    message_type: &str,
+    order: Option<OrderFact>,
+    logistics: Option<LogisticsFact>,
+    address: u64,
+    detection_source: &str,
+    process_pid: Option<u32>,
+    customer_profile: Option<CustomerProfile>,
 ) -> Option<PlatformEvent> {
     let order_id = order
         .as_ref()
@@ -344,6 +545,7 @@ pub(crate) fn build_fact_event_with_meta(
         updated_at.unwrap_or_default(),
         &order,
         &logistics,
+        &customer_profile,
     ))
     .ok()?;
     let hash = fnv1a(&stable);
@@ -379,6 +581,7 @@ pub(crate) fn build_fact_event_with_meta(
             shop_id: config.shop_id.clone(),
             account_id: Some(account_id.to_string()),
             buyer_id,
+            customer_profile,
             conversation_id: Some(conversation_id.to_string()),
             actor: None,
             message: None,
@@ -863,7 +1066,7 @@ mod tests {
 
     #[test]
     fn parses_reception_detail_trade_simple_list_for_the_order_buyer() {
-        let text = br#"{"api":"mtop.taobao.qianniu.airisland.reception.detail.get","data":{"data":[{"bizDomain":"taobao","buyerId":"2210000000001","buyerNick":"cntaobaotb000000001","snsNick":"tb000000001"},{"bizDomain":"taobao","buyerId":"2220000000002","buyerNick":"cntaobaotb000000002","snsNick":"tb000000002","tradeSimpleList":[{"bizOrderId":20261224000002,"logisticsStatus":8,"modifiedTime":1798106063000,"payStatus":2}]}],"errorCode":"","errorMessage":""},"ret":["SUCCESS"],"v":"2.0"}"#;
+        let text = br#"{"api":"mtop.taobao.qianniu.airisland.reception.detail.get","data":{"data":[{"bizDomain":"taobao","buyerId":"2210000000001","buyerNick":"cntaobaotb000000001","snsNick":"tb000000001"},{"bizDomain":"taobao","buyerId":"2220000000002","buyerNick":"cntaobaotb000000002","snsNick":"tb000000002","nickname":"ming","memberLevel":"vip","orderCount":3,"tags":["loyal","vip"],"tradeSimpleList":[{"bizOrderId":20261224000002,"logisticsStatus":8,"modifiedTime":1798106063000,"payStatus":2}]}],"errorCode":"","errorMessage":""},"ret":["SUCCESS"],"v":"2.0"}"#;
         let mut cfg = config();
         cfg.seller_id = "2230000000003".to_string();
         let marker = text
@@ -873,9 +1076,11 @@ mod tests {
 
         let events = parse_fact_events(&cfg, text, marker, text.len(), false, 0x5000);
 
-        assert_eq!(events.len(), 1);
-        let event = &events[0];
-        assert_eq!(event.message_type, "platform.order.updated");
+        assert_eq!(events.len(), 2);
+        let event = events
+            .iter()
+            .find(|event| event.message_type == "platform.order.updated")
+            .expect("order event");
         let order = event.payload.order.as_ref().expect("order fact");
         assert_eq!(order.order_id, "20261224000002");
         assert_eq!(order.status, "WAIT_SELLER_SEND_GOODS");
@@ -885,7 +1090,32 @@ mod tests {
         );
         assert_eq!(event.payload.buyer_id.as_deref(), Some("tb000000002"));
         assert_eq!(event.payload.account_id.as_deref(), Some("tb940472610424"));
+        let profile = event
+            .payload
+            .customer_profile
+            .as_ref()
+            .expect("order event carries profile");
+        assert_eq!(profile.buyer_nick, "cntaobaotb000000002");
+        assert_eq!(profile.sns_nick, "tb000000002");
+        assert_eq!(profile.nickname, "ming");
+        assert_eq!(profile.member_level, "vip");
+        assert_eq!(profile.order_count, Some(3));
+        assert_eq!(profile.tags, vec!["loyal".to_string(), "vip".to_string()]);
         assert!(event.validate().is_ok());
+
+        let customer_event = events
+            .iter()
+            .find(|event| event.message_type == "platform.customer.updated")
+            .expect("customer event");
+        assert_eq!(
+            customer_event
+                .payload
+                .customer_profile
+                .as_ref()
+                .map(|value| value.nickname.as_str()),
+            Some("ming")
+        );
+        assert!(customer_event.validate().is_ok());
     }
 
     #[test]
@@ -899,9 +1129,15 @@ mod tests {
 
         let events = parse_fact_events(&cfg, text, marker, text.len(), false, 0x6000);
 
-        assert_eq!(events.len(), 1);
+        assert!(events
+            .iter()
+            .any(|event| event.message_type == "platform.customer.updated"));
+        let order_event = events
+            .iter()
+            .find(|event| event.message_type == "platform.order.updated")
+            .expect("order event");
         assert_eq!(
-            events[0].payload.conversation_id.as_deref(),
+            order_event.payload.conversation_id.as_deref(),
             Some("2220000000002.1-2230000000003.1#11001@cntaobao")
         );
     }

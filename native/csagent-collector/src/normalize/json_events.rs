@@ -3,6 +3,7 @@
 use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
 
 use crate::config::CollectorConfig;
+use crate::normalize::attachments::attachments_from_json_text;
 use crate::normalize::msgpack_events::is_operator_identity;
 
 /// Parse a JSON-like chat record located around `offset`.
@@ -62,6 +63,31 @@ pub fn parse_json_like(
     );
     let message_type = extract_string_field(&chunk, &["msgType", "messageType", "type"])
         .unwrap_or_else(|| "text".to_string());
+    let message_type_lower = message_type.to_ascii_lowercase();
+    let image_like = message_type_lower.contains("image") || message_type_lower.contains("pic");
+    let include_generic_attachment = image_like
+        || message_type_lower.contains("file")
+        || message_type_lower.contains("attach")
+        || content.trim().is_empty();
+    let attachments =
+        attachments_from_json_text(&chunk, &mid, include_generic_attachment, image_like);
+    let message_type = if attachments.is_empty() {
+        message_type
+    } else if content.trim().is_empty()
+        && (message_type.is_empty() || message_type.eq_ignore_ascii_case("text"))
+    {
+        if attachments.iter().all(|item| {
+            item.get("content_type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value.starts_with("image/"))
+        }) {
+            "image".to_string()
+        } else {
+            "file".to_string()
+        }
+    } else {
+        message_type
+    };
     let time_value = extract_string_field(
         &chunk,
         &[
@@ -159,6 +185,7 @@ pub fn parse_json_like(
             shop_id: config.shop_id.clone(),
             account_id: Some(operator_account),
             buyer_id: buyer.clone(),
+            customer_profile: None,
             conversation_id: Some(conversation),
             actor: Some(Actor {
                 actor_type: if outgoing { "agent" } else { "customer" }.to_string(),
@@ -172,7 +199,7 @@ pub fn parse_json_like(
                     message_type
                 },
                 text: content,
-                attachments: None,
+                attachments: (!attachments.is_empty()).then_some(attachments),
             }),
             order: None,
             logistics: None,
@@ -309,5 +336,36 @@ mod tests {
         assert_eq!(event.payload.conversation_id.as_deref(), Some("conv-1"));
         assert_eq!(event.payload.message.as_ref().unwrap().text, "付款失败了");
         assert!(!event.is_operator_message());
+    }
+
+    #[test]
+    fn parses_image_only_json_record_with_sanitized_attachment() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-img","msgType":"image","content":"","sid":"conv-img","buyerId":"2218407736478","sender":"2218407736478","receiver":"tb940472610424","picUrl":"https:\/\/user:secret@cdn.example.invalid\/chat\/a.png?token=secret#frag","timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+        let message = event.payload.message.as_ref().expect("message");
+        assert_eq!(message.message_type, "image");
+        assert_eq!(message.text, "");
+        let attachments = message.attachments.as_ref().expect("attachments");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            attachments[0]["uri"],
+            "https://cdn.example.invalid/chat/a.png"
+        );
+        assert_eq!(attachments[0]["content_type"], "image/png");
     }
 }

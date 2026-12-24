@@ -113,8 +113,9 @@ impl Store {
 mod tests {
     use super::*;
     use csagent_proto::{
-        Actor, EventBatchRequest, FocusResolveRequest, LogisticsFact, LogisticsNode,
-        MessageContent, OrderFact, PlatformEvent, PlatformEventPayload, PROTOCOL_VERSION,
+        Actor, CustomerProfile, EventBatchRequest, FocusResolveRequest, LogisticsFact,
+        LogisticsNode, MessageContent, OrderFact, PlatformEvent, PlatformEventPayload,
+        PROTOCOL_VERSION,
     };
 
     fn event(event_id: &str, actor_type: &str, text: &str) -> PlatformEvent {
@@ -135,6 +136,7 @@ mod tests {
                 shop_id: "shop".to_string(),
                 account_id: Some("operator".to_string()),
                 buyer_id: Some("buyer".to_string()),
+                customer_profile: None,
                 conversation_id: Some("conversation".to_string()),
                 actor: Some(Actor {
                     actor_type: actor_type.to_string(),
@@ -186,6 +188,22 @@ mod tests {
                 time: "2026-11-27T08:30:00Z".to_string(),
                 description: "Arrived at sorting center".to_string(),
             }],
+        });
+        event
+    }
+
+    fn customer_event(event_id: &str) -> PlatformEvent {
+        let mut event = event(event_id, "customer", "");
+        event.message_type = "platform.customer.updated".to_string();
+        event.payload.actor = None;
+        event.payload.message = None;
+        event.payload.customer_profile = Some(CustomerProfile {
+            buyer_nick: "buyer".to_string(),
+            sns_nick: "tb_buyer".to_string(),
+            member_level: "vip".to_string(),
+            order_count: Some(3),
+            tags: vec!["loyal".to_string()],
+            ..Default::default()
         });
         event
     }
@@ -350,6 +368,35 @@ mod tests {
             .expect("pushes after replay")
             .0
             .is_empty());
+    }
+
+    #[test]
+    fn customer_profile_facts_update_context_without_messages_or_buyer_pushes() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-customer".to_string()),
+            events: vec![customer_event("evt-customer")],
+        };
+
+        let response = store.ingest_batch(&batch).expect("ingest customer fact");
+
+        assert_eq!(response.accepted, vec!["evt-customer"]);
+        assert!(response.duplicates.is_empty());
+        assert!(response.rejected.is_empty());
+
+        let sessions = store.list_sessions(10).expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["context_revision"], 1);
+        assert_eq!(sessions[0]["latest_push_sequence"], 0);
+        let session_id = sessions[0]["session_id"].as_str().expect("session id");
+        assert!(store
+            .list_messages(session_id, 10)
+            .expect("messages")
+            .expect("session exists")
+            .is_empty());
+        let (pushes, last_sequence) = store.list_pushes(None, 0, 10).expect("pushes");
+        assert!(pushes.is_empty());
+        assert_eq!(last_sequence, 0);
     }
 
     #[test]

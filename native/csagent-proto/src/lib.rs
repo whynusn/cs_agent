@@ -57,6 +57,46 @@ pub struct MessageContent {
     pub attachments: Option<Vec<serde_json::Value>>,
 }
 
+/// Whitelisted, bounded customer profile fields derived from platform facts.
+///
+/// Contact details, addresses and raw platform responses are never copied here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub buyer_nick: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nickname: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sns_nick: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub member_level: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_orders: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+impl CustomerProfile {
+    /// Whether no whitelisted profile field is present.
+    pub fn is_empty(&self) -> bool {
+        self.buyer_nick.is_empty()
+            && self.nickname.is_empty()
+            && self.sns_nick.is_empty()
+            && self.display_name.is_empty()
+            && self.member_level.is_empty()
+            && self.level.is_empty()
+            && self.order_count.is_none()
+            && self.total_orders.is_none()
+            && self.tags.is_empty()
+    }
+}
+
 /// One normalized order line item extracted from an order card.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrderItem {
@@ -119,6 +159,8 @@ pub struct PlatformEventPayload {
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buyer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_profile: Option<CustomerProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -456,6 +498,7 @@ mod tests {
                 shop_id: "shop-1".to_string(),
                 account_id: Some("op-1".to_string()),
                 buyer_id: Some("buyer-1".to_string()),
+                customer_profile: None,
                 conversation_id: Some("conv-1".to_string()),
                 actor: Some(Actor {
                     actor_type: "customer".to_string(),

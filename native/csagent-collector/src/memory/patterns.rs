@@ -280,6 +280,7 @@ pub fn parse_lab_record(
                 config.operator_account.clone()
             }),
             buyer_id: Some("lab-buyer".to_string()),
+            customer_profile: None,
             conversation_id: Some("lab-conversation".to_string()),
             actor: Some(Actor {
                 actor_type: "customer".to_string(),

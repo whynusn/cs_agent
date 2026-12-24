@@ -709,6 +709,7 @@ mod tests {
                 shop_id: "unknown-shop".to_string(),
                 account_id: Some("tb940472610424".to_string()),
                 buyer_id: Some("tb_buyer".to_string()),
+                customer_profile: None,
                 conversation_id: Some(conversation_id.to_string()),
                 actor: Some(Actor {
                     actor_type: "customer".to_string(),

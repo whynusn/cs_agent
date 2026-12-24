@@ -4,6 +4,7 @@
 //! process memory; each parser here produces deduplicated `PlatformEvent`s
 //! with canonical buyer/operator identities.
 
+pub mod attachments;
 pub mod dedup;
 pub mod fact_events;
 pub mod identity;

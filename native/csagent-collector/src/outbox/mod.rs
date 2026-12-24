@@ -126,6 +126,7 @@ mod tests {
                 shop_id: "shop-1".to_string(),
                 account_id: Some("op-1".to_string()),
                 buyer_id: None,
+                customer_profile: None,
                 conversation_id: Some("conv-1".to_string()),
                 actor: Some(Actor {
                     actor_type: "customer".to_string(),

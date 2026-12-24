@@ -769,6 +769,46 @@ def test_customer_profile_is_projected_whitelisted_and_merged(tmp_path):
     }
 
 
+def test_native_customer_profile_payload_is_projected_and_merged(tmp_path):
+    store = SQLiteStore(tmp_path / "native-customer-profile.sqlite3")
+    conversation_id = f"conv-{uuid4().hex}"
+    store.ingestion.ingest_standard(_standard_event(conversation_id=conversation_id, text="你好"))
+
+    update = _standard_event(event_id="evt-native-profile", conversation_id=conversation_id)
+    update["message_type"] = "platform.customer.updated"
+    update["payload"].pop("message")
+    update["payload"]["customer_profile"] = {
+        "buyer_nick": "cntaobaotb000000002",
+        "sns_nick": "tb000000002",
+        "nickname": "ming",
+        "member_level": "vip",
+        "order_count": 3,
+        "tags": ["loyal", "vip"],
+        "phone": "13800000000",
+        "receiver_address": "隐私地址",
+    }
+    store.ingestion.ingest_standard(update)
+
+    conversation = store.get_conversation(
+        conversation_id,
+        platform="qianniu",
+        shop_id="shop-001",
+        account_id="agent-001",
+    )
+    assert conversation is not None
+    assert conversation["customer_profile"] == {
+        "buyer_nick": "cntaobaotb000000002",
+        "sns_nick": "tb000000002",
+        "nickname": "ming",
+        "member_level": "vip",
+        "order_count": 3,
+        "tags": ["loyal", "vip"],
+    }
+    serialized = str(conversation)
+    assert "13800000000" not in serialized
+    assert "隐私地址" not in serialized
+
+
 def test_conversation_update_tolerates_malformed_prior_fact_state(tmp_path):
     store = SQLiteStore(tmp_path / "malformed-prior-facts.sqlite3")
     store.connection.execute(

@@ -103,9 +103,12 @@ impl Store {
             }
         };
 
-        let is_order_or_logistics_fact = matches!(
+        let is_fact_event = matches!(
             event.message_type.as_str(),
-            "platform.order.updated" | "platform.logistics.updated"
+            "platform.order.updated"
+                | "platform.logistics.updated"
+                | "platform.customer.updated"
+                | "platform.attachment.created"
         );
         let actor = event.payload.actor.as_ref();
         let operator = event.is_operator_message();
@@ -127,7 +130,7 @@ impl Store {
             .unwrap_or_else(|| event.idempotency_key.clone());
         let new_revision = old_revision + 1;
 
-        if !is_order_or_logistics_fact {
+        if !is_fact_event {
             transaction.execute(
                 "INSERT INTO messages(event_id, session_id, source_message_id, sender_role, sender_id, receiver_id, direction, message_type, text, occurred_at, sequence) \
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -157,7 +160,7 @@ impl Store {
 
         // A buyer message is the only trigger for a local draft in the native
         // MVP.  Operator replies are ingested but never generate new drafts.
-        if !is_order_or_logistics_fact && !operator && !text.trim().is_empty() {
+        if !is_fact_event && !operator && !text.trim().is_empty() {
             let push = OverlayPush {
                 push_type: "decision".to_string(),
                 push_id: new_id("push"),

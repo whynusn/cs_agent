@@ -3,6 +3,7 @@
 use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
 
 use crate::config::CollectorConfig;
+use crate::normalize::attachments::attachments_from_msgpack;
 use crate::normalize::msgpack::{self, Value};
 
 /// Parse one Qianniu chat MessagePack record.
@@ -26,11 +27,29 @@ pub fn parse_message_pack(
     }
 
     let content_root = body.get(&Value::Int(6))?;
-    let content_map = content_root.get(&Value::Int(2))?;
-    let text = content_map.get(&Value::Int(1))?.as_str()?.to_string();
-    if text.trim().is_empty() {
+    let content_map = content_root.get(&Value::Int(2)).unwrap_or(content_root);
+    let text = content_map
+        .get(&Value::Int(1))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let attachments = attachments_from_msgpack(content_root, &message_id);
+    if text.trim().is_empty() && attachments.is_empty() {
         return None;
     }
+    let message_type = if text.trim().is_empty() && !attachments.is_empty() {
+        if attachments.iter().all(|item| {
+            item.get("content_type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value.starts_with("image/"))
+        }) {
+            "image"
+        } else {
+            "file"
+        }
+    } else {
+        "text"
+    };
     let metadata = content_map
         .get(&Value::Int(2))
         .cloned()
@@ -114,6 +133,7 @@ pub fn parse_message_pack(
             shop_id: config.shop_id.clone(),
             account_id: Some(operator_account),
             buyer_id: Some(buyer.clone()),
+            customer_profile: None,
             conversation_id: Some(conversation_id),
             actor: Some(Actor {
                 actor_type: if outgoing {
@@ -125,9 +145,9 @@ pub fn parse_message_pack(
             }),
             message: Some(MessageContent {
                 source_message_id: message_id.clone(),
-                message_type: "text".to_string(),
+                message_type: message_type.to_string(),
                 text,
-                attachments: None,
+                attachments: (!attachments.is_empty()).then_some(attachments),
             }),
             order: None,
             logistics: None,
@@ -256,8 +276,8 @@ mod tests {
         Value::Map(entries)
     }
 
-    fn payload() -> Vec<u8> {
-        let metadata = map(vec![
+    fn metadata() -> Value {
+        map(vec![
             (string("sender_nick"), string("tb940472610424:达芬奇")),
             (string("receiver_nick"), string("tb764728668")),
             (
@@ -268,11 +288,10 @@ mod tests {
                 string("receiver"),
                 map(vec![(string("targetId"), string("2218407736478"))]),
             ),
-        ]);
-        let content = map(vec![
-            (Value::Int(1), string("您好，稍等，我帮您查一下订单。")),
-            (Value::Int(2), metadata),
-        ]);
+        ])
+    }
+
+    fn payload_with_content(content: Value) -> Vec<u8> {
         let body = map(vec![
             (
                 Value::Int(2),
@@ -289,6 +308,13 @@ mod tests {
         let mut bytes = Vec::new();
         encode_value(&mut bytes, &Value::Map(vec![(Value::Int(1), body)]));
         bytes
+    }
+
+    fn payload() -> Vec<u8> {
+        payload_with_content(map(vec![
+            (Value::Int(1), string("您好，稍等，我帮您查一下订单。")),
+            (Value::Int(2), metadata()),
+        ]))
     }
 
     fn encode_value(output: &mut Vec<u8>, value: &Value) {
@@ -362,6 +388,62 @@ mod tests {
         assert_eq!(source["sender_target_id"], "2223362706600");
         assert_eq!(source["receiver_target_id"], "2218407736478");
         assert_eq!(source["direction"], "out");
+    }
+
+    #[test]
+    fn parses_image_only_message_with_sanitized_attachment() {
+        let config = config();
+        let content = map(vec![
+            (Value::Int(1), string("")),
+            (Value::Int(2), metadata()),
+            (
+                Value::Int(3),
+                map(vec![
+                    (
+                        string("picUrl"),
+                        string("https://user:secret@img.example.invalid/chat/photo.jpg?sessionkey=secret&sign=x#frag"),
+                    ),
+                    (string("mimeType"), string("image/jpeg")),
+                    (string("attachmentId"), string("platform-1")),
+                ]),
+            ),
+        ]);
+        let buffer = payload_with_content(content);
+
+        let event = parse_message_pack(&config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("image event should parse");
+        let message = event.payload.message.as_ref().expect("message");
+        assert_eq!(message.message_type, "image");
+        assert_eq!(message.text, "");
+        let attachments = message.attachments.as_ref().expect("attachments");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            attachments[0]["uri"],
+            "https://img.example.invalid/chat/photo.jpg"
+        );
+        assert_eq!(attachments[0]["content_type"], "image/jpeg");
+        let attachment_id = attachments[0]["attachment_id"].as_str().unwrap_or_default();
+        assert!(attachment_id.starts_with("att_"));
+        assert_eq!(attachment_id.len(), 36);
+    }
+
+    #[test]
+    fn rejects_image_only_message_with_unsafe_attachment_uri() {
+        let config = config();
+        let content = map(vec![
+            (Value::Int(1), string("")),
+            (Value::Int(2), metadata()),
+            (
+                Value::Int(3),
+                map(vec![(
+                    string("picUrl"),
+                    string("data:image/png;base64,AAAA"),
+                )]),
+            ),
+        ]);
+        let buffer = payload_with_content(content);
+
+        assert!(parse_message_pack(&config, &buffer, 0, buffer.len(), 0x7f110000).is_none());
     }
 
     #[test]
