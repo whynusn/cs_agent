@@ -30,6 +30,75 @@ from cs_agent.storage.sqlite import SQLiteStore
 router = APIRouter()
 
 
+def _fact_signature(
+    store: SQLiteStore,
+    *,
+    conversation_id: str,
+    platform: str,
+    shop_id: str,
+    account_id: str | None,
+) -> tuple[tuple[str, ...], ...]:
+    """Snapshot order/logistics facts that affect an existing decision draft."""
+
+    if not conversation_id:
+        return ()
+    conversation = store.get_conversation(
+        conversation_id,
+        platform=platform or None,
+        shop_id=shop_id or None,
+        account_id=(account_id or "") if (platform and shop_id) else None,
+    ) or {}
+    by_order = conversation.get("facts_by_order")
+    if not isinstance(by_order, dict):
+        return ()
+    signature: list[tuple[str, ...]] = []
+    for order_id, entry in sorted(by_order.items()):
+        if not isinstance(entry, dict):
+            continue
+        for kind in ("order", "logistics"):
+            fact = entry.get(kind)
+            if not isinstance(fact, dict):
+                continue
+            nodes = fact.get("nodes")
+            signature.append(
+                (
+                    str(order_id),
+                    kind,
+                    str(fact.get("status") or ""),
+                    str(fact.get("amount") or ""),
+                    str(fact.get("mail_no") or ""),
+                    str(fact.get("company") or ""),
+                    str(len(nodes)) if isinstance(nodes, list) else "0",
+                )
+            )
+    return tuple(signature)
+
+
+def _should_recompute_for_fact_change(
+    store: SQLiteStore,
+    session_id: str,
+    before: tuple[tuple[str, ...], ...],
+    after: tuple[tuple[str, ...], ...],
+) -> bool:
+    """Only recompute an existing draft when facts actually changed, outside cooldown."""
+
+    if before == after or not after or not session_id:
+        return False
+    decisions = store.list_decisions(session_id, limit=1)
+    if not decisions:
+        return False
+    cooldown = float(os.getenv("CS_AGENT_FACT_RECOMPUTE_COOLDOWN_S", "10"))
+    try:
+        created = datetime.fromisoformat(str(decisions[0]["created_at"]))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        if (datetime.now(UTC) - created).total_seconds() < cooldown:
+            return False
+    except (ValueError, TypeError, KeyError):
+        return False
+    return True
+
+
 @router.post("/v1/platform/events", response_model=PlatformEventResponse)
 async def ingest_platform_event(
     event: PlatformEvent, request: Request, store: SQLiteStore = Depends(get_store)
@@ -39,9 +108,28 @@ async def ingest_platform_event(
     collector_id = authenticate_collector(request, event.collector_id)
     if collector_id and not event.collector_id:
         event.collector_id = collector_id
+    before = _fact_signature(
+        store,
+        conversation_id=event.conversation_id,
+        platform=event.platform,
+        shop_id=event.shop_id,
+        account_id=event.operator_account,
+    )
     result = IngestionService(store).ingest_legacy(event)
     schedulable = bool(result.session_id) and result.session_state not in {"provisional", "ambiguous"}
-    if schedulable and not is_outbound_customer_service_message(event):
+    fact_changed = _should_recompute_for_fact_change(
+        store,
+        result.session_id,
+        before,
+        _fact_signature(
+            store,
+            conversation_id=event.conversation_id,
+            platform=event.platform,
+            shop_id=event.shop_id,
+            account_id=event.operator_account,
+        ),
+    ) if schedulable else False
+    if schedulable and (fact_changed or not is_outbound_customer_service_message(event)):
         schedule_decision(request, result.session_id, result.context_revision)
     elif schedulable:
         refresh_pending_decision(request, result.session_id, result.context_revision)
@@ -61,6 +149,15 @@ async def ingest_platform_event_batch(
     rejected: list[dict[str, object]] = []
     for event in batch.events:
         event_id = str(event.get("event_id") or "") if isinstance(event, dict) else ""
+        payload = event.get("payload") if isinstance(event, dict) else None
+        payload = payload if isinstance(payload, dict) else {}
+        before = _fact_signature(
+            store,
+            conversation_id=str(payload.get("conversation_id") or ""),
+            platform=str(payload.get("platform") or ""),
+            shop_id=str(payload.get("shop_id") or ""),
+            account_id=str(payload.get("account_id") or payload.get("operator_account") or ""),
+        )
         try:
             result = service.ingest_standard(event)
         except EventValidationError as exc:
@@ -81,10 +178,22 @@ async def ingest_platform_event_batch(
             }
             if not schedulable:
                 continue
+            fact_changed = _should_recompute_for_fact_change(
+                store,
+                result.session_id,
+                before,
+                _fact_signature(
+                    store,
+                    conversation_id=str(payload.get("conversation_id") or ""),
+                    platform=str(payload.get("platform") or ""),
+                    shop_id=str(payload.get("shop_id") or ""),
+                    account_id=str(payload.get("account_id") or payload.get("operator_account") or ""),
+                ),
+            )
             if (
                 event.get("message_type") == "platform.message.created"
                 and not is_outbound_customer_service_message(event)
-            ):
+            ) or fact_changed:
                 schedule_decision(request, result.session_id, result.context_revision)
             else:
                 refresh_pending_decision(request, result.session_id, result.context_revision)

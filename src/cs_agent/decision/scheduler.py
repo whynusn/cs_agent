@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cs_agent.core.logging import log_event
+from cs_agent.decision.context import resolve_relevant_order_ids
 from cs_agent.decision.graph import DecisionRuntime, create_decision_service
 from cs_agent.overlay.hub import OverlayHub
 from cs_agent.overlay.pushes import create_and_publish_push
@@ -166,14 +167,17 @@ class DecisionScheduler:
             item for item in messages
             if not latest_event_id or str(item.get("event_id") or "") != latest_event_id
         ]
+        message_text = str((latest or {}).get("text") or "请根据会话上下文生成客服处理建议。")
+        relevant_order_ids = resolve_relevant_order_ids(conversation, message_text)
         request = DecisionRequest(
             tenant_id="default",
             platform=str(session["platform"]),
             shop_id=str(session["shop_id"]),
             account_id=account_id,
             conversation_id=conversation_id,
-            message=str((latest or {}).get("text") or "请根据会话上下文生成客服处理建议。"),
-            order_ids=[str(item) for item in conversation.get("order_ids", [])],
+            message=message_text,
+            order_ids=relevant_order_ids,
+            restrict_order_ids=True,
             product_ids=[str(item) for item in conversation.get("product_ids", [])],
             attachment_ids=attachments,
             attachments=latest_attachments,
