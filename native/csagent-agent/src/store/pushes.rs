@@ -168,18 +168,22 @@ impl Store {
         // Compare by session context revision so a late answer for an older
         // question cannot overwrite the placeholder of a newer buyer message.
         let mut local_statement = connection.prepare(
-            "SELECT push_id, payload_json FROM overlay_pushes \
+            "SELECT push_id, sequence, payload_json FROM overlay_pushes \
              WHERE origin = 'local' AND session_key = ?1",
         )?;
-        let local_rows: Vec<(String, String)> = local_statement
+        let local_rows: Vec<(String, i64, String)> = local_statement
             .query_map(params![session_key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut superseded_local_ids = Vec::new();
-        for (local_push_id, payload_json) in local_rows {
+        for (local_push_id, local_sequence, payload_json) in local_rows {
             let local_payload: Value = serde_json::from_str(&payload_json)?;
-            let local_revision = push_context_revision(&local_payload, sequence) as i64;
+            let local_revision = push_context_revision(&local_payload, local_sequence) as i64;
             if local_revision > incoming_revision {
                 return Ok(false);
             }
@@ -220,7 +224,33 @@ impl Store {
                 now_rfc3339()
             ],
         )?;
+        let cursor = push
+            .get("cursor")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| connection.last_insert_rowid().max(0) as u64);
+        update_cursor_locked(&connection, cursor)?;
         Ok(true)
+    }
+
+    /// Highest global server push cursor observed from upstream, monotonic.
+    pub fn last_push_cursor(&self) -> u64 {
+        let connection = self.connection.lock().expect("sqlite mutex poisoned");
+        let value: Option<String> = connection
+            .query_row(
+                "SELECT value FROM relay_meta WHERE key = 'last_push_cursor'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        value.and_then(|raw| raw.parse::<u64>().ok()).unwrap_or(0)
+    }
+
+    /// Persist the high-water upstream cursor; older or duplicate values are ignored.
+    pub fn advance_push_cursor(&self, cursor: u64) -> Result<bool, StoreError> {
+        let connection = self.connection.lock().expect("sqlite mutex poisoned");
+        update_cursor_locked(&connection, cursor)
     }
 
     /// Highest stored server push sequence, globally or for one session.
@@ -260,6 +290,29 @@ fn push_context_revision(payload: &Value, sequence: i64) -> u64 {
         .and_then(|decision| decision.get("context_revision"))
         .and_then(Value::as_u64)
         .unwrap_or_else(|| sequence.max(0) as u64)
+}
+
+fn update_cursor_locked(
+    connection: &rusqlite::Connection,
+    cursor: u64,
+) -> Result<bool, StoreError> {
+    let current: Option<String> = connection
+        .query_row(
+            "SELECT value FROM relay_meta WHERE key = 'last_push_cursor'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let current = current.and_then(|raw| raw.parse::<u64>().ok()).unwrap_or(0);
+    if cursor <= current {
+        return Ok(false);
+    }
+    connection.execute(
+        "INSERT INTO relay_meta(key, value) VALUES('last_push_cursor', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![cursor.to_string()],
+    )?;
+    Ok(true)
 }
 
 fn local_placeholder_expired(payload: &Value, now: &str) -> bool {

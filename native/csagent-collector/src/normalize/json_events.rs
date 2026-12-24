@@ -158,9 +158,9 @@ pub fn parse_json_like(
         let buyer_num = buyer
             .as_deref()
             .and_then(|v| crate::normalize::msgpack_events::clean_ali_id(Some(v)));
-        if let Some(buyer_num) = buyer_num.filter(|v| {
-            crate::normalize::fact_events::looks_like_numeric_id(v)
-        }) {
+        if let Some(buyer_num) =
+            buyer_num.filter(|v| crate::normalize::fact_events::looks_like_numeric_id(v))
+        {
             if crate::normalize::fact_events::looks_like_numeric_id(seller_num) {
                 return format!("{buyer_num}.1-{seller_num}.1#11001@cntaobao");
             }
@@ -408,7 +408,10 @@ mod tests {
 
         assert!(event.is_operator_message());
         assert_eq!(event.payload.account_id.as_deref(), Some("tbshop"));
-        assert_ne!(event.payload.account_id.as_deref(), event.payload.buyer_id.as_deref());
+        assert_ne!(
+            event.payload.account_id.as_deref(),
+            event.payload.buyer_id.as_deref()
+        );
     }
 
     #[test]

@@ -23,6 +23,19 @@ async def upload_focus_history(
     authenticate_collector(request)
     entries = [entry.model_dump(mode="json") for entry in batch.entries]
     stored = store.add_focus_history_entries(entries)
+    focus_key = next(
+        (
+            entry.session_key
+            for entry in reversed(batch.entries)
+            if entry.session_key and entry.state in {"active", "focused", "open"}
+        ),
+        None,
+    )
+    scheduler = getattr(request.app.state, "decision_scheduler", None)
+    if focus_key and scheduler is not None:
+        setter = getattr(scheduler, "set_focused_session", None)
+        if setter is not None:
+            await setter(focus_key)
     return {
         "accepted": stored,
         "batch_id": batch.batch_id or f"fhbatch_{uuid4().hex[:12]}",

@@ -56,9 +56,43 @@ class DecisionScheduler:
         self.decision_timeout_ms = decision_timeout_ms
         self.policy_version = policy_version
         self._pending: dict[str, PendingDecision] = {}
-        self._semaphore = asyncio.Semaphore(max_concurrent_sessions)
+        self._active = 0
+        self._slot_condition = asyncio.Condition()
+        self._focus_waiting: set[str] = set()
+        self._focused_session_key: str | None = None
         self._summary_tasks: dict[str, asyncio.Task[str | None]] = {}
         self.llm_gateway = LLMGateway.for_store(store)
+
+    def _is_focused(self, session_key: str | None) -> bool:
+        return bool(session_key and self._focused_session_key == session_key)
+
+    async def set_focused_session(self, session_key: str | None) -> None:
+        """Prioritize the conversation currently visible in the native overlay."""
+
+        self._focused_session_key = session_key or None
+        async with self._slot_condition:
+            self._slot_condition.notify_all()
+
+    async def _acquire_slot(self, session_key: str | None) -> None:
+        """Reserve a decision slot; focused sessions jump ahead of background ones."""
+
+        focused = self._is_focused(session_key)
+        async with self._slot_condition:
+            if focused:
+                self._focus_waiting.add(session_key or "")
+            try:
+                await self._slot_condition.wait_for(
+                    lambda: self._active < self.max_concurrent_sessions
+                    and (focused or not self._focus_waiting)
+                )
+                self._active += 1
+            finally:
+                self._focus_waiting.discard(session_key or "")
+
+    async def _release_slot(self) -> None:
+        async with self._slot_condition:
+            self._active = max(0, self._active - 1)
+            self._slot_condition.notify_all()
 
     async def submit(self, session_id: str, revision: int | None = None) -> asyncio.Task[None]:
         """Schedule or reschedule a decision, preserving the max-wait deadline."""
@@ -72,7 +106,8 @@ class DecisionScheduler:
         if existing and not existing.task.done():
             existing.task.cancel()
         elapsed = time.monotonic() - first_enqueued_at
-        quiet_seconds = self.quiet_window_ms / 1000
+        quiet_ms = self.quiet_window_ms // 3 if self._is_focused(str(session["session_key"])) else self.quiet_window_ms
+        quiet_seconds = quiet_ms / 1000
         max_wait_seconds = self.max_wait_ms / 1000
         delay = max(0.0, min(quiet_seconds, max_wait_seconds - elapsed))
         task = asyncio.create_task(
@@ -107,7 +142,10 @@ class DecisionScheduler:
         try:
             if delay:
                 await asyncio.sleep(delay)
-            async with self._semaphore:
+            session = self.store.get_session(session_id)
+            session_key = str(session["session_key"]) if session else None
+            await self._acquire_slot(session_key)
+            try:
                 current = self.store.get_session(session_id)
                 if current is None or int(current["revision"]) != revision:
                     log_event(
@@ -119,6 +157,8 @@ class DecisionScheduler:
                     )
                     return
                 await self._make_decision(session_id, revision)
+            finally:
+                await self._release_slot()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - scheduler must survive one bad session
