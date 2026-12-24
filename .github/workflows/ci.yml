@@ -126,7 +126,7 @@ jobs:
         with:
           workspaces: native -> target
 
-      - name: Run Windows cargo tests (covers #[cfg(windows)] paths)
+      - name: "Run Windows cargo tests (covers #[cfg(windows)] paths)"
         run: cargo test --workspace
 
       - name: Build release executables (MSVC)

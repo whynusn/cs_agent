@@ -78,9 +78,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn acquires_and_releases_a_local_mutex() {
-        let mut first = SingleInstance::acquire("mutex-test").expect("first instance");
-        assert!(SingleInstance::acquire("mutex-test").is_none());
+        // Windows named mutexes are recursive for the owning thread, so verify
+        // exclusion by probing from a separate thread while `first` is held.
+        let id = format!("mutex-test-{}", std::process::id());
+        let probe_id = id.clone();
+        let mut first = SingleInstance::acquire(&id).expect("first instance");
+        let contended = std::thread::spawn(move || SingleInstance::acquire(&probe_id).is_none())
+            .join()
+            .expect("join mutex probe thread");
+        assert!(contended);
         first.release();
-        assert!(SingleInstance::acquire("mutex-test").is_some());
+        assert!(SingleInstance::acquire(&id).is_some());
     }
 }
