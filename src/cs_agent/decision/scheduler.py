@@ -10,6 +10,7 @@ from typing import Any
 
 from cs_agent.core.logging import log_event
 from cs_agent.decision.context import resolve_relevant_order_ids
+from cs_agent.decision.drafting import _MAX_ATTACHMENT_IMAGES
 from cs_agent.decision.graph import DecisionRuntime, create_decision_service
 from cs_agent.overlay.hub import OverlayHub
 from cs_agent.overlay.pushes import create_and_publish_push
@@ -149,19 +150,28 @@ class DecisionScheduler:
             )
             or {}
         )
-        attachments = []
+        attachments: list[str] = []
         latest_attachments: list[Attachment] = []
-        if latest:
-            for item in latest.get("attachments") or []:
-                if not isinstance(item, dict) or not item.get("attachment_id"):
+        seen_attachment_ids: set[str] = set()
+        # Look back over the most recent customer turns (newest first) so a text
+        # follow-up can still see the photo the customer sent earlier.
+        for item in reversed(customer_messages[-6:]):
+            for raw in item.get("attachments") or []:
+                if not isinstance(raw, dict) or not raw.get("attachment_id"):
                     continue
                 try:
-                    attachment = Attachment.model_validate(item)
+                    attachment = Attachment.model_validate(raw)
                 except ValueError:
                     continue
-                if attachment.attachment_id not in attachments:
-                    attachments.append(attachment.attachment_id)
-                    latest_attachments.append(attachment)
+                if attachment.attachment_id in seen_attachment_ids:
+                    continue
+                seen_attachment_ids.add(attachment.attachment_id)
+                attachments.append(attachment.attachment_id)
+                latest_attachments.append(attachment)
+                if len(attachments) >= _MAX_ATTACHMENT_IMAGES:
+                    break
+            if len(attachments) >= _MAX_ATTACHMENT_IMAGES:
+                break
         latest_event_id = str(latest.get("event_id") or "") if latest else ""
         prior_messages = [
             item for item in messages

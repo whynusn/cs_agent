@@ -332,3 +332,32 @@ def test_scheduler_history_uses_latest_messages_and_excludes_current(tmp_path):
         assert [item.text for item in request.history] == [f"消息-{index}" for index in range(92, 104)]
 
     asyncio.run(scenario())
+
+
+def test_scheduler_looks_back_recent_customer_images_for_text_followup(tmp_path):
+    async def scenario() -> None:
+        store = SQLiteStore(tmp_path / "attachment-lookback.sqlite3")
+        conversation_id = f"conv-{uuid4().hex}"
+        first = _event(conversation_id, "你看这个破损", sequence=1)
+        first_attachment = {
+            "attachment_id": "att_earlier_photo",
+            "content_type": "image/jpeg",
+            "uri": "https://example.invalid/photo.jpg",
+        }
+        first["payload"]["message"]["attachments"] = [first_attachment]
+        for index, text in enumerate(("你看这个破损", "在吗", "怎么处理呀"), start=1):
+            event = first if index == 1 else _event(conversation_id, text, sequence=index)
+            store.ingestion.ingest_standard(event)
+        session_id = store.get_session_by_identity("qianniu", "shop-001", "agent-001", conversation_id)["session_id"]
+        decision_service = CapturingDecisionService()
+        scheduler = DecisionScheduler(
+            store, decision_service=decision_service, hub=RecordingHub(), quiet_window_ms=10, max_wait_ms=100
+        )
+        await scheduler.run_now(session_id)
+        assert len(decision_service.requests) == 1
+        request = decision_service.requests[0]
+        assert request.message == "怎么处理呀"
+        assert request.attachment_ids == ["att_earlier_photo"]
+        assert request.attachments[0].uri == first_attachment["uri"]
+
+    asyncio.run(scenario())
