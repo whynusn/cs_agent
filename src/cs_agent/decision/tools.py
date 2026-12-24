@@ -10,16 +10,21 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import os
+import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
 from cs_agent.core.logging import log_event
+from cs_agent.decision.context import selected_facts
 from cs_agent.schemas import DecisionRequest, KnowledgeUnit
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -299,7 +304,149 @@ class AgentToolRegistry:
         return results
 
 
-DEFAULT_TOOL_REGISTRY = AgentToolRegistry()
+def _selected_order_facts(context: ToolContext) -> list[dict[str, Any]]:
+    if not context.order_ids:
+        return []
+    return selected_facts(context.conversation, context.order_ids)
+
+
+def _order_fact_lookup(context: ToolContext) -> dict[str, Any] | None:
+    facts = _selected_order_facts(context)
+    if not facts:
+        return None
+    return {
+        "association_status": str(context.conversation.get("association_status") or ""),
+        "order_ids": list(context.order_ids),
+        "facts": facts,
+    }
+
+
+def _order_fact_should_run(context: ToolContext) -> bool:
+    return bool(_selected_order_facts(context))
+
+
+def _builtin_tools() -> list[AgentTool]:
+    """Real read-only tools available without external configuration."""
+
+    return [
+        FunctionTool(
+            name="order_fact_lookup",
+            description="读取当前会话中与当前订单关联的订单/物流事实（只读）",
+            func=_order_fact_lookup,
+            should_run=_order_fact_should_run,
+            timeout_seconds=2.0,
+        )
+    ]
+
+
+def _when_predicate(when: str) -> ToolPredicate | None:
+    if when == "orders":
+        return lambda context: bool(context.order_ids)
+    if when == "products":
+        return lambda context: bool(context.product_ids)
+    if when == "attachments":
+        return lambda context: bool(context.attachment_ids)
+    if when == "always":
+        return None
+    raise ValueError("unsupported when predicate")
+
+
+def load_configured_http_tools(raw: str | None = None) -> list[HttpAgentTool]:
+    """Load opt-in HTTP tools from ``CS_AGENT_HTTP_TOOLS`` JSON config."""
+
+    source = (os.getenv("CS_AGENT_HTTP_TOOLS", "") if raw is None else raw).strip()
+    if not source:
+        return []
+    try:
+        entries = json.loads(source)
+    except json.JSONDecodeError:
+        log_event(LOGGER, logging.WARNING, "agent.tool.config_invalid", error_type="JSONDecodeError")
+        return []
+    if not isinstance(entries, list):
+        log_event(LOGGER, logging.WARNING, "agent.tool.config_invalid", error_type="TypeError")
+        return []
+    tools: list[HttpAgentTool] = []
+    names: set[str] = set()
+    for entry in entries[:50]:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        endpoint = str(entry.get("endpoint") or "").strip()
+        parsed = urlparse(endpoint)
+        if (
+            not re.fullmatch(r"[a-z][a-z0-9_]{1,63}", name)
+            or name in names
+            or parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            log_event(
+                LOGGER,
+                logging.WARNING,
+                "agent.tool.config_skipped",
+                tool=name[:64] or None,
+            )
+            continue
+        method = str(entry.get("method") or "POST").upper()
+        when = str(entry.get("when") or "always").strip().lower()
+        try:
+            should_run = _when_predicate(when)
+        except ValueError:
+            log_event(
+                LOGGER,
+                logging.WARNING,
+                "agent.tool.config_skipped",
+                tool=name,
+                reason="when",
+            )
+            continue
+        if method not in {"GET", "POST", "PUT", "PATCH"}:
+            log_event(
+                LOGGER,
+                logging.WARNING,
+                "agent.tool.config_skipped",
+                tool=name,
+                reason="method",
+            )
+            continue
+        raw_timeout = entry.get("timeout_seconds", 5.0)
+        try:
+            timeout = float(raw_timeout)
+        except (TypeError, ValueError):
+            timeout = 5.0
+        timeout = max(0.2, min(timeout, 30.0))
+        headers_value = entry.get("headers")
+        headers: dict[str, str] = {}
+        if isinstance(headers_value, dict):
+            for key, value in list(headers_value.items())[:20]:
+                if isinstance(key, str) and isinstance(value, str) and key.strip():
+                    headers[key.strip()] = value
+        tools.append(
+            HttpAgentTool(
+                name=name,
+                description=str(entry.get("description") or "外部 HTTP 工具")[:200],
+                endpoint=endpoint,
+                method=method,
+                headers=headers,
+                timeout_seconds=timeout,
+                should_run=should_run,
+            )
+        )
+        names.add(name)
+    return tools
+
+
+def build_default_tool_registry(raw_http_tools: str | None = None) -> AgentToolRegistry:
+    """Build the default registry from built-in tools plus opt-in HTTP tools."""
+
+    registry = AgentToolRegistry(_builtin_tools())
+    for tool in load_configured_http_tools(raw_http_tools):
+        registry.register(tool)
+    return registry
+
+
+DEFAULT_TOOL_REGISTRY = build_default_tool_registry()
 
 
 def default_tool_registry() -> AgentToolRegistry:

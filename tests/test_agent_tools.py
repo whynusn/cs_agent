@@ -1,11 +1,18 @@
 import asyncio
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from cs_agent.decision.graph import LangGraphDecisionService
-from cs_agent.decision.tools import AgentToolRegistry, FunctionTool, ToolResult
+from cs_agent.decision.tools import (
+    AgentToolRegistry,
+    FunctionTool,
+    ToolResult,
+    build_default_tool_registry,
+    default_tool_registry,
+)
 from cs_agent.main import app
 from cs_agent.schemas import DecisionRequest, KnowledgeUnit
 from cs_agent.storage.sqlite import SQLiteStore
@@ -112,11 +119,85 @@ def test_langgraph_graph_skips_execute_node_when_no_tool_matches(tmp_path):
     assert result.reply_draft
 
 
+def test_default_registry_contains_and_executes_order_fact_lookup(tmp_path):
+    assert default_tool_registry().get("order_fact_lookup") is not None
+    store = SQLiteStore(tmp_path / "builtin-tools.sqlite3")
+    marker = f"内置工具-{uuid4().hex}"
+    store.add_knowledge(_knowledge(marker))
+    request = _request(marker)
+    payload = {
+        "conversation_id": request.conversation_id,
+        "platform": request.platform,
+        "shop_id": request.shop_id,
+        "association_status": "confirmed",
+        "order_ids": ["order-1"],
+        "facts_by_order": {
+            "order-1": {
+                "order": {"kind": "order", "order_id": "order-1", "status": "PAID"}
+            }
+        },
+    }
+    store.connection.execute(
+        """
+        INSERT INTO conversations
+            (platform, shop_id, account_id, conversation_id, revision, payload)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            request.platform,
+            request.shop_id,
+            "",
+            request.conversation_id,
+            1,
+            json.dumps(payload, ensure_ascii=False),
+        ),
+    )
+    store.connection.commit()
+
+    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    assert len(result.tool_results) == 1
+    tool_result = result.tool_results[0]
+    assert tool_result["tool"] == "order_fact_lookup"
+    assert tool_result["status"] == "ok"
+    assert tool_result["data"]["facts"][0]["order_id"] == "order-1"
+    assert tool_result["data"]["facts"][0]["status"] == "PAID"
+
+
+def test_configured_http_tools_are_loaded_and_headers_not_described():
+    raw = json.dumps(
+        [
+            {
+                "name": "cost_lookup",
+                "description": "查询商品成本",
+                "endpoint": "https://example.invalid/tools/cost",
+                "method": "POST",
+                "when": "products",
+                "headers": {"Authorization": "Bearer secret"},
+            },
+            {"name": "bad_scheme", "endpoint": "ftp://example.invalid/tool"},
+            {"name": "BadName", "endpoint": "https://example.invalid/tool"},
+            {"name": "bad_when", "endpoint": "https://example.invalid/tool", "when": "never"},
+        ]
+    )
+    registry = build_default_tool_registry(raw)
+    names = [item["name"] for item in registry.describe_tools()]
+    assert "order_fact_lookup" in names
+    assert "cost_lookup" in names
+    assert "bad_scheme" not in names
+    assert "BadName" not in names
+    assert "bad_when" not in names
+    assert "Bearer secret" not in json.dumps(registry.describe_tools())
+    assert build_default_tool_registry("{not-json").get("order_fact_lookup") is not None
+
+
 def test_agent_tool_endpoints_are_readable():
     client = TestClient(app)
     tools = client.get("/v1/agent/tools")
     assert tools.status_code == 200
-    assert set(tools.json()) == {"items", "total"}
+    payload = tools.json()
+    assert set(payload) == {"items", "total"}
+    assert payload["total"] >= 1
+    assert any(item["name"] == "order_fact_lookup" for item in payload["items"])
 
     graph = client.get("/v1/agent/graph")
     assert graph.status_code == 200
