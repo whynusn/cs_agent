@@ -2,16 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import ipaddress
 import mimetypes
 import os
 import re
+import socket
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urljoin, urlparse
 
-from cs_agent.schemas import DecisionRequest, KnowledgeUnit
+import httpx
+
+from cs_agent.schemas import Attachment, DecisionRequest, KnowledgeUnit
 
 _REPLY_KINDS = {"template", "rule", "policy", "fact"}
+_MAX_ATTACHMENT_IMAGES = 4
+_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_MAX_REMOTE_IMAGE_BYTES = 8 * 1024 * 1024
+_LOCAL_ATTACHMENT_ID = re.compile(r"att_[0-9A-Za-z_-]{1,64}")
+_IMAGE_SUFFIX_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
 
 
 def _clean_reply(text: str | None) -> str | None:
@@ -85,20 +103,197 @@ def _local_reply_variants(reply: str, count: int) -> list[str]:
     return (variants + [reply] * count)[:count]
 
 
-def _load_uploaded_images(attachment_ids: list[str]) -> list[str]:
-    """Load only locally uploaded images; platform URLs remain review signals."""
+def _image_content_type(name: str, declared: str | None = None) -> str:
+    value = (declared or "").split(";")[0].strip().lower()
+    if value.startswith("image/"):
+        return value
+    suffix = Path(name).suffix.lower()
+    guessed = _IMAGE_SUFFIX_TYPES.get(suffix) or mimetypes.guess_type(name)[0] or ""
+    return guessed if guessed.startswith("image/") else ""
+
+
+def _attachment_data_url(data: bytes, content_type: str) -> str:
+    return f"data:{content_type};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _local_attachment_path(root: Path, uri: str) -> Path | None:
+    """Resolve a local file URI only when it stays inside the attachment root."""
+
+    if not uri:
+        return None
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return None
+    if parsed.scheme == "file":
+        raw_path = unquote(parsed.path)
+        if not raw_path:
+            return None
+        candidate = Path(raw_path)
+    elif parsed.scheme == "":
+        candidate = root / uri
+    else:
+        return None
+    try:
+        resolved = candidate.resolve()
+        root_resolved = root.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+        return None
+    return resolved
+
+
+def _attachment_host_allowed(host: str) -> bool:
+    configured = [
+        item.strip().lower()
+        for item in os.getenv("CS_AGENT_ATTACHMENT_HOSTS", "").split(",")
+        if item.strip()
+    ]
+    if not configured:
+        return True
+    lowered = host.lower()
+    return any(lowered == item or lowered.endswith(f".{item}") for item in configured)
+
+
+async def _safe_remote_attachment_url(uri: str) -> str | None:
+    """Reject non-public, credentialed or non-http(s) remote attachment URLs."""
+
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    if parsed.port is not None and parsed.port not in {80, 443}:
+        return None
+    if not _attachment_host_allowed(parsed.hostname):
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return None
+    if not infos:
+        return None
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        except ValueError:
+            return None
+        if not address.is_global:
+            return None
+    return uri
+
+
+async def _fetch_remote_image(uri: str) -> tuple[bytes, str] | None:
+    current = uri
+    async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+        for _ in range(3):
+            safe = await _safe_remote_attachment_url(current)
+            if safe is None:
+                return None
+            try:
+                async with client.stream(
+                    "GET", safe, headers={"User-Agent": "cs-agent/1.0"}
+                ) as response:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location")
+                        if not location:
+                            return None
+                        current = urljoin(safe, location)
+                        continue
+                    response.raise_for_status()
+                    content_type = (
+                        (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    )
+                    if not content_type.startswith("image/"):
+                        content_type = _image_content_type(urlparse(safe).path)
+                        if not content_type:
+                            return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > _MAX_REMOTE_IMAGE_BYTES:
+                            return None
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    return (data, content_type) if data else None
+            except (httpx.HTTPError, OSError, ValueError):
+                return None
+    return None
+
+
+async def _load_attachment_images(
+    attachment_ids: list[str],
+    attachments: list[Attachment] | None = None,
+) -> list[str]:
+    """Load bounded images from local uploads, local files, or safe public URLs."""
+
     root = Path(os.getenv("CS_AGENT_ATTACHMENT_DIR", "data/attachments"))
+    metadata: dict[str, Attachment] = {}
+    for item in attachments or []:
+        if isinstance(item, Attachment):
+            metadata[item.attachment_id] = item
+        elif isinstance(item, dict):
+            try:
+                parsed = Attachment.model_validate(item)
+            except ValueError:
+                continue
+            metadata[parsed.attachment_id] = parsed
+    ordered_ids = list(dict.fromkeys([*attachment_ids, *metadata]))[:_MAX_ATTACHMENT_IMAGES]
     urls: list[str] = []
-    for attachment_id in attachment_ids[:4]:
-        if not re.fullmatch(r"att_[0-9a-f]{32}", attachment_id):
+    for attachment_id in ordered_ids:
+        attachment = metadata.get(attachment_id)
+        if _LOCAL_ATTACHMENT_ID.fullmatch(attachment_id):
+            matches = [path for path in root.glob(f"{attachment_id}.*") if path.is_file()]
+            if matches:
+                path = matches[0]
+                try:
+                    if path.stat().st_size <= _MAX_ATTACHMENT_BYTES:
+                        declared = attachment.content_type if attachment else None
+                        content_type = _image_content_type(path.name, declared) or "image/jpeg"
+                        data = await asyncio.to_thread(path.read_bytes)
+                        urls.append(_attachment_data_url(data, content_type))
+                except OSError:
+                    pass
+                continue
+        if attachment is None or not attachment.uri:
             continue
-        matches = list(root.glob(f"{attachment_id}.*"))
-        if not matches:
+        if attachment.content_type and not attachment.content_type.lower().startswith("image/"):
             continue
-        path = matches[0]
-        content_type = mimetypes.guess_type(path.name)[0] or "image/jpeg"
-        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-        urls.append(f"data:{content_type};base64,{encoded}")
+        parsed_uri = urlparse(attachment.uri)
+        if parsed_uri.scheme in {"http", "https"}:
+            fetched = await _fetch_remote_image(attachment.uri)
+            if fetched is None:
+                continue
+            data, detected_type = fetched
+            content_type = (
+                attachment.content_type.lower()
+                if attachment.content_type.lower().startswith("image/")
+                else detected_type
+            )
+            urls.append(_attachment_data_url(data, content_type))
+        elif parsed_uri.scheme in {"", "file"}:
+            path = _local_attachment_path(root, attachment.uri)
+            if path is None:
+                continue
+            try:
+                if path.stat().st_size > _MAX_ATTACHMENT_BYTES:
+                    continue
+                data = await asyncio.to_thread(path.read_bytes)
+            except OSError:
+                continue
+            content_type = _image_content_type(path.name, attachment.content_type)
+            if content_type:
+                urls.append(_attachment_data_url(data, content_type))
     return urls
 
 

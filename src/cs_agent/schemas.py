@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 KnowledgeKind = Literal[
     "fact",
@@ -326,9 +326,16 @@ class DecisionRequest(BaseModel):
     order_ids: list[str] = Field(default_factory=list)
     product_ids: list[str] = Field(default_factory=list)
     attachment_ids: list[str] = Field(default_factory=list)
+    attachments: list[Attachment] = Field(default_factory=list)
     reply_count: int = Field(default=1, ge=1, le=5)
     history: list[DecisionHistoryItem] = Field(default_factory=list)
     context_revision: int | None = None
+
+    @model_validator(mode="after")
+    def _derive_attachment_ids(self) -> "DecisionRequest":
+        if not self.attachment_ids and self.attachments:
+            self.attachment_ids = list(dict.fromkeys(item.attachment_id for item in self.attachments))
+        return self
 
 
 class OperatorSignal(BaseModel):

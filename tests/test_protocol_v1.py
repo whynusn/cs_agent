@@ -852,6 +852,43 @@ def test_conversation_clears_attachments_on_next_message_and_preserves_buyer(tmp
     assert conversation["buyer_id"] == "buyer-001"
 
 
+def test_attachment_aliases_are_normalized_and_url_credentials_stripped(tmp_path):
+    store = SQLiteStore(tmp_path / "attachment-normalize.sqlite3")
+    conversation_id = f"conv-{uuid4().hex}"
+    event = _standard_event(conversation_id=conversation_id, text="")
+    event["payload"]["message"]["attachments"] = [
+        {
+            "url": "https://cdn.example.invalid/path/photo.jpg?token=secret&sign=abc",
+            "mime_type": "image/jpeg",
+            "file_name": "photo.jpg",
+        }
+    ]
+    store.ingestion.ingest_standard(event)
+
+    conversation = store.get_conversation(
+        conversation_id,
+        platform="qianniu",
+        shop_id="shop-001",
+        account_id="agent-001",
+    )
+    assert conversation is not None
+    attachment = conversation["attachments"][0]
+    assert attachment["attachment_id"].startswith("att_")
+    assert len(attachment["attachment_id"]) == 36
+    assert attachment["content_type"] == "image/jpeg"
+    assert attachment["uri"] == "https://cdn.example.invalid/path/photo.jpg"
+    assert attachment["file_name"] == "photo.jpg"
+    assert "secret" not in str(conversation)
+    assert "sign=abc" not in str(conversation)
+
+    session = store.get_session_by_identity(
+        "qianniu", "shop-001", "agent-001", conversation_id
+    )
+    assert session is not None
+    messages = store.list_session_messages(session["session_id"])
+    assert messages[-1]["attachments"][0]["uri"] == "https://cdn.example.invalid/path/photo.jpg"
+
+
 def test_facts_by_order_preserves_multiple_orders_and_ignores_stale_updates(tmp_path):
     store = SQLiteStore(tmp_path / "facts-by-order.sqlite3")
     now = datetime.now(UTC)

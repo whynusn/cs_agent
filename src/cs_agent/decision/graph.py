@@ -21,7 +21,7 @@ from cs_agent.decision.drafting import (
     _action_steps,
     _clarifying_reply,
     _clean_reply,
-    _load_uploaded_images,
+    _load_attachment_images,
     _local_reply_variants,
     _recommended_action,
     _reply_cautions,
@@ -311,7 +311,7 @@ class LangGraphDecisionService:
         best = reply_sources[0] if reply_sources else (candidates[0] if candidates else None)
         generation_candidates = reply_sources[:3]
         has_attachment = bool(request.attachment_ids)
-        image_data_urls = _load_uploaded_images(request.attachment_ids)
+        image_data_urls = await _load_attachment_images(request.attachment_ids, request.attachments)
         primary = state.get("primary", [])
         risk_flags = state.get("risk_flags", set())
         amount_candidate = state.get("amount_candidate", False)

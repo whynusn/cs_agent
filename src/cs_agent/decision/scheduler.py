@@ -12,7 +12,7 @@ from cs_agent.core.logging import log_event
 from cs_agent.decision.graph import DecisionRuntime, create_decision_service
 from cs_agent.overlay.hub import OverlayHub
 from cs_agent.overlay.pushes import create_and_publish_push
-from cs_agent.schemas import DecisionHistoryItem, DecisionRequest
+from cs_agent.schemas import Attachment, DecisionHistoryItem, DecisionRequest
 from cs_agent.storage.sqlite import SQLiteStore
 
 LOGGER = logging.getLogger(__name__)
@@ -149,10 +149,18 @@ class DecisionScheduler:
             or {}
         )
         attachments = []
+        latest_attachments: list[Attachment] = []
         if latest:
             for item in latest.get("attachments") or []:
-                if isinstance(item, dict) and item.get("attachment_id"):
-                    attachments.append(str(item["attachment_id"]))
+                if not isinstance(item, dict) or not item.get("attachment_id"):
+                    continue
+                try:
+                    attachment = Attachment.model_validate(item)
+                except ValueError:
+                    continue
+                if attachment.attachment_id not in attachments:
+                    attachments.append(attachment.attachment_id)
+                    latest_attachments.append(attachment)
         latest_event_id = str(latest.get("event_id") or "") if latest else ""
         prior_messages = [
             item for item in messages
@@ -168,6 +176,7 @@ class DecisionScheduler:
             order_ids=[str(item) for item in conversation.get("order_ids", [])],
             product_ids=[str(item) for item in conversation.get("product_ids", [])],
             attachment_ids=attachments,
+            attachments=latest_attachments,
             reply_count=1,
             context_revision=revision,
             history=[

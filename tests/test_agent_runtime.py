@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from cs_agent.decision.context import selected_facts
+from cs_agent.decision.drafting import _load_attachment_images, _safe_remote_attachment_url
 from cs_agent.decision.graph import (
     LangGraphDecisionService,
     create_decision_service,
@@ -11,7 +12,7 @@ from cs_agent.decision.graph import (
 from cs_agent.decision.legacy import DecisionService
 from cs_agent.llm.gateway import LLMGateway
 from cs_agent.llm.legacy import decision_prompt
-from cs_agent.schemas import DecisionRequest, KnowledgeUnit
+from cs_agent.schemas import Attachment, DecisionRequest, KnowledgeUnit
 from cs_agent.storage.sqlite import SQLiteStore
 
 
@@ -292,6 +293,46 @@ def test_retrieval_uses_request_tenant(tmp_path):
     other_request = request.model_copy(update={"tenant_id": "other-tenant"})
     other_result = asyncio.run(LangGraphDecisionService(store).decide(other_request))
     assert other.knowledge_id in other_result.evidence_ids
+
+
+def test_attachment_loader_reads_local_upload_and_scoped_file_uri(tmp_path, monkeypatch):
+    monkeypatch.setenv("CS_AGENT_ATTACHMENT_DIR", str(tmp_path))
+    upload_id = f"att_{uuid4().hex}"
+    (tmp_path / f"{upload_id}.jpg").write_bytes(b"fake-jpeg")
+    uploaded = asyncio.run(_load_attachment_images([upload_id]))
+    assert uploaded == ["data:image/jpeg;base64,ZmFrZS1qcGVn"]
+
+    local_path = tmp_path / "photo.png"
+    local_path.write_bytes(b"fake-png")
+    attachment = Attachment(
+        attachment_id="platform-image-1",
+        content_type="image/png",
+        uri=local_path.as_uri(),
+    )
+    loaded = asyncio.run(_load_attachment_images([attachment.attachment_id], [attachment]))
+    assert loaded == ["data:image/png;base64,ZmFrZS1wbmc="]
+
+
+def test_attachment_loader_rejects_traversal_and_private_remote_urls(tmp_path, monkeypatch):
+    monkeypatch.setenv("CS_AGENT_ATTACHMENT_DIR", str(tmp_path))
+    outside = tmp_path.parent / f"outside-{uuid4().hex}.jpg"
+    outside.write_bytes(b"outside")
+    traversal = Attachment(
+        attachment_id="platform-outside",
+        content_type="image/jpeg",
+        uri=outside.as_uri(),
+    )
+    assert asyncio.run(_load_attachment_images([traversal.attachment_id], [traversal])) == []
+    for uri in (
+        "http://127.0.0.1/image.jpg",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/image.jpg",
+        "http://user:pass@example.com/image.jpg",
+        "ftp://example.com/image.jpg",
+    ):
+        assert asyncio.run(_safe_remote_attachment_url(uri)) is None
+    monkeypatch.setenv("CS_AGENT_ATTACHMENT_HOSTS", "cdn.example.invalid")
+    assert asyncio.run(_safe_remote_attachment_url("https://other.example.invalid/image.jpg")) is None
 
 
 def test_action_hints_use_order_and_logistics_facts(tmp_path):

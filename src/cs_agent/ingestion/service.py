@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import mimetypes
 from typing import Any
+from urllib.parse import urlparse, urlunsplit
 
 from cs_agent.core.logging import log_event
 from cs_agent.ingestion.sessions import SessionService, parse_timestamp
@@ -293,7 +296,23 @@ class IngestionService:
             evidence={"producer_instance": envelope.get("producer_instance"), "source": source},
         )
         session_id = resolution.session_id
-        attachments = message.get("attachments") or []
+        raw_attachments = (
+            message.get("attachments")
+            if isinstance(message.get("attachments"), list)
+            else payload.get("attachments")
+            if isinstance(payload.get("attachments"), list)
+            else []
+        )
+        if not raw_attachments and isinstance(payload.get("attachment"), dict):
+            raw_attachments = [payload["attachment"]]
+        source_message_id = str(
+            message.get("source_message_id")
+            or payload.get("source_message_id")
+            or envelope.get("event_id")
+            or ""
+        )
+        attachments = _normalized_attachments(raw_attachments, message_id=source_message_id)
+        attachment_models = [Attachment.model_validate(item) for item in attachments]
         if session_id and resolution.session_key:
             self.store.bind_event_session(str(envelope["event_id"]), str(session_id), resolution.session_key)
         if resolution.state == "ambiguous":
@@ -317,7 +336,7 @@ class IngestionService:
                         order_item_ids=order_item_ids,
                         product_ids=product_ids,
                         message_text=str(message.get("text") or "") or None,
-                        attachments=[Attachment.model_validate(item) for item in attachments if isinstance(item, dict)],
+                        attachments=attachment_models,
                         payload={"standard_event": True, "fact": fact, "customer_profile": customer_profile},
                     )
                     self.store.update_conversation(ambiguous_event)
@@ -375,9 +394,7 @@ class IngestionService:
                     order_item_ids=order_item_ids,
                     product_ids=product_ids,
                     message_text=str(message.get("text") or "") or None,
-                    attachments=[
-                        Attachment.model_validate(item) for item in attachments if isinstance(item, dict)
-                    ],
+                    attachments=attachment_models,
                     payload={"standard_event": True, "fact": fact, "customer_profile": customer_profile},
                 )
                 self.store.update_conversation(legacy_event)
@@ -558,6 +575,103 @@ def _clean_amount(value: Any) -> int | float | None:
 
 _PROFILE_TEXT_FIELDS = ("buyer_nick", "nickname", "sns_nick", "display_name", "member_level", "level")
 _PROFILE_INT_FIELDS = ("order_count", "total_orders")
+_ATTACHMENT_URI_KEYS = (
+    "uri",
+    "url",
+    "picUrl",
+    "pic_url",
+    "imageUrl",
+    "image_url",
+    "imgUrl",
+    "fileUrl",
+    "downloadUrl",
+    "src",
+)
+_ATTACHMENT_ID_KEYS = ("attachment_id", "attachmentId", "id", "fileId", "file_id", "mediaId", "media_id")
+_ATTACHMENT_TYPE_KEYS = ("content_type", "contentType", "mime_type", "mimeType")
+
+
+def _safe_attachment_uri(value: Any) -> str:
+    """Keep only non-credentialed http(s)/file URIs without query or fragment."""
+
+    text = _clean_text(value)
+    if not text or text.startswith("data:"):
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme in {"http", "https"}:
+        host = parsed.hostname
+        if not host:
+            return ""
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port else host
+        return urlunsplit((parsed.scheme, netloc, parsed.path or "/", "", ""))
+    if parsed.scheme == "file":
+        return urlunsplit(("file", "", parsed.path, "", "")) if parsed.path else ""
+    return ""
+
+
+def _normalized_attachments(value: Any, *, message_id: str) -> list[dict[str, Any]]:
+    """Normalize platform/console attachment aliases into a bounded whitelist."""
+
+    if not isinstance(value, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(value[:8]):
+        if not isinstance(raw, dict):
+            continue
+        raw_uri = next(
+            (raw[key] for key in _ATTACHMENT_URI_KEYS if raw.get(key) not in (None, "")),
+            None,
+        )
+        uri = _safe_attachment_uri(raw_uri)
+        attachment_id = next(
+            (_clean_text(raw[key]) for key in _ATTACHMENT_ID_KEYS if _clean_text(raw.get(key))),
+            "",
+        )
+        if not attachment_id:
+            if not uri:
+                continue
+            attachment_id = "att_" + hashlib.sha256(
+                f"{message_id}|{index}|{uri}".encode()
+            ).hexdigest()[:32]
+        attachment_id = attachment_id[:128]
+        if attachment_id in seen:
+            continue
+        seen.add(attachment_id)
+        content_type = next(
+            (_clean_text(raw[key]) for key in _ATTACHMENT_TYPE_KEYS if _clean_text(raw.get(key))),
+            "",
+        )
+        if not content_type:
+            raw_type = _clean_text(raw.get("type"))
+            content_type = raw_type if raw_type.startswith("image/") else ""
+        if not content_type:
+            guessed = mimetypes.guess_type(urlparse(uri).path)[0] if uri else ""
+            content_type = guessed or "application/octet-stream"
+        file_name = next(
+            (
+                _clean_text(raw[key])
+                for key in ("file_name", "fileName", "name")
+                if _clean_text(raw.get(key))
+            ),
+            "",
+        )
+        normalized.append(
+            {
+                "attachment_id": attachment_id,
+                "content_type": content_type[:100],
+                "uri": uri,
+                "file_name": file_name[:200] or None,
+            }
+        )
+    return normalized
 
 
 def _normalized_customer_profile(value: Any) -> dict[str, Any]:
