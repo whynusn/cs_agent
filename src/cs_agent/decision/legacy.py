@@ -38,6 +38,7 @@ class DecisionService:
 
     def __init__(self, store: SQLiteStore) -> None:
         self.store = store
+        self.llm_gateway = LLMGateway.for_store(store)
 
     async def decide(
         self,
@@ -182,7 +183,9 @@ class DecisionService:
         streamed_text = ""
         if (generation_candidates or image_data_urls) and (not has_attachment or image_data_urls):
             llm_config = LLMService(self.store).config()
-            if llm_config.enabled and llm_config.provider != "none":
+            legacy_enabled = llm_config.enabled and llm_config.provider != "none"
+            multi_endpoints_enabled = bool(self.store.list_llm_endpoints(enabled_only=True))
+            if multi_endpoints_enabled or legacy_enabled:
                 try:
                     system, user = decision_prompt(
                         request.message,
@@ -202,7 +205,7 @@ class DecisionService:
                     )
                     if on_stage:
                         await on_stage("开始生成客服可读草稿")
-                    gateway = LLMGateway(self.store)
+                    gateway = self.llm_gateway
                     if on_token:
                         async for delta in gateway.stream_with_legacy_fallback(system=system, user=user):
                             streamed_text += delta
@@ -213,8 +216,9 @@ class DecisionService:
                         text = await gateway.complete_with_legacy_fallback(system=system, user=user)
                         reply_drafts = _split_replies(text, request.reply_count)
                         reply_draft = reply_drafts[0] if reply_drafts else None
-                    generation_status = "llm_grounded"
-                    model_name = llm_config.model
+                    if reply_draft:
+                        generation_status = "llm_grounded"
+                        model_name = gateway.last_model_name or llm_config.model
                     if on_stage:
                         await on_stage("客服草稿生成完成")
                 except Exception as exc:  # noqa: BLE001 - retain deterministic fallback

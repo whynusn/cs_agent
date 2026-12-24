@@ -105,7 +105,7 @@ async def delete_llm_endpoint(endpoint_id: str, store: SQLiteStore = Depends(get
 async def llm_gateway_health(store: SQLiteStore = Depends(get_store)) -> dict[str, object]:
     """Return endpoint circuit-breaker health and call audit tail."""
 
-    gateway = LLMGateway(store)
+    gateway = LLMGateway.for_store(store)
     return {"items": gateway.health(), "recent_calls": store.list_llm_calls(20)}
 
 

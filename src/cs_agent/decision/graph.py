@@ -95,9 +95,16 @@ class AgentState(TypedDict, total=False):
 class LangGraphDecisionService:
     """Run the grounded customer-service decision flow as a LangGraph state machine."""
 
-    def __init__(self, store: SQLiteStore, *, tool_registry: AgentToolRegistry | None = None) -> None:
+    def __init__(
+        self,
+        store: SQLiteStore,
+        *,
+        tool_registry: AgentToolRegistry | None = None,
+        llm_gateway: LLMGateway | None = None,
+    ) -> None:
         self.store = store
         self.tool_registry = tool_registry or default_tool_registry()
+        self.llm_gateway = llm_gateway or LLMGateway.for_store(store)
         self._graph = self._build_graph()
 
     @staticmethod
@@ -452,11 +459,13 @@ class LangGraphDecisionService:
 
         if (generation_candidates or image_data_urls or has_agent_reply) and (not has_attachment or image_data_urls):
             llm_config = LLMService(self.store).config()
-            if llm_config.enabled and llm_config.provider != "none":
+            legacy_enabled = llm_config.enabled and llm_config.provider != "none"
+            multi_endpoints_enabled = bool(self.store.list_llm_endpoints(enabled_only=True))
+            if multi_endpoints_enabled or legacy_enabled:
                 try:
                     await self._stage(state, "开始生成客服可读草稿")
                     system, user = self._build_prompt(state)
-                    gateway = LLMGateway(self.store)
+                    gateway = self.llm_gateway
                     on_token = state.get("on_token")
                     if on_token:
                         async for delta in gateway.stream_with_legacy_fallback(system=system, user=user):
@@ -468,8 +477,9 @@ class LangGraphDecisionService:
                         text = await gateway.complete_with_legacy_fallback(system=system, user=user)
                         reply_drafts = _split_replies(text, request.reply_count)
                         reply_draft = reply_drafts[0] if reply_drafts else None
-                    generation_status = "llm_grounded"
-                    model_name = llm_config.model
+                    if reply_draft:
+                        generation_status = "llm_grounded"
+                        model_name = gateway.last_model_name or llm_config.model
                     await self._stage(state, "客服草稿生成完成")
                 except Exception as exc:  # noqa: BLE001 - retain deterministic fallback
                     fallback_signals.append(
