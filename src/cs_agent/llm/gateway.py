@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +35,10 @@ class CircuitState:
     opened_at: float | None = None
 
 
+_SHARED_GATEWAYS_LOCK = threading.Lock()
+_SHARED_GATEWAYS: weakref.WeakKeyDictionary[SQLiteStore, LLMGateway] = weakref.WeakKeyDictionary()
+
+
 class LLMGateway:
     """Route model requests across prioritized OpenAI-compatible/Ollama endpoints."""
 
@@ -47,6 +53,18 @@ class LLMGateway:
         self.circuit_threshold = circuit_threshold
         self.circuit_open_seconds = circuit_open_seconds
         self._circuits: dict[str, CircuitState] = defaultdict(CircuitState)
+        self.last_model_name: str | None = None
+
+    @classmethod
+    def for_store(cls, store: SQLiteStore) -> LLMGateway:
+        """Return the shared gateway per store so circuit breakers survive across calls."""
+
+        with _SHARED_GATEWAYS_LOCK:
+            gateway = _SHARED_GATEWAYS.get(store)
+            if gateway is None:
+                gateway = cls(store)
+                _SHARED_GATEWAYS[store] = gateway
+            return gateway
 
     def health(self) -> list[dict[str, Any]]:
         """Return routing health for every configured endpoint."""
@@ -102,6 +120,7 @@ class LLMGateway:
             try:
                 content = await self._call(endpoint, system=system, user=user)
                 self._record_success(endpoint["endpoint_id"])
+                self.last_model_name = str(endpoint["model"])
                 self.store.record_llm_call(
                     endpoint_id=endpoint["endpoint_id"],
                     purpose=purpose,
@@ -153,12 +172,16 @@ class LLMGateway:
 
         from cs_agent.llm.legacy import LLMService
 
+        self.last_model_name = None
         if self.store.list_llm_endpoints(enabled_only=True):
             try:
                 return await self.complete(system=system, user=user, capability=capability, purpose=purpose)
             except NoLLMEndpointAvailable:
                 pass
-        return await LLMService(self.store).complete(system=system, user=user)
+        legacy = LLMService(self.store)
+        text = await legacy.complete(system=system, user=user)
+        self.last_model_name = legacy.config().model
+        return text
 
     async def stream_with_legacy_fallback(
         self,
@@ -172,6 +195,7 @@ class LLMGateway:
 
         from cs_agent.llm.legacy import LLMService
 
+        self.last_model_name = None
         if self.store.list_llm_endpoints(enabled_only=True):
             try:
                 text = await self.complete(system=system, user=user, capability=capability, purpose=purpose)
@@ -180,7 +204,11 @@ class LLMGateway:
                 return
             except NoLLMEndpointAvailable:
                 pass
-        async for delta in LLMService(self.store).stream_complete(system=system, user=user):
+        legacy = LLMService(self.store)
+        legacy_model = legacy.config().model
+        async for delta in legacy.stream_complete(system=system, user=user):
+            if delta:
+                self.last_model_name = legacy_model
             yield delta
 
     async def _call(

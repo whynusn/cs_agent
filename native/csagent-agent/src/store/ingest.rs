@@ -194,8 +194,8 @@ impl Store {
         now: String,
     ) -> Result<(), StoreError> {
         transaction.execute(
-            "INSERT INTO overlay_pushes(push_id, session_id, session_key, sequence, expires_at, replace_key, payload_json, created_at) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO overlay_pushes(push_id, session_id, session_key, sequence, expires_at, replace_key, payload_json, created_at, origin) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'local')",
             params![
                 push.push_id,
                 push.session_id,

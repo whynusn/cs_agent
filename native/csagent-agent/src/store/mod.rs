@@ -98,13 +98,29 @@ impl Store {
                 sequence INTEGER NOT NULL,
                 expires_at TEXT NOT NULL,
                 replace_key TEXT NOT NULL,
+                origin TEXT NOT NULL DEFAULT 'server',
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_overlay_pushes_session_sequence
                 ON overlay_pushes(session_key, sequence);
+
+            CREATE TABLE IF NOT EXISTS relay_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             "#,
         )?;
+        let push_columns: Vec<String> = connection
+            .prepare("PRAGMA table_info(overlay_pushes)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !push_columns.iter().any(|name| name == "origin") {
+            connection.execute(
+                "ALTER TABLE overlay_pushes ADD COLUMN origin TEXT NOT NULL DEFAULT 'server'",
+                [],
+            )?;
+        }
         Ok(())
     }
 }
@@ -528,5 +544,119 @@ mod tests {
             response.session_key,
             Some("v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u".to_string())
         );
+    }
+
+    fn server_push(
+        session_key: &str,
+        session_id: &str,
+        sequence: i64,
+        context_revision: i64,
+        draft: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "type": "decision",
+            "push_id": format!("srv-push-{session_id}-{context_revision}-{sequence}"),
+            "session_id": session_id,
+            "session_key": session_key,
+            "decision_id": format!("srv-dec-{context_revision}"),
+            "sequence": sequence,
+            "expires_at": csagent_proto::now_plus_seconds(30),
+            "replace_key": format!("{session_id}:{context_revision}"),
+            "decision": {
+                "decision": "present",
+                "reply_draft": draft,
+                "context_revision": context_revision,
+            }
+        })
+    }
+
+    #[test]
+    fn server_draft_supersedes_local_placeholder_even_with_lower_sequence() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-p0".to_string()),
+            events: vec![
+                event("evt-p0-1", "customer", "第一个问题"),
+                event("evt-p0-2", "customer", "第二个问题"),
+            ],
+        };
+        store.ingest_batch(&batch).expect("ingest buyer turns");
+        let session_key = "v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u";
+        assert_eq!(store.max_push_sequence(Some(session_key)), 0);
+
+        let server = server_push(session_key, "srv-session-uuid", 1, 2, "服务端真实模型草稿");
+        assert!(store
+            .upsert_push_value(&server)
+            .expect("upsert server push"));
+
+        let latest = store
+            .latest_push_for_session(session_key)
+            .expect("latest push")
+            .expect("push exists");
+        assert_eq!(latest["decision"]["reply_draft"], "服务端真实模型草稿");
+
+        let (pushes, _) = store.list_pushes(None, 0, 10).expect("list pushes");
+        assert_eq!(pushes.len(), 1, "superseded local placeholders removed");
+    }
+
+    #[test]
+    fn stale_server_draft_does_not_overwrite_newer_local_placeholder() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-p0-stale".to_string()),
+            events: vec![
+                event("evt-s-1", "customer", "第一个问题"),
+                event("evt-s-2", "customer", "第二个问题"),
+            ],
+        };
+        store.ingest_batch(&batch).expect("ingest buyer turns");
+        let session_key = "v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u";
+
+        let stale = server_push(session_key, "srv-session-uuid", 1, 1, "迟到的旧版答案");
+        assert!(!store.upsert_push_value(&stale).expect("upsert stale"));
+        let latest = store
+            .latest_push_for_session(session_key)
+            .expect("latest push")
+            .expect("local placeholder exists");
+        assert_eq!(latest["decision"]["context_revision"], 2);
+
+        let current = server_push(session_key, "srv-session-uuid", 2, 2, "当前问题的模型答案");
+        assert!(store
+            .upsert_push_value(&current)
+            .expect("upsert current revision"));
+        let latest = store
+            .latest_push_for_session(session_key)
+            .expect("latest push")
+            .expect("server push exists");
+        assert_eq!(latest["decision"]["reply_draft"], "当前问题的模型答案");
+
+        assert!(!store.upsert_push_value(&current).expect("replay push"));
+        let (pushes, _) = store.list_pushes(None, 0, 10).expect("list pushes");
+        assert_eq!(pushes.len(), 1);
+    }
+
+    #[test]
+    fn global_push_cursor_is_monotonic_and_persisted() {
+        let store = open_store();
+        assert_eq!(store.last_push_cursor(), 0);
+        let mut server = server_push(
+            "v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u",
+            "srv-session-uuid",
+            1,
+            2,
+            "服务端草稿",
+        );
+        server["cursor"] = serde_json::json!(42);
+        assert!(store
+            .upsert_push_value(&server)
+            .expect("upsert with cursor"));
+        assert_eq!(store.last_push_cursor(), 42);
+        assert!(!store.advance_push_cursor(41).expect("older cursor ignored"));
+        assert!(store.advance_push_cursor(57).expect("advance cursor"));
+        assert_eq!(store.last_push_cursor(), 57);
+        assert!(!store
+            .advance_push_cursor(57)
+            .expect("duplicate cursor ignored"));
+        assert_eq!(store.last_push_cursor(), 57);
     }
 }

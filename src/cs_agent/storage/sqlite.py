@@ -1207,6 +1207,75 @@ class SQLiteStore:
         with self._lock, self._connection:
             self._connection.execute("UPDATE sessions SET state = ? WHERE session_id = ?", (state, session_id))
 
+    def get_session_by_key(self, session_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM sessions WHERE session_key = ?", (session_key,)
+            ).fetchone()
+        return _row_dict(row)
+
+    def promote_session_identity(
+        self,
+        session_id: str,
+        *,
+        conversation_id: str,
+        session_key: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        """Promote a provisional session to a real conversation in place.
+
+        Keeping the internal session_id preserves session_messages, decisions and
+        revision continuity while rebinding the external identity.
+        """
+
+        with self._lock, self._connection:
+            owner = self._connection.execute(
+                "SELECT session_id FROM sessions WHERE session_key = ?", (session_key,)
+            ).fetchone()
+            if owner is not None and str(owner["session_id"]) != session_id:
+                return False
+            updated = self._connection.execute(
+                """
+                UPDATE sessions
+                SET conversation_id = ?, session_key = ?, state = 'active', payload = ?
+                WHERE session_id = ? AND state = 'provisional'
+                """,
+                (conversation_id, session_key, json.dumps(payload, ensure_ascii=False), session_id),
+            )
+            if updated.rowcount != 1:
+                return False
+            self._connection.execute(
+                "UPDATE overlay_pushes SET session_key = ? WHERE session_id = ?",
+                (session_key, session_id),
+            )
+            self._connection.execute(
+                "UPDATE platform_events SET session_key = ? WHERE session_id = ?",
+                (session_key, session_id),
+            )
+            return True
+
+    def merge_session_payload(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        """Shallow-merge keys into sessions.payload under the store lock."""
+
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT payload FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            current: dict[str, Any] = {}
+            if row is not None and row["payload"]:
+                try:
+                    parsed = json.loads(row["payload"])
+                    if isinstance(parsed, dict):
+                        current = parsed
+                except ValueError:
+                    current = {}
+            current.update(patch)
+            self._connection.execute(
+                "UPDATE sessions SET payload = ? WHERE session_id = ?",
+                (json.dumps(current, ensure_ascii=False), session_id),
+            )
+            return current
+
     def bump_session_revision(self, session_id: str, occurred_at: str | None = None) -> int:
         now = occurred_at or _utc_now().isoformat()
         with self._lock, self._connection:
@@ -1444,14 +1513,23 @@ class SQLiteStore:
             stored_payload["session_key"] = session_key
             stored_payload["decision_id"] = decision_id
             stored_payload["sequence"] = sequence
+            # A single global rowid cursor gives reconnecting clients a gap-free
+            # replay order across sessions, independent of per-session sequences.
+            cursor = int(
+                self._connection.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) + 1 FROM overlay_pushes"
+                ).fetchone()[0]
+            )
+            stored_payload["cursor"] = cursor
             payload = stored_payload
             self._connection.execute(
                 """
                 INSERT INTO overlay_pushes (
-                    push_id, session_id, session_key, decision_id, sequence, payload, expires_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    rowid, push_id, session_id, session_key, decision_id, sequence, payload, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    cursor,
                     push_id,
                     session_id,
                     session_key,
@@ -1468,6 +1546,7 @@ class SQLiteStore:
             "session_key": session_key,
             "decision_id": decision_id,
             "sequence": sequence,
+            "cursor": cursor,
             "payload": payload,
             "expires_at": expires_at,
             "created_at": created_at,
@@ -1477,7 +1556,7 @@ class SQLiteStore:
     def list_overlay_pushes(
         self, session_key: str | None = None, after_sequence: int = 0, limit: int = 100
     ) -> list[dict[str, Any]]:
-        query = "SELECT * FROM overlay_pushes WHERE sequence > ?"
+        query = "SELECT rowid, * FROM overlay_pushes WHERE sequence > ?"
         params: list[Any] = [after_sequence]
         if session_key:
             query += " AND session_key = ?"
@@ -1494,6 +1573,12 @@ class SQLiteStore:
         params.append(limit)
         with self._lock:
             rows = self._connection.execute(query, params).fetchall()
+        # Repair legacy rows whose embedded fixture sequence differs from the
+        # canonical database sequence (for example an old test push with
+        # payload.sequence=999 but database.sequence=1).
+        return self._attach_cursor(rows)
+
+    def _attach_cursor(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for row in rows:
             item = _row_dict(row) or {}
@@ -1501,16 +1586,35 @@ class SQLiteStore:
                 item["payload"] = json.loads(item["payload"])
             payload = item.get("payload")
             if isinstance(payload, dict):
-                # Repair legacy rows whose embedded fixture sequence differs from
-                # the canonical database sequence (for example an old test push
-                # with payload.sequence=999 but database.sequence=1).
                 payload["push_id"] = item.get("push_id")
                 payload["session_id"] = item.get("session_id")
                 payload["session_key"] = item.get("session_key")
                 payload["decision_id"] = item.get("decision_id")
                 payload["sequence"] = item.get("sequence")
+                payload["cursor"] = item.get("rowid")
             items.append(item)
         return items
+
+    def list_overlay_pushes_after_cursor(self, cursor: int, limit: int = 200) -> list[dict[str, Any]]:
+        """Replay pushes after a global cursor in gap-free creation order."""
+
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT rowid, * FROM overlay_pushes WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+                (cursor, limit),
+            ).fetchall()
+        return self._attach_cursor(rows)
+
+    def list_latest_overlay_pushes(self, session_key: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Return the newest pushes for one session, oldest first, for idempotent sync."""
+
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT rowid, * FROM overlay_pushes WHERE session_key = ? "
+                "ORDER BY rowid DESC LIMIT ?",
+                (session_key, limit),
+            ).fetchall()
+        return list(reversed(self._attach_cursor(rows)))
 
     def acknowledge_overlay_push(self, push_id: str, action: str | None = None) -> bool:
         with self._lock, self._connection:

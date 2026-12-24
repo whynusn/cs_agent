@@ -247,14 +247,16 @@ def decision_prompt(
     risk_flags: list[str] | None = None,
     reply_cautions: list[str] | None = None,
     attachment_count: int = 0,
+    history_summary: str | None = None,
 ) -> tuple[str, str | list[dict[str, Any]]]:
     """Build a compact grounded prompt; callers keep evidence IDs locally."""
 
     system = (
         "你是电商售后客服决策助手。只依据给出的知识证据、工具结果、近期对话、会话事实和风险与缺失事实回答。"
         "必须遵守风险与缺失事实中的限制；缺失事实未解决时先向客户询问必要信息，不要假装已经掌握订单或物流状态。"
-        "工具结果是系统实时查询得到的辅助事实；工具失败、跳过或为空时不要编造工具数据，也不要声称已经查询成功。"
-        "近期对话按时间顺序提供，仅用于理解语境；不要复述历史，也不要把历史中的旧状态当成当前事实。"
+        "工具结果来自会话快照或本地只读查询，可能不是平台实时状态；工具失败、跳过或为空时不要编造工具数据，也不要声称已经查询成功。"
+        "近期对话按时间顺序提供，仅用于理解语境；历史摘要是更早对话的压缩事实，同样不是当前实时状态；"
+        "不要复述历史，也不要把历史或摘要中的旧状态当成当前事实。"
         "只输出可以直接发给客户的中文纯文本。不要输出标题、Markdown、代码块、注解、处理要点、"
         "人工确认说明或‘回复草稿’字样。知识中的条件句只能作为条件，不能当成已经发生的事实；"
         "知识证据中的条件、约束、备注和风险标记必须遵守。"
@@ -297,6 +299,8 @@ def decision_prompt(
         "知识证据": evidence,
         "回复数量": reply_count,
     }
+    if isinstance(history_summary, str) and history_summary.strip():
+        prompt_context["历史摘要"] = history_summary.strip()[:800]
     if attachment_count or image_data_urls:
         prompt_context["附件"] = {
             "count": max(attachment_count, len(image_data_urls or [])),

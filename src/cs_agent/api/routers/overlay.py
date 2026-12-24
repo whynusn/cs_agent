@@ -88,7 +88,8 @@ async def overlay_websocket(
     token: str | None = Query(default=None),
     session_key: str | None = Query(default=None),
     last_sequence: int = Query(default=0, ge=0),
+    last_cursor: int = Query(default=0, ge=0),
 ) -> None:
     """Stream decision pushes to the Overlay Companion and collect acks/actions."""
 
-    await handle_overlay_socket(websocket, token, session_key, last_sequence)
+    await handle_overlay_socket(websocket, token, session_key, last_sequence, last_cursor)

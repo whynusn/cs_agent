@@ -49,10 +49,10 @@ fn connect_loop(context: RelayContext) {
 
 fn connect_and_serve(context: &RelayContext) -> Result<Duration, String> {
     let url = format!(
-        "{}/v1/overlay/ws?token={}&last_sequence={}",
+        "{}/v1/overlay/ws?token={}&last_cursor={}",
         context.ws_base_url,
         super::percent_encode(&context.overlay_token),
-        context.store.max_push_sequence(None)
+        context.store.last_push_cursor()
     );
     let (mut websocket, _response) =
         tungstenite::connect(&url).map_err(|error| error.to_string())?;
@@ -104,6 +104,7 @@ fn send_cache_state(context: &RelayContext, websocket: &mut WsStream) -> Result<
             json!({
                 "session_key": session_key,
                 "last_sequence": context.store.max_push_sequence(Some(session_key)),
+                "last_cursor": context.store.last_push_cursor(),
             })
         })
         .collect::<Vec<_>>();
@@ -144,6 +145,9 @@ fn handle_text(context: &RelayContext, websocket: &mut WsStream, text: &str) -> 
         return Ok(());
     }
 
+    if let Some(cursor) = value.get("cursor").and_then(Value::as_u64) {
+        let _ = context.store.advance_push_cursor(cursor);
+    }
     let inserted = context.store.upsert_push_value(&value).unwrap_or(false);
     let session_key = value.get("session_key").and_then(Value::as_str);
     if inserted

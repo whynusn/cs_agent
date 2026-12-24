@@ -15,6 +15,7 @@ async def handle_overlay_socket(
     token: str | None,
     session_key: str | None,
     last_sequence: int,
+    last_cursor: int = 0,
 ) -> None:
     """Stream decision pushes to a connected overlay client and collect acks/actions."""
 
@@ -27,7 +28,12 @@ async def handle_overlay_socket(
     hub: OverlayHub = websocket.app.state.overlay_hub
     await hub.connect(websocket, session_key or "*")
     try:
-        for item in store.list_overlay_pushes(session_key, last_sequence):
+        replay = (
+            store.list_overlay_pushes_after_cursor(last_cursor)
+            if last_cursor > 0
+            else store.list_overlay_pushes(session_key, last_sequence)
+        )
+        for item in replay:
             await websocket.send_json(item["payload"])
         while True:
             message = await websocket.receive_json()
@@ -45,31 +51,27 @@ async def handle_overlay_socket(
                 )
                 await websocket.send_json({"type": "ack", "push_id": push_id, "action": action})
             elif message_type in {"sync", "cache_state"}:
-                # Full-duplex cache reconciliation.  The client reports the
-                # highest contiguous per-session push sequence it has; the server
-                # replies only with later pushes.  Timestamps are not used as the
-                # authority because LLM latency and clock skew make them ambiguous.
+                # Full-duplex cache reconciliation.  Per-session sequences are
+                # not contiguous across sessions, so MAX(sequence) hides gaps.
+                # Return the newest 5 pushes per reported session for idempotent
+                # merge by push_id, and let the global cursor drive replay.
                 requested = message.get("sessions")
                 requested_items = requested if isinstance(requested, list) else []
+                bounded_items = requested_items[:500]
                 synced = 0
-                for entry in requested_items[:50]:
+                for entry in bounded_items:
                     if not isinstance(entry, dict):
                         continue
                     entry_key = str(entry.get("session_key") or "").strip()
                     if not entry_key:
                         continue
-                    try:
-                        after_sequence = max(0, int(entry.get("last_sequence") or 0))
-                    except (TypeError, ValueError):
-                        after_sequence = 0
-                    missing = store.list_overlay_pushes(entry_key, after_sequence, limit=200)
-                    for item in missing:
+                    for item in store.list_latest_overlay_pushes(entry_key, limit=5):
                         await websocket.send_json(item["payload"])
                         synced += 1
                 await websocket.send_json(
                     {
                         "type": "sync_complete",
-                        "requested_sessions": len(requested_items[:50]),
+                        "requested_sessions": len(bounded_items),
                         "sent_pushes": synced,
                         "server_time": datetime.now(UTC).isoformat(),
                     }

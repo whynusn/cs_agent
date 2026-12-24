@@ -491,7 +491,13 @@ mod tests {
         assert!(!config.uia_enabled);
         assert!(config.udp_enabled);
         assert_eq!(config.udp_port, 9443);
-        assert_eq!(config.outbox_directory, "/tmp/csagent-test-logs/outbox");
+        assert_eq!(
+            config.outbox_directory,
+            Path::new("/tmp/csagent-test-logs")
+                .join("outbox")
+                .to_string_lossy()
+                .as_ref()
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

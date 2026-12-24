@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from cs_agent.core.logging import log_event
 from cs_agent.decision.context import (
     fact_consistency_issues,
+    has_order_intent,
     knowledge_evidence,
     retrieval_query,
     selected_facts,
@@ -38,6 +39,7 @@ class DecisionService:
 
     def __init__(self, store: SQLiteStore) -> None:
         self.store = store
+        self.llm_gateway = LLMGateway.for_store(store)
 
     async def decide(
         self,
@@ -58,7 +60,12 @@ class DecisionService:
             )
             or {}
         )
-        order_ids = request.order_ids or conversation.get("order_ids", [])
+        if getattr(request, "restrict_order_ids", False):
+            order_ids = [str(item).strip() for item in request.order_ids if str(item).strip()]
+        else:
+            order_ids = [
+                str(item) for item in (request.order_ids or conversation.get("order_ids", []))
+            ]
         conversation_product_ids = [str(item) for item in (conversation.get("product_ids") or [])]
         product_ids = list(dict.fromkeys([*request.product_ids, *conversation_product_ids]))
         units = self.store.list_knowledge(
@@ -83,7 +90,7 @@ class DecisionService:
             order_count=len(order_ids),
             attachment_count=len(request.attachment_ids),
         )
-        if len(order_ids) != 1:
+        if len(order_ids) > 1 or (not order_ids and has_order_intent(request.message)):
             missing_facts.append("订单关联未完成")
             signals.append(
                 OperatorSignal(
@@ -182,7 +189,9 @@ class DecisionService:
         streamed_text = ""
         if (generation_candidates or image_data_urls) and (not has_attachment or image_data_urls):
             llm_config = LLMService(self.store).config()
-            if llm_config.enabled and llm_config.provider != "none":
+            legacy_enabled = llm_config.enabled and llm_config.provider != "none"
+            multi_endpoints_enabled = bool(self.store.list_llm_endpoints(enabled_only=True))
+            if multi_endpoints_enabled or legacy_enabled:
                 try:
                     system, user = decision_prompt(
                         request.message,
@@ -199,10 +208,11 @@ class DecisionService:
                             primary, order_ids, has_attachment, _topic(request.message, best), None
                         ),
                         attachment_count=len(request.attachment_ids),
+                        history_summary=request.history_summary,
                     )
                     if on_stage:
                         await on_stage("开始生成客服可读草稿")
-                    gateway = LLMGateway(self.store)
+                    gateway = self.llm_gateway
                     if on_token:
                         async for delta in gateway.stream_with_legacy_fallback(system=system, user=user):
                             streamed_text += delta
@@ -213,8 +223,9 @@ class DecisionService:
                         text = await gateway.complete_with_legacy_fallback(system=system, user=user)
                         reply_drafts = _split_replies(text, request.reply_count)
                         reply_draft = reply_drafts[0] if reply_drafts else None
-                    generation_status = "llm_grounded"
-                    model_name = llm_config.model
+                    if reply_draft:
+                        generation_status = "llm_grounded"
+                        model_name = gateway.last_model_name or llm_config.model
                     if on_stage:
                         await on_stage("客服草稿生成完成")
                 except Exception as exc:  # noqa: BLE001 - retain deterministic fallback
