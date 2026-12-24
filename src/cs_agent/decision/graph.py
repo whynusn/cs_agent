@@ -202,7 +202,15 @@ class LangGraphDecisionService:
 
     async def _load_context(self, state: AgentState) -> dict[str, Any]:
         request = state["request"]
-        conversation = self.store.get_conversation(request.conversation_id) or {}
+        conversation = (
+            self.store.get_conversation(
+                request.conversation_id,
+                platform=request.platform,
+                shop_id=request.shop_id,
+                account_id=request.account_id,
+            )
+            or {}
+        )
         order_ids = request.order_ids or conversation.get("order_ids", [])
         signals: list[OperatorSignal] = []
         missing_facts: list[str] = []

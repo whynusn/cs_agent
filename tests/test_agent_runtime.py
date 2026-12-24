@@ -169,7 +169,14 @@ def test_decision_prompt_whitelists_conversation_and_selects_current_order_fact(
         },
         "last_message": "旧消息",
         "attachments": [{"attachment_id": "att_1", "uri": "https://example.invalid/private"}],
-        "customer_profile": {"phone": "private"},
+        "customer_profile": {
+            "phone": "private",
+            "buyer_nick": "昵称",
+            "level": "V3",
+            "order_count": 5,
+            "tags": ["老客", "复购"],
+            "address": "private-address",
+        },
     }
     _, user = decision_prompt(
         "我的订单怎么样了？",
@@ -184,6 +191,12 @@ def test_decision_prompt_whitelists_conversation_and_selects_current_order_fact(
         "product_ids": ["sku-1"],
         "association_status": "confirmed",
         "facts": [{"kind": "order", "order_id": "order-1", "status": "PAID"}],
+        "customer_profile": {
+            "buyer_nick": "昵称",
+            "level": "V3",
+            "order_count": 5,
+            "tags": ["老客", "复购"],
+        },
     }
     for forbidden in (
         "conv-secret",

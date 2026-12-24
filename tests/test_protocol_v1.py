@@ -1,4 +1,5 @@
 import logging
+import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -567,7 +568,12 @@ def test_conversation_merges_order_logistics_and_message_facts(tmp_path):
         },
         event_id="evt-merge-logistics",
     )
-    message_event = _standard_event(event_id="evt-merge-message", conversation_id="conversation-facts")
+    message_event = _standard_event(
+        event_id="evt-merge-message",
+        shop_id="shop-facts",
+        account_id="agent-facts",
+        conversation_id="conversation-facts",
+    )
 
     order_result = store.ingestion.ingest_standard(order_event)
     logistics_result = store.ingestion.ingest_standard(logistics_event)
@@ -598,7 +604,12 @@ def test_conversation_keeps_prior_order_and_facts_on_later_factless_event(tmp_pa
         {"order_id": "order-006", "status": "REFUNDED", "product_ids": ["sku-6"], "amount": 20},
         event_id="evt-preserve-order-two",
     )
-    unrelated_message = _standard_event(event_id="evt-preserve-message", conversation_id="conversation-facts")
+    unrelated_message = _standard_event(
+        event_id="evt-preserve-message",
+        shop_id="shop-facts",
+        account_id="agent-facts",
+        conversation_id="conversation-facts",
+    )
 
     store.ingestion.ingest_standard(first)
     store.ingestion.ingest_standard(second)
@@ -610,6 +621,152 @@ def test_conversation_keeps_prior_order_and_facts_on_later_factless_event(tmp_pa
     assert conversation["association_status"] == "ambiguous"
     assert conversation["facts"]["order"]["order_id"] == "order-006"
     assert "logistics" not in conversation["facts"]
+
+
+def test_conversations_are_isolated_by_shop_and_account(tmp_path):
+    store = SQLiteStore(tmp_path / "scoped-conversations.sqlite3")
+    conversation_id = f"conv-{uuid4().hex}"
+    variants = [
+        ("shop-a", "agent-a", "店铺A客服A"),
+        ("shop-b", "agent-a", "店铺B客服A"),
+        ("shop-a", "agent-b", "店铺A客服B"),
+    ]
+    for shop_id, account_id, text in variants:
+        store.ingestion.ingest_standard(
+            _standard_event(
+                shop_id=shop_id,
+                account_id=account_id,
+                conversation_id=conversation_id,
+                text=text,
+            )
+        )
+
+    for shop_id, account_id, text in variants:
+        conversation = store.get_conversation(
+            conversation_id,
+            platform="qianniu",
+            shop_id=shop_id,
+            account_id=account_id,
+        )
+        assert conversation is not None
+        assert conversation["shop_id"] == shop_id
+        assert conversation["operator_account"] == account_id
+        assert conversation["last_message"] == text
+
+    assert store.get_conversation("conversation-unknown") is None
+    assert (
+        store.get_conversation(
+            conversation_id,
+            platform="qianniu",
+            shop_id="shop-a",
+            account_id="agent-c",
+        )
+        is None
+    )
+    assert (
+        store.get_conversation(conversation_id, platform="qianniu", shop_id="shop-a")
+        is None
+    )
+    unique = store.get_conversation(conversation_id, platform="qianniu", shop_id="shop-b")
+    assert unique is not None and unique["last_message"] == "店铺B客服A"
+
+
+def test_legacy_conversation_table_is_migrated_with_scope(tmp_path):
+    path = tmp_path / "legacy-conversation.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """
+        CREATE TABLE conversations (
+            conversation_id TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL,
+            payload TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        "INSERT INTO conversations (conversation_id, revision, payload) VALUES (?, ?, ?)",
+        (
+            "conv-legacy",
+            3,
+            '{"platform": "qianniu", "shop_id": "shop-legacy", '
+            '"operator_account": "agent-legacy", "last_message": "旧会话"}',
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    store = SQLiteStore(path)
+    scoped = store.get_conversation(
+        "conv-legacy",
+        platform="qianniu",
+        shop_id="shop-legacy",
+        account_id="agent-legacy",
+    )
+    assert scoped is not None
+    assert scoped["last_message"] == "旧会话"
+    assert store.get_conversation("conv-legacy")["last_message"] == "旧会话"
+
+
+def test_customer_profile_is_projected_whitelisted_and_merged(tmp_path):
+    store = SQLiteStore(tmp_path / "customer-profile.sqlite3")
+    conversation_id = f"conv-{uuid4().hex}"
+    store.ingestion.ingest_standard(_standard_event(conversation_id=conversation_id, text="你好"))
+
+    update = _standard_event(event_id="evt-profile-one", conversation_id=conversation_id)
+    update["message_type"] = "platform.customer.updated"
+    update["payload"].pop("message")
+    update["payload"]["customer"] = {
+        "buyer_nick": "买家昵称",
+        "level": "V3",
+        "order_count": 7,
+        "tags": ["老客", "复购", "老客"],
+        "phone": "13800000000",
+        "receiver_address": "隐私地址",
+        "profile": {
+            "member_level": "gold",
+            "total_orders": 9,
+            "buyer_nick": "顾客昵称",
+            "phone": "13900000000",
+        },
+    }
+    store.ingestion.ingest_standard(update)
+
+    lookup = {
+        "platform": "qianniu",
+        "shop_id": "shop-001",
+        "account_id": "agent-001",
+    }
+    conversation = store.get_conversation(conversation_id, **lookup)
+    assert conversation is not None
+    assert conversation["last_message"] == "你好"
+    assert conversation["customer_profile"] == {
+        "buyer_nick": "顾客昵称",
+        "level": "V3",
+        "member_level": "gold",
+        "order_count": 7,
+        "total_orders": 9,
+        "tags": ["老客", "复购"],
+    }
+    serialized = str(conversation)
+    for forbidden in ("13800000000", "13900000000", "隐私地址", "phone", "receiver_address"):
+        assert forbidden not in serialized
+
+    merge = _standard_event(event_id="evt-profile-two", conversation_id=conversation_id)
+    merge["message_type"] = "platform.customer.updated"
+    merge["payload"].pop("message")
+    merge["payload"]["customer"] = {"tags": ["VIP"], "phone": "13700000000"}
+    store.ingestion.ingest_standard(merge)
+
+    merged = store.get_conversation(conversation_id, **lookup)
+    assert merged is not None
+    assert merged["customer_profile"] == {
+        "buyer_nick": "顾客昵称",
+        "level": "V3",
+        "member_level": "gold",
+        "order_count": 7,
+        "total_orders": 9,
+        "tags": ["VIP"],
+    }
 
 
 def test_conversation_update_tolerates_malformed_prior_fact_state(tmp_path):

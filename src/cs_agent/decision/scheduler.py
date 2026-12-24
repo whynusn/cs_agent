@@ -138,7 +138,16 @@ class DecisionScheduler:
         customer_messages = [item for item in messages if item.get("actor_type") == "customer"]
         latest = customer_messages[-1] if customer_messages else (messages[-1] if messages else None)
         conversation_id = str(session["conversation_id"])
-        conversation = self.store.get_conversation(conversation_id) or {}
+        account_id = str(session["account_id"])
+        conversation = (
+            self.store.get_conversation(
+                conversation_id,
+                platform=str(session["platform"]),
+                shop_id=str(session["shop_id"]),
+                account_id=account_id,
+            )
+            or {}
+        )
         attachments = []
         if latest:
             for item in latest.get("attachments") or []:
@@ -153,6 +162,7 @@ class DecisionScheduler:
             tenant_id="default",
             platform=str(session["platform"]),
             shop_id=str(session["shop_id"]),
+            account_id=account_id,
             conversation_id=conversation_id,
             message=str((latest or {}).get("text") or "请根据会话上下文生成客服处理建议。"),
             order_ids=[str(item) for item in conversation.get("order_ids", [])],

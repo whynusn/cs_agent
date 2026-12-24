@@ -84,7 +84,16 @@ class IngestionService:
                 conversation_id=conversation_id,
                 collector_id=envelope.get("producer_instance"),
             )
-            conversation = self.store.get_conversation(conversation_id) if conversation_id else None
+            conversation = (
+                self.store.get_conversation(
+                    conversation_id,
+                    platform=payload.get("platform"),
+                    shop_id=payload.get("shop_id"),
+                    account_id=account_id,
+                )
+                if conversation_id
+                else None
+            )
             return PlatformEventResponse(
                 accepted=True,
                 duplicate=True,
@@ -104,7 +113,16 @@ class IngestionService:
         session_id = row.get("session_id")
         session = self.store.get_session(session_id) if session_id else None
         conversation_id = str(payload.get("conversation_id") or "")
-        conversation = self.store.get_conversation(conversation_id) if conversation_id else None
+        conversation = (
+            self.store.get_conversation(
+                conversation_id,
+                platform=payload.get("platform"),
+                shop_id=payload.get("shop_id"),
+                account_id=account_id,
+            )
+            if conversation_id
+            else None
+        )
         association_status = _association_status(conversation, account_id, conversation_id)
         log_event(
             LOGGER,
@@ -260,6 +278,12 @@ class IngestionService:
         product_ids.extend(_clean_ids(order.get("product_ids")))
         product_ids = list(dict.fromkeys(product_ids))
         fact = _normalized_fact(envelope.get("message_type"), order, logistics)
+        raw_customer = payload.get("customer") if isinstance(payload.get("customer"), dict) else {}
+        raw_profile = payload.get("customer_profile") if isinstance(payload.get("customer_profile"), dict) else {}
+        if not raw_profile and isinstance(raw_customer.get("profile"), dict):
+            raw_profile = raw_customer["profile"]
+        profile_source = {**raw_customer, **raw_profile} if raw_profile else raw_customer
+        customer_profile = _normalized_customer_profile(profile_source)
         occurred_at = parse_timestamp(envelope.get("occurred_at") or row["occurred_at"])
         resolution = self.sessions.resolve(
             platform=platform,
@@ -294,7 +318,7 @@ class IngestionService:
                         product_ids=product_ids,
                         message_text=str(message.get("text") or "") or None,
                         attachments=[Attachment.model_validate(item) for item in attachments if isinstance(item, dict)],
-                        payload={"standard_event": True, "fact": fact},
+                        payload={"standard_event": True, "fact": fact, "customer_profile": customer_profile},
                     )
                     self.store.update_conversation(ambiguous_event)
                 except Exception as exc:  # noqa: BLE001 - association evidence is best-effort
@@ -354,7 +378,7 @@ class IngestionService:
                     attachments=[
                         Attachment.model_validate(item) for item in attachments if isinstance(item, dict)
                     ],
-                    payload={"standard_event": True, "fact": fact},
+                    payload={"standard_event": True, "fact": fact, "customer_profile": customer_profile},
                 )
                 self.store.update_conversation(legacy_event)
             except Exception as exc:  # noqa: BLE001 - legacy snapshot is best-effort
@@ -400,6 +424,7 @@ class IngestionService:
                 "source": {"capture": "legacy_adapter", "confidence": 0.9, "process_pid": None},
                 "mid": source_message_id,
                 "order_ids": list(event.order_ids or []),
+                "customer_profile": _normalized_customer_profile(event.payload.get("customer_profile")),
             },
         }
         inserted, _ = self.store.save_standard_event(
@@ -411,7 +436,15 @@ class IngestionService:
         if not inserted:
             row = self.store.get_event_row(event.event_id) or {}
             session = self.store.get_session(row["session_id"]) if row.get("session_id") else None
-            conversation = self.store.get_conversation(event.conversation_id) or {}
+            conversation = (
+                self.store.get_conversation(
+                    event.conversation_id,
+                    platform=event.platform,
+                    shop_id=event.shop_id,
+                    account_id=event.operator_account,
+                )
+                or {}
+            )
             return PlatformEventResponse(
                 accepted=True,
                 duplicate=True,
@@ -427,7 +460,15 @@ class IngestionService:
             self.process_event(event.event_id)
         row = self.store.get_event_row(event.event_id) or {}
         session = self.store.get_session(row["session_id"]) if row.get("session_id") else None
-        conversation = self.store.get_conversation(event.conversation_id) or {}
+        conversation = (
+            self.store.get_conversation(
+                event.conversation_id,
+                platform=event.platform,
+                shop_id=event.shop_id,
+                account_id=event.operator_account,
+            )
+            or {}
+        )
         return PlatformEventResponse(
             accepted=True,
             duplicate=False,
@@ -513,6 +554,36 @@ def _clean_amount(value: Any) -> int | float | None:
     if isinstance(value, float) and math.isfinite(value):
         return value
     return None
+
+
+_PROFILE_TEXT_FIELDS = ("buyer_nick", "nickname", "sns_nick", "display_name", "member_level", "level")
+_PROFILE_INT_FIELDS = ("order_count", "total_orders")
+
+
+def _normalized_customer_profile(value: Any) -> dict[str, Any]:
+    """Keep only bounded, non-contact profile fields from customer updates."""
+
+    if not isinstance(value, dict):
+        return {}
+    profile: dict[str, Any] = {}
+    for key in _PROFILE_TEXT_FIELDS:
+        text = _clean_text(value.get(key))
+        if text:
+            profile[key] = text[:100]
+    for key in _PROFILE_INT_FIELDS:
+        number = value.get(key)
+        if isinstance(number, int) and not isinstance(number, bool) and 0 <= number <= 1_000_000:
+            profile[key] = number
+    tags = value.get("tags")
+    if isinstance(tags, list):
+        cleaned_tags = []
+        for item in tags[:20]:
+            text = _clean_text(item)
+            if text and text not in cleaned_tags:
+                cleaned_tags.append(text[:50])
+        if cleaned_tags:
+            profile["tags"] = cleaned_tags[:10]
+    return profile
 
 
 def _normalized_order_items(value: Any) -> list[dict[str, Any]]:

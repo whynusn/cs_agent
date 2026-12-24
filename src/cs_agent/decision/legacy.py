@@ -49,7 +49,15 @@ class DecisionService:
     ) -> DecisionResponse:
         """Build a deterministic, evidence-linked recommendation."""
 
-        conversation = self.store.get_conversation(request.conversation_id) or {}
+        conversation = (
+            self.store.get_conversation(
+                request.conversation_id,
+                platform=request.platform,
+                shop_id=request.shop_id,
+                account_id=request.account_id,
+            )
+            or {}
+        )
         order_ids = request.order_ids or conversation.get("order_ids", [])
         units = self.store.list_knowledge(status="published")
         facts = selected_facts(conversation, order_ids)

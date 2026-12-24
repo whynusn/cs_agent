@@ -316,6 +316,7 @@ class DecisionRequest(BaseModel):
     tenant_id: str = "default"
     platform: str = "manual"
     shop_id: str = "manual"
+    account_id: str | None = None
     conversation_id: str = "manual"
     message: str = Field(min_length=1)
     order_ids: list[str] = Field(default_factory=list)

@@ -96,12 +96,38 @@ def session_context(
     association_status = conversation.get("association_status")
     if not isinstance(association_status, str) or not association_status:
         association_status = "confirmed" if len(order_ids) == 1 else "ambiguous" if order_ids else "missing"
-    return {
+    context = {
         "order_ids": list(dict.fromkeys(order_ids)),
         "product_ids": list(dict.fromkeys(product_ids)),
         "association_status": association_status,
         "facts": selected_facts(conversation, order_ids),
     }
+    profile = _safe_customer_profile(conversation.get("customer_profile"))
+    if profile:
+        context["customer_profile"] = profile
+    return context
+
+
+def _safe_customer_profile(value: Any) -> dict[str, Any]:
+    """Whitelist profile fields before they reach the model."""
+
+    if not isinstance(value, dict):
+        return {}
+    profile: dict[str, Any] = {}
+    for key in ("buyer_nick", "nickname", "sns_nick", "display_name", "member_level", "level"):
+        item = value.get(key)
+        if isinstance(item, str) and item.strip():
+            profile[key] = item.strip()[:100]
+    for key in ("order_count", "total_orders"):
+        item = value.get(key)
+        if isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= 1_000_000:
+            profile[key] = item
+    tags = value.get("tags")
+    if isinstance(tags, list):
+        cleaned = [str(item).strip()[:50] for item in tags if isinstance(item, str) and item.strip()]
+        if cleaned:
+            profile["tags"] = cleaned[:10]
+    return profile
 
 
 def knowledge_evidence(units: list[KnowledgeUnit]) -> list[dict[str, Any]]:

@@ -134,9 +134,13 @@ class SQLiteStore:
                 );
 
                 CREATE TABLE IF NOT EXISTS conversations (
-                    conversation_id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL DEFAULT '',
+                    shop_id TEXT NOT NULL DEFAULT '',
+                    account_id TEXT NOT NULL DEFAULT '',
+                    conversation_id TEXT NOT NULL,
                     revision INTEGER NOT NULL,
-                    payload TEXT NOT NULL
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (platform, shop_id, account_id, conversation_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS collectors (
@@ -293,6 +297,7 @@ class SQLiteStore:
                 """
             )
             self._migrate_platform_events()
+            self._migrate_conversations()
             self._migrate_knowledge_units()
             self._backfill_knowledge_keys()
 
@@ -328,6 +333,54 @@ class SQLiteStore:
         self._connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_platform_events_status ON platform_events (status)"
         )
+
+    def _migrate_conversations(self) -> None:
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(conversations)").fetchall()}
+        if {"platform", "shop_id", "account_id"} <= columns:
+            return
+        rows = self._connection.execute(
+            "SELECT conversation_id, revision, payload FROM conversations"
+        ).fetchall()
+        self._connection.execute("ALTER TABLE conversations RENAME TO conversations_legacy")
+        self._connection.execute(
+            """
+            CREATE TABLE conversations (
+                platform TEXT NOT NULL DEFAULT '',
+                shop_id TEXT NOT NULL DEFAULT '',
+                account_id TEXT NOT NULL DEFAULT '',
+                conversation_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (platform, shop_id, account_id, conversation_id)
+            )
+            """
+        )
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            platform = str(payload.get("platform") or "")
+            shop_id = str(payload.get("shop_id") or "")
+            account_id = str(payload.get("operator_account") or "")
+            self._connection.execute(
+                """
+                INSERT OR REPLACE INTO conversations
+                    (platform, shop_id, account_id, conversation_id, revision, payload)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    platform,
+                    shop_id,
+                    account_id,
+                    str(row["conversation_id"] or ""),
+                    int(row["revision"] or 0),
+                    json.dumps(payload, ensure_ascii=False),
+                ),
+            )
+        self._connection.execute("DROP TABLE conversations_legacy")
 
     def _migrate_knowledge_units(self) -> None:
         columns = {row[1] for row in self._connection.execute("PRAGMA table_info(knowledge_units)").fetchall()}
@@ -1460,10 +1513,26 @@ class SQLiteStore:
         """Update legacy conversation state and return revision and association status."""
 
         with self._lock:
+            platform = event.platform or ""
+            shop_id = event.shop_id or ""
+            account_id = event.operator_account or ""
             row = self._connection.execute(
-                "SELECT revision, payload FROM conversations WHERE conversation_id = ?",
-                (event.conversation_id,),
+                """
+                SELECT revision, payload FROM conversations
+                WHERE platform = ? AND shop_id = ? AND account_id = ? AND conversation_id = ?
+                """,
+                (platform, shop_id, account_id, event.conversation_id),
             ).fetchone()
+            legacy_row = None
+            if row is None:
+                legacy_row = self._connection.execute(
+                    """
+                    SELECT revision, payload FROM conversations
+                    WHERE platform = '' AND shop_id = '' AND account_id = '' AND conversation_id = ?
+                    """,
+                    (event.conversation_id,),
+                ).fetchone()
+                row = legacy_row
             previous = json.loads(row["payload"]) if row else {}
             revision = int(row["revision"]) + 1 if row else 1
             order_ids = _merge_ids(previous.get("order_ids"), event.order_ids)
@@ -1510,6 +1579,11 @@ class SQLiteStore:
                 if is_message_event
                 else previous.get("last_message", "")
             )
+            previous_profile = previous.get("customer_profile")
+            incoming_profile = event.payload.get("customer_profile") if isinstance(event.payload, dict) else None
+            customer_profile = dict(previous_profile) if isinstance(previous_profile, dict) else {}
+            if isinstance(incoming_profile, dict):
+                customer_profile.update(incoming_profile)
             state = {
                 **previous,
                 "conversation_id": event.conversation_id,
@@ -1518,7 +1592,7 @@ class SQLiteStore:
                 "collector_id": event.collector_id or previous.get("collector_id"),
                 "operator_account": event.operator_account or previous.get("operator_account"),
                 "buyer_id": event.buyer_id or previous.get("buyer_id"),
-                "customer_profile": event.payload.get("customer_profile") or previous.get("customer_profile", {}),
+                "customer_profile": customer_profile,
                 "order_ids": order_ids,
                 "order_item_ids": order_item_ids,
                 "product_ids": product_ids,
@@ -1532,16 +1606,76 @@ class SQLiteStore:
                 "updated_at": _utc_now().isoformat(),
             }
             with self._connection:
+                if legacy_row is not None:
+                    self._connection.execute(
+                        """
+                        DELETE FROM conversations
+                        WHERE platform = '' AND shop_id = '' AND account_id = '' AND conversation_id = ?
+                        """,
+                        (event.conversation_id,),
+                    )
                 self._connection.execute(
-                    "INSERT OR REPLACE INTO conversations (conversation_id, revision, payload) VALUES (?, ?, ?)",
-                    (event.conversation_id, revision, json.dumps(state, ensure_ascii=False)),
+                    """
+                    INSERT OR REPLACE INTO conversations
+                        (platform, shop_id, account_id, conversation_id, revision, payload)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        platform,
+                        shop_id,
+                        account_id,
+                        event.conversation_id,
+                        revision,
+                        json.dumps(state, ensure_ascii=False),
+                    ),
                 )
         return revision, association_status
 
-    def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+    def get_conversation(
+        self,
+        conversation_id: str,
+        *,
+        platform: str | None = None,
+        shop_id: str | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
+            if platform and shop_id:
+                if account_id is not None:
+                    row = self._connection.execute(
+                        """
+                        SELECT payload FROM conversations
+                        WHERE platform = ? AND shop_id = ? AND account_id = ? AND conversation_id = ?
+                        """,
+                        (platform, shop_id, account_id, conversation_id),
+                    ).fetchone()
+                    if row:
+                        return json.loads(row["payload"])
+                rows = self._connection.execute(
+                    """
+                    SELECT payload FROM conversations
+                    WHERE platform = ? AND shop_id = ? AND conversation_id = ?
+                    ORDER BY revision DESC LIMIT 2
+                    """,
+                    (platform, shop_id, conversation_id),
+                ).fetchall()
+                if len(rows) == 1:
+                    return json.loads(rows[0]["payload"])
+                legacy = self._connection.execute(
+                    """
+                    SELECT payload FROM conversations
+                    WHERE platform = '' AND shop_id = '' AND account_id = '' AND conversation_id = ?
+                    """,
+                    (conversation_id,),
+                ).fetchone()
+                return json.loads(legacy["payload"]) if legacy else None
             row = self._connection.execute(
-                "SELECT payload FROM conversations WHERE conversation_id = ?", (conversation_id,)
+                """
+                SELECT payload FROM conversations
+                WHERE conversation_id = ?
+                ORDER BY revision DESC LIMIT 1
+                """,
+                (conversation_id,),
             ).fetchone()
         return json.loads(row["payload"]) if row else None
 
