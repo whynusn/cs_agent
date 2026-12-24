@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "ci/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  python:
+    name: Python pytest + ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Run pytest
+        run: uv run --frozen pytest -q
+
+      - name: Run ruff
+        # ruff is not in [dependency-groups].dev; install it on the fly via uvx.
+        run: uvx ruff check src tests
+
+  console:
+    name: Console build (tsc + vite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: console/pnpm-lock.yaml
+
+      - name: Install console dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build console
+        run: pnpm build
+
+  native-check:
+    name: Rust fmt / clippy / tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+
+      - name: Check cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Keep tests on debug profile: [profile.release] sets panic = "abort", which
+      # cannot run cargo's default unwind test harness.
+      - name: Run cargo tests
+        run: cargo test --workspace
+
+  native-windows:
+    name: Windows MSVC tests + release package
+    needs: [python, console, native-check]
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+
+      - name: Run Windows cargo tests (covers #[cfg(windows)] paths)
+        run: cargo test --workspace
+
+      - name: Build release executables (MSVC)
+        run: cargo build --release --target x86_64-pc-windows-msvc -p csagent-proto -p csagent-agent -p csagent-collector
+
+      - name: Package Windows distribution zip
+        shell: pwsh
+        run: ./native/scripts/package-windows.ps1
+
+      - name: Upload Windows package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: csagent-native-win-x64
+          path: native/dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Attach Windows zip to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [native-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: csagent-native-win-x64
+          path: dist
+
+      - name: Publish GitHub Release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
