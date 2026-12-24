@@ -408,7 +408,7 @@ unsafe fn create_components(app: &mut App, hwnd: HWND) {
 
 unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
     let mut changed = false;
-    let (customer, draft, status) = {
+    let (customer, draft, status, confirmations, detail, has_versions) = {
         let mut state = app.state.lock().expect("overlay mutex poisoned");
         if let Some(expiry) = state.notice_until {
             if std::time::Instant::now() >= expiry {
@@ -628,7 +628,7 @@ unsafe fn draw_confirmation_panel(hdc: HDC, app: &App) {
             draw_text(
                 hdc,
                 &format!("• {item}"),
-                rect(26, 204 + index * 18, 368, 18),
+                rect(26, 204 + index as i32 * 18, 368, 18),
                 app.label_font,
                 palette::SUGGESTION_TEXT,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
