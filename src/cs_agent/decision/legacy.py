@@ -59,7 +59,7 @@ class DecisionService:
             or {}
         )
         order_ids = request.order_ids or conversation.get("order_ids", [])
-        units = self.store.list_knowledge(status="published")
+        units = self.store.list_knowledge(tenant_id=request.tenant_id, status="published")
         facts = selected_facts(conversation, order_ids)
         candidates = retrieve(retrieval_query(request.message, request.history, facts), units, limit=5)
         if on_stage:
@@ -162,8 +162,8 @@ class DecisionService:
         if on_partial:
             await on_partial(
                 {
-                    "recommended_action": _recommended_action(request, best, order_ids),
-                    "action_steps": _action_steps(request, best, order_ids),
+                    "recommended_action": _recommended_action(request, best, order_ids, facts),
+                    "action_steps": _action_steps(request, best, order_ids, facts),
                     "internal_checks": missing_facts,
                 }
             )
@@ -250,8 +250,8 @@ class DecisionService:
         if not candidates:
             return DecisionResponse(
                 decision="ask", reply_draft=reply_draft, reply_drafts=reply_drafts,
-                recommended_action=_recommended_action(request, None, order_ids),
-                action_steps=_action_steps(request, None, order_ids),
+                recommended_action=_recommended_action(request, None, order_ids, facts),
+                action_steps=_action_steps(request, None, order_ids, facts),
                 reply_cautions=_reply_cautions([], order_ids, has_attachment, _topic(request.message, None), reply_draft),
                 evidence_ids=[], missing_facts=missing_facts,
                 risk_flags=["no_evidence"], operator_signals=signals,
@@ -266,8 +266,8 @@ class DecisionService:
         return DecisionResponse(
             decision="present" if reply_draft and not missing_facts else "ask",
             reply_draft=reply_draft, reply_drafts=reply_drafts,
-            recommended_action=_recommended_action(request, best, order_ids),
-            action_steps=_action_steps(request, best, order_ids),
+            recommended_action=_recommended_action(request, best, order_ids, facts),
+            action_steps=_action_steps(request, best, order_ids, facts),
             reply_cautions=reply_cautions,
             evidence_ids=[unit.knowledge_id for unit in candidates],
             missing_facts=missing_facts,

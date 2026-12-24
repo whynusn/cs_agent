@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from cs_agent.schemas import DecisionRequest, KnowledgeUnit
 
@@ -114,7 +115,19 @@ def _topic(text: str, unit: KnowledgeUnit | None) -> str:
     return "售后问题"
 
 
-def _recommended_action(request: DecisionRequest, best: KnowledgeUnit | None, order_ids: list[str]) -> str:
+def _find_fact(facts: list[dict[str, Any]] | None, kind: str) -> dict[str, Any] | None:
+    for fact in facts or []:
+        if isinstance(fact, dict) and fact.get("kind") == kind:
+            return fact
+    return None
+
+
+def _recommended_action(
+    request: DecisionRequest,
+    best: KnowledgeUnit | None,
+    order_ids: list[str],
+    facts: list[dict[str, Any]] | None = None,
+) -> str:
     """Return a very short operator action hint; details remain in action steps."""
 
     if len(order_ids) != 1:
@@ -125,6 +138,9 @@ def _recommended_action(request: DecisionRequest, best: KnowledgeUnit | None, or
     if topic == "配件缺失":
         return "核对配件"
     if topic == "物流时效":
+        logistics = _find_fact(facts, "logistics")
+        if logistics and any(logistics.get(key) for key in ("status", "company", "nodes")):
+            return "同步物流"
         return "查询物流"
     if topic == "商品破损":
         return "确认破损"
@@ -135,12 +151,32 @@ def _recommended_action(request: DecisionRequest, best: KnowledgeUnit | None, or
     return "补充信息"
 
 
-def _action_steps(request: DecisionRequest, best: KnowledgeUnit | None, order_ids: list[str]) -> list[str]:
+def _action_steps(
+    request: DecisionRequest,
+    best: KnowledgeUnit | None,
+    order_ids: list[str],
+    facts: list[dict[str, Any]] | None = None,
+) -> list[str]:
     steps: list[str] = []
     if len(order_ids) != 1:
         steps.append("检查系统是否已关联当前消息对应的唯一订单。")
     if request.attachment_ids:
         steps.append("查看客户图片或附件，确认问题类型和严重程度。")
+    order_fact = _find_fact(facts, "order")
+    if order_fact:
+        details: list[str] = []
+        status = str(order_fact.get("status") or "").strip()
+        if status:
+            details.append(f"状态 {status}")
+        titles = [
+            str(item.get("title") or "").strip()
+            for item in order_fact.get("items") or []
+            if isinstance(item, dict) and str(item.get("title") or "").strip()
+        ]
+        if titles:
+            details.append(f"商品 {titles[0]}")
+        if details:
+            steps.append("当前订单事实：" + "，".join(details) + "，请据此核实。")
     topic = _topic(request.message, best)
     if any(token in request.message for token in ("图片", "照片")):
         if not request.attachment_ids:
@@ -148,7 +184,15 @@ def _action_steps(request: DecisionRequest, best: KnowledgeUnit | None, order_id
     elif topic == "配件缺失":
         steps.append("核对缺少的配件名称和数量，确认后发起补发。")
     elif topic == "物流时效":
-        steps.append("查询真实物流节点，只引用平台或物流返回的信息。")
+        logistics = _find_fact(facts, "logistics")
+        if logistics and any(logistics.get(key) for key in ("status", "company", "nodes")):
+            company = str(logistics.get("company") or "").strip() or "物流"
+            status = str(logistics.get("status") or "").strip() or "状态未知"
+            nodes = logistics.get("nodes") if isinstance(logistics.get("nodes"), list) else []
+            node_hint = f"{len(nodes)} 条节点" if nodes else "暂无节点"
+            steps.append(f"已获取物流事实（{company}，{status}，{node_hint}），只引用真实返回信息。")
+        else:
+            steps.append("查询真实物流节点，只引用平台或物流返回的信息。")
     elif topic == "商品破损":
         steps.append("区分轻微外观问题和结构性损坏，再选择对应规则。")
     elif best:

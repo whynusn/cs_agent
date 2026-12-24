@@ -68,6 +68,7 @@ class AgentState(TypedDict, total=False):
     candidates: list[KnowledgeUnit]
     conversation: dict[str, Any]
     order_ids: list[str]
+    facts: list[dict[str, Any]]
     signals: list[OperatorSignal]
     missing_facts: list[str]
     risk_flags: set[str]
@@ -212,6 +213,7 @@ class LangGraphDecisionService:
             or {}
         )
         order_ids = request.order_ids or conversation.get("order_ids", [])
+        facts = selected_facts(conversation, order_ids)
         signals: list[OperatorSignal] = []
         missing_facts: list[str] = []
 
@@ -252,14 +254,17 @@ class LangGraphDecisionService:
         return {
             "conversation": conversation,
             "order_ids": order_ids,
+            "facts": facts,
             "signals": signals,
             "missing_facts": missing_facts,
         }
 
     async def _retrieve_knowledge(self, state: AgentState) -> dict[str, Any]:
         request = state["request"]
-        units = self.store.list_knowledge(status="published")
-        facts = selected_facts(state.get("conversation", {}), state.get("order_ids", []))
+        units = self.store.list_knowledge(tenant_id=request.tenant_id, status="published")
+        facts = state.get("facts")
+        if facts is None:
+            facts = selected_facts(state.get("conversation", {}), state.get("order_ids", []))
         query = retrieval_query(request.message, request.history, facts)
         candidates = retrieve(query, units, limit=5)
         await self._stage(state, f"已筛选 {len(candidates)} 条相关知识")
@@ -406,8 +411,12 @@ class LangGraphDecisionService:
         order_ids = state.get("order_ids", [])
         missing_facts = state.get("missing_facts", [])
         partial = {
-            "recommended_action": _recommended_action(request, best, order_ids),
-            "action_steps": _action_steps(request, best, order_ids),
+            "recommended_action": _recommended_action(
+                request, best, order_ids, state.get("facts")
+            ),
+            "action_steps": _action_steps(
+                request, best, order_ids, state.get("facts")
+            ),
             "internal_checks": missing_facts,
         }
         callback = state.get("on_partial")
@@ -566,8 +575,10 @@ class LangGraphDecisionService:
                 decision="ask",
                 reply_draft=reply_draft,
                 reply_drafts=reply_drafts,
-                recommended_action=_recommended_action(request, None, order_ids),
-                action_steps=_action_steps(request, None, order_ids),
+                recommended_action=_recommended_action(
+                    request, None, order_ids, state.get("facts")
+                ),
+                action_steps=_action_steps(request, None, order_ids, state.get("facts")),
                 reply_cautions=_reply_cautions([], order_ids, has_attachment, topic, reply_draft),
                 evidence_ids=[],
                 missing_facts=state.get("missing_facts", []),
@@ -593,8 +604,10 @@ class LangGraphDecisionService:
             decision="present" if reply_draft and not state.get("missing_facts") else "ask",
             reply_draft=reply_draft,
             reply_drafts=reply_drafts,
-            recommended_action=_recommended_action(request, best, order_ids),
-            action_steps=_action_steps(request, best, order_ids),
+            recommended_action=_recommended_action(
+                request, best, order_ids, state.get("facts")
+            ),
+            action_steps=_action_steps(request, best, order_ids, state.get("facts")),
             reply_cautions=reply_cautions,
             evidence_ids=[unit.knowledge_id for unit in candidates],
             missing_facts=state.get("missing_facts", []),

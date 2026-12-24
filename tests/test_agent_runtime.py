@@ -237,6 +237,89 @@ def test_context_projection_bounds_fact_fields_and_drops_unknown_keys():
     assert facts[0]["items"][0]["title"].endswith("…")
 
 
+def test_retrieval_uses_request_tenant(tmp_path):
+    store = SQLiteStore(tmp_path / "tenant-retrieval.sqlite3")
+    marker = f"租户知识-{uuid4().hex}"
+    other = _knowledge(marker)
+    other.tenant_id = "other-tenant"
+    store.add_knowledge(other)
+    request = DecisionRequest(
+        tenant_id="default",
+        platform="manual",
+        shop_id="shop-test",
+        conversation_id=f"conv-{uuid4().hex}",
+        message=marker,
+        order_ids=["order-1"],
+    )
+    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    assert other.knowledge_id not in result.evidence_ids
+
+    other_request = request.model_copy(update={"tenant_id": "other-tenant"})
+    other_result = asyncio.run(LangGraphDecisionService(store).decide(other_request))
+    assert other.knowledge_id in other_result.evidence_ids
+
+
+def test_action_hints_use_order_and_logistics_facts(tmp_path):
+    store = SQLiteStore(tmp_path / "fact-actions.sqlite3")
+    conversation_id = f"conv-{uuid4().hex}"
+    payload = {
+        "conversation_id": conversation_id,
+        "platform": "manual",
+        "shop_id": "shop-test",
+        "association_status": "confirmed",
+        "order_ids": ["order-1"],
+        "product_ids": ["sku-1"],
+        "facts_by_order": {
+            "order-1": {
+                "order": {
+                    "kind": "order",
+                    "order_id": "order-1",
+                    "status": "PAID",
+                    "items": [{"product_id": "sku-1", "title": "实木床"}],
+                },
+                "logistics": {
+                    "kind": "logistics",
+                    "order_id": "order-1",
+                    "company": "测试快递",
+                    "status": "SHIPPED",
+                    "mail_no": "",
+                    "nodes": [{"time": "2026-12-24 10:00", "description": "已揽收"}],
+                },
+            }
+        },
+    }
+    store.connection.execute(
+        """
+        INSERT INTO conversations
+            (platform, shop_id, account_id, conversation_id, revision, payload)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "manual",
+            "shop-test",
+            "",
+            conversation_id,
+            1,
+            json.dumps(payload, ensure_ascii=False),
+        ),
+    )
+    store.connection.commit()
+    request = DecisionRequest(
+        platform="manual",
+        shop_id="shop-test",
+        conversation_id=conversation_id,
+        message="物流到哪了",
+        order_ids=["order-1"],
+    )
+    for service in (LangGraphDecisionService(store), DecisionService(store)):
+        result = asyncio.run(service.decide(request))
+        assert result.recommended_action == "同步物流"
+        steps = "\n".join(result.action_steps)
+        assert "当前订单事实" in steps and "PAID" in steps
+        assert "已获取物流事实" in steps and "测试快递" in steps
+        assert "SHIPPED" in steps and "1 条节点" in steps
+
+
 def test_decision_prompt_trims_context_to_budget_but_keeps_core_facts(monkeypatch):
     monkeypatch.setenv("CS_AGENT_CONTEXT_MAX_CHARS", "1800")
     history = [
