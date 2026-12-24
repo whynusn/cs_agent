@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cs_agent.core.logging import log_event
-from cs_agent.decision.context import resolve_relevant_order_ids
+from cs_agent.decision.context import raw_history_max_chars, resolve_relevant_order_ids
 from cs_agent.decision.drafting import _MAX_ATTACHMENT_IMAGES
 from cs_agent.decision.graph import DecisionRuntime, create_decision_service
 from cs_agent.decision.summary import get_history_summary, maybe_update_history_summary
@@ -180,7 +180,9 @@ class DecisionScheduler:
         ]
         if existing:
             return existing[0]
-        messages = self.store.list_session_messages(session_id)
+        messages = self.store.list_session_messages_for_context(
+            session_id, max_chars=raw_history_max_chars()
+        )
         customer_messages = [item for item in messages if item.get("actor_type") == "customer"]
         latest = customer_messages[-1] if customer_messages else (messages[-1] if messages else None)
         conversation_id = str(session["conversation_id"])
@@ -238,6 +240,7 @@ class DecisionScheduler:
             reply_count=1,
             context_revision=revision,
             history_summary=get_history_summary(self.store, session_id),
+            trace_id=str((latest or {}).get("trace_id") or "") or None,
             history=[
                 DecisionHistoryItem(
                     message_id=str(item.get("source_message_id") or "") or None,
@@ -247,7 +250,7 @@ class DecisionScheduler:
                     text=str(item.get("text") or ""),
                     attachment_count=len(item.get("attachments") or []),
                 )
-                for item in prior_messages[-12:]
+                for item in prior_messages
             ],
         )
         try:
@@ -265,11 +268,13 @@ class DecisionScheduler:
             return None
         payload = result.model_dump()
         payload["context_revision"] = revision
+        payload["trace_id"] = request.trace_id
         saved = self.store.save_decision(
             session_id=session_id,
             input_revision=revision,
             policy_version=self.policy_version,
             result=payload,
+            trace_id=request.trace_id,
         )
         self._schedule_summary_update(session_id)
         if saved is None or self.hub is None:

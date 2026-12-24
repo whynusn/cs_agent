@@ -1,4 +1,4 @@
-"""Rolling history summary generation, caching, and prompt injection."""
+"""Overflow-only history summary generation, caching, and prompt injection."""
 
 from __future__ import annotations
 
@@ -69,6 +69,21 @@ def _event(conversation_id: str, text: str, sequence: int) -> dict:
     }
 
 
+def _session_id(store: SQLiteStore, conversation_id: str) -> str:
+    return store.get_session_by_identity(
+        "qianniu", "shop-summary", "agent-summary", conversation_id
+    )["session_id"]
+
+
+async def _wait_for_summary(store: SQLiteStore, session_id: str) -> str | None:
+    for _ in range(80):
+        cached = get_history_summary(store, session_id)
+        if cached:
+            return cached
+        await asyncio.sleep(0.01)
+    return None
+
+
 def test_decision_prompt_injects_history_summary_and_fit_protects_it():
     summary = "客户诉求：想要退货；商品与规格：M码蓝色；已承诺金额或方案：无；时效与节点：明天发货；未决问题：是否退货"
     _, user = decision_prompt(
@@ -86,13 +101,40 @@ def test_decision_prompt_injects_history_summary_and_fit_protects_it():
     assert len(trimmed["近期对话"]) < original_history_len
 
 
-def test_scheduler_builds_and_caches_rolling_summary_in_background(tmp_path, monkeypatch):
-    monkeypatch.setenv("CS_AGENT_SUMMARY_TRIGGER_MESSAGES", "16")
+def test_default_raw_window_keeps_original_messages_without_compression(tmp_path, monkeypatch):
+    monkeypatch.delenv("CS_AGENT_RAW_HISTORY_MAX_CHARS", raising=False)
+    monkeypatch.delenv("CS_AGENT_SUMMARY_TRIGGER_CHARS", raising=False)
+    store = SQLiteStore(tmp_path / "raw-window.sqlite3")
+    conversation_id = f"conv-raw-{uuid4().hex}"
+    text = "我想问蓝色M码什么时候发货，" + "尺码偏小吗？" * 40
+    for index in range(120):
+        store.ingestion.ingest_standard(_event(conversation_id, text, index))
+    session_id = _session_id(store, conversation_id)
+
+    async def scenario() -> None:
+        service = _CapturingDecisionService()
+        scheduler = DecisionScheduler(
+            store, decision_service=service, quiet_window_ms=10, max_wait_ms=100
+        )
+        await scheduler.run_now(session_id)
+        assert len(service.requests[0].history) == 119  # all prior turns, no 12-item cap
+        assert service.requests[0].history_summary is None
+        assert await _wait_for_summary(store, session_id) is None
+
+    asyncio.run(scenario())
+
+
+def test_scheduler_summarizes_only_overflow_with_event_id_watermark(tmp_path, monkeypatch):
+    monkeypatch.setenv("CS_AGENT_RAW_HISTORY_MAX_CHARS", "800")
+    monkeypatch.setenv("CS_AGENT_SUMMARY_TRIGGER_CHARS", "800")
     store = SQLiteStore(tmp_path / "summary.sqlite3")
     conversation_id = f"conv-summary-{uuid4().hex}"
-    for index in range(20):
-        store.ingestion.ingest_standard(_event(conversation_id, f"第{index}条：我想问蓝色M码什么时候发货", index))
-    session_id = store.get_session_by_identity("qianniu", "shop-summary", "agent-summary", conversation_id)["session_id"]
+    for index in range(120):  # >100 messages to prove no 100-row watermark cap
+        store.ingestion.ingest_standard(
+            _event(conversation_id, f"第{index}条：蓝色M码什么时候发货？", index)
+        )
+    session_id = _session_id(store, conversation_id)
+    all_messages = store.list_session_messages(session_id)
     assert get_history_summary(store, session_id) is None
 
     async def scenario() -> None:
@@ -101,22 +143,43 @@ def test_scheduler_builds_and_caches_rolling_summary_in_background(tmp_path, mon
             store, decision_service=service, quiet_window_ms=10, max_wait_ms=100
         )
         await scheduler.run_now(session_id)
-        for _ in range(50):
-            if get_history_summary(store, session_id):
-                break
-            await asyncio.sleep(0.01)
+        cached = await _wait_for_summary(store, session_id)
         assert len(service.requests) == 1
         assert service.requests[0].history_summary is None  # cached summary was not ready yet
-        cached = get_history_summary(store, session_id)
         assert cached and "客户诉求" in cached
         entry = store.merge_session_payload(session_id, {})["history_summary"]
-        assert entry["summarized_count"] == 20
-        assert entry["summarized_event_id"] == store.list_session_messages(session_id)[-1]["event_id"]
+        assert 0 < entry["summarized_count"] < 120
+        watermark = entry["summarized_event_id"]
+        assert watermark in {item["event_id"] for item in all_messages[:-1]}
+        assert watermark != all_messages[-1]["event_id"]
+
+        # Re-running without new overflow must be idempotent and keep the watermark.
+        assert await maybe_update_history_summary(store, session_id) == cached
+        assert store.merge_session_payload(session_id, {})["history_summary"] == entry
+
         store.bump_session_revision(session_id)
         await scheduler.run_now(session_id)
         assert service.requests[1].history_summary == cached
 
     asyncio.run(scenario())
+
+
+def test_summary_appends_incrementally_when_more_history_overflows(tmp_path, monkeypatch):
+    monkeypatch.setenv("CS_AGENT_RAW_HISTORY_MAX_CHARS", "300")
+    monkeypatch.setenv("CS_AGENT_SUMMARY_TRIGGER_CHARS", "300")
+    store = SQLiteStore(tmp_path / "summary-incremental.sqlite3")
+    conversation_id = f"conv-inc-{uuid4().hex}"
+    for index in range(20):
+        store.ingestion.ingest_standard(_event(conversation_id, f"早期第{index}条：蓝色M码什么时候发货", index))
+    session_id = _session_id(store, conversation_id)
+    first = asyncio.run(maybe_update_history_summary(store, session_id))
+    assert first and "[新增]" not in first
+
+    for index in range(20, 40):
+        store.ingestion.ingest_standard(_event(conversation_id, f"近期第{index}条：红色L码能换货吗", index))
+    second = asyncio.run(maybe_update_history_summary(store, session_id))
+    assert second and "[新增]" in second
+    assert get_history_summary(store, session_id) == second
 
 
 def test_summary_falls_back_deterministically_when_llm_fails(tmp_path, monkeypatch):
@@ -129,7 +192,7 @@ def test_summary_falls_back_deterministically_when_llm_fails(tmp_path, monkeypat
     store.ingestion.ingest_standard(_event(conversation_id, "我买的是蓝色M码，什么时候发货？", 1))
     store.ingestion.ingest_standard(_event(conversation_id, "今天安排发货，可以给您补偿5元", 2))
     store.ingestion.ingest_standard(_event(conversation_id, "那能明天到吗？", 3))
-    session_id = store.get_session_by_identity("qianniu", "shop-summary", "agent-summary", conversation_id)["session_id"]
+    session_id = _session_id(store, conversation_id)
 
     text = asyncio.run(maybe_update_history_summary(store, session_id, force=True))
     assert text and "客户诉求：" in text

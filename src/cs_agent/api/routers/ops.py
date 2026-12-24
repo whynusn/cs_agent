@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, Query, Request
 
 from cs_agent.api.deps import authenticate_collector, get_store
+from cs_agent.ingestion.reconciliation import reconcile_event_continuity
 from cs_agent.ingestion.service import IngestionService
 from cs_agent.schemas import CollectorHeartbeat
 from cs_agent.storage.sqlite import SQLiteStore
@@ -83,6 +84,17 @@ async def list_collectors() -> dict[str, object]:
 
     items = sorted(runtime.collector_heartbeats.values(), key=lambda item: item.get("received_at", ""))
     return {"items": items, "total": len(items)}
+
+
+@router.get("/v1/platform/reconciliation")
+async def event_continuity_reconciliation(
+    producer_instance: str | None = Query(default=None),
+    limit: int = Query(default=5000, ge=1, le=50000),
+    store: SQLiteStore = Depends(get_store),
+) -> dict[str, object]:
+    """Report per-collector sequence gaps so lost captures are visible."""
+
+    return reconcile_event_continuity(store, producer_instance=producer_instance, limit=limit)
 
 
 @router.get("/v1/debug/overlay-hub")

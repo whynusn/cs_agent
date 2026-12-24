@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ipaddress
+import json
 import mimetypes
 import os
 import re
@@ -156,6 +157,57 @@ def _attachment_host_allowed(host: str) -> bool:
     return any(lowered == item or lowered.endswith(f".{item}") for item in configured)
 
 
+def _attachment_auth_headers() -> dict[str, str]:
+    """Parse optional auth headers for signed/private Qianniu CDN URLs.
+
+    Configure ``CS_AGENT_ATTACHMENT_AUTH_HEADERS`` as a JSON object or as
+    ``Header=Value;Header2=Value2``. Restrict hosts with
+    ``CS_AGENT_ATTACHMENT_HOSTS`` so credentials are never sent elsewhere.
+    """
+
+    raw = os.getenv("CS_AGENT_ATTACHMENT_AUTH_HEADERS", "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            str(key).strip(): str(value).strip()
+            for key, value in parsed.items()
+            if str(key).strip() and str(value).strip()
+        }
+    headers: dict[str, str] = {}
+    for part in raw.split(";"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+            if key.strip() and value.strip():
+                headers[key.strip()] = value.strip()
+    return headers
+
+
+def _attachment_allowed_ports() -> set[int]:
+    raw = os.getenv("CS_AGENT_ATTACHMENT_ALLOWED_PORTS", "80,443")
+    ports = {80, 443}
+    for item in raw.split(","):
+        try:
+            port = int(item.strip())
+        except ValueError:
+            continue
+        if 1 <= port <= 65535:
+            ports.add(port)
+    return ports
+
+
+def _attachment_private_hosts_allowed() -> bool:
+    return os.getenv("CS_AGENT_ATTACHMENT_ALLOW_PRIVATE_HOSTS", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
 async def _safe_remote_attachment_url(uri: str) -> str | None:
     """Reject non-public, credentialed or non-http(s) remote attachment URLs."""
 
@@ -170,10 +222,12 @@ async def _safe_remote_attachment_url(uri: str) -> str | None:
         or parsed.password is not None
     ):
         return None
-    if parsed.port is not None and parsed.port not in {80, 443}:
+    if parsed.port is not None and parsed.port not in _attachment_allowed_ports():
         return None
     if not _attachment_host_allowed(parsed.hostname):
         return None
+    if _attachment_private_hosts_allowed():
+        return uri
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         loop = asyncio.get_running_loop()
@@ -194,15 +248,14 @@ async def _safe_remote_attachment_url(uri: str) -> str | None:
 
 async def _fetch_remote_image(uri: str) -> tuple[bytes, str] | None:
     current = uri
+    headers = {"User-Agent": "cs-agent/1.0", **_attachment_auth_headers()}
     async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
         for _ in range(3):
             safe = await _safe_remote_attachment_url(current)
             if safe is None:
                 return None
             try:
-                async with client.stream(
-                    "GET", safe, headers={"User-Agent": "cs-agent/1.0"}
-                ) as response:
+                async with client.stream("GET", safe, headers=headers) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get("location")
                         if not location:

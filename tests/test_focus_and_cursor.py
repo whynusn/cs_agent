@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from cs_agent.decision.scheduler import DecisionScheduler
 from cs_agent.main import app, runtime
+from cs_agent.overlay.focus import resolve_focus_key
 from cs_agent.schemas import DecisionResponse
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -117,6 +118,103 @@ def test_focus_history_upload_updates_scheduler_focus():
     assert response.json()["accepted"] == 1
     assert runtime.decision_scheduler._focused_session_key == focus_key
     runtime.decision_scheduler._focused_session_key = None
+
+
+def test_resolve_focus_key_handles_native_states_and_clear():
+    assert resolve_focus_key([
+        {"state": "focus_gained", "session_key": "v1/a"},
+        {"state": "session_switch", "session_key": "v1/b"},
+    ]) == ("v1/b", True)
+    assert resolve_focus_key([
+        {"state": "session_switch", "session_key": "v1/b"},
+        {"state": "focus_cleared", "session_key": None},
+    ]) == (None, True)
+    assert resolve_focus_key([
+        {"state": "focus_cleared", "session_key": None},
+        {"state": "focus_refresh", "session_key": "v1/c"},
+    ]) == ("v1/c", True)
+    assert resolve_focus_key([{"state": "heartbeat", "session_key": "v1/x"}]) == (None, False)
+
+
+def test_focus_history_upload_accepts_native_states():
+    focus_key = f"v1/qianniu/native-{uuid4().hex}"
+    client = TestClient(app)
+    response = client.post(
+        "/v1/agent/focus-history",
+        json={
+            "batch_id": "fh-native",
+            "entries": [
+                {
+                    "occurred_at": datetime.now(UTC).isoformat(),
+                    "session_key": focus_key,
+                    "state": "session_switch",
+                    "detail": "source=native-log trigger=file-event",
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["focus_session_key"] == focus_key
+    assert runtime.decision_scheduler._focused_session_key == focus_key
+    assert runtime.overlay_hub.focused_session_key == focus_key
+
+    cleared = client.post(
+        "/v1/agent/focus-history",
+        json={
+            "batch_id": "fh-clear",
+            "entries": [
+                {
+                    "occurred_at": datetime.now(UTC).isoformat(),
+                    "session_key": None,
+                    "state": "focus_cleared",
+                    "detail": "暂无采集记录",
+                }
+            ],
+        },
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["focus_session_key"] is None
+    assert runtime.decision_scheduler._focused_session_key is None
+    assert runtime.overlay_hub.focused_session_key is None
+
+
+def test_ws_focus_message_updates_scheduler_and_broadcasts_to_clients():
+    client = TestClient(app)
+    focus_key = f"v1/qianniu/ws-focus-{uuid4().hex}"
+    max_cursor = int(
+        runtime.store.connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM overlay_pushes").fetchone()[0]
+    )
+    with (
+        client.websocket_connect(f"/v1/overlay/ws?last_cursor={max_cursor}") as sender,
+        client.websocket_connect(f"/v1/overlay/ws?last_cursor={max_cursor}") as observer,
+    ):
+        sender.send_json({"type": "focus", "session_key": focus_key, "state": "session_switch"})
+        sender_frames = [sender.receive_json() for _ in range(2)]
+        acks = [frame for frame in sender_frames if frame["type"] == "focus_ack"]
+        focus_frames = [frame for frame in sender_frames if frame["type"] == "focus"]
+        assert acks == [{
+            "type": "focus_ack",
+            "session_key": focus_key,
+            "state": "session_switch",
+        }]
+        assert focus_frames and focus_frames[0]["session_key"] == focus_key
+        assert focus_frames[0]["source"] == "ws"
+        assert runtime.decision_scheduler._focused_session_key == focus_key
+        frame = observer.receive_json()
+        assert frame["type"] == "focus"
+        assert frame["session_key"] == focus_key
+        assert frame["source"] == "ws"
+        observer.send_json({"type": "ping"})
+        pong = observer.receive_json()
+        assert pong["type"] == "pong"
+        assert pong["focus_session_key"] == focus_key
+
+        sender.send_json({"type": "focus", "state": "focus_cleared"})
+        cleared_frames = [sender.receive_json() for _ in range(2)]
+        assert all(frame["session_key"] is None for frame in cleared_frames)
+        assert observer.receive_json()["session_key"] is None
+        assert runtime.decision_scheduler._focused_session_key is None
+    assert runtime.overlay_hub.focused_session_key is None
 
 
 def test_ws_replay_uses_global_cursor_and_cache_state_covers_all_sessions():

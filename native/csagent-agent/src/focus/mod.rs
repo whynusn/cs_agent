@@ -146,6 +146,25 @@ impl FocusState {
             .and_then(|state| state.session_key.clone())
     }
 
+    /// Apply a server-side focus hint without emitting T7 audit entries.
+    ///
+    /// Server echoes are authoritative only when the native agent has no local
+    /// focus yet; native observations always win back on the next drain.
+    pub fn set_server_focus(&self, session_key: Option<String>) -> bool {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return false,
+        };
+        if inner.session_key == session_key {
+            return false;
+        }
+        inner.session_key = session_key.clone();
+        inner.status = "server-focus".to_string();
+        inner.source = None;
+        inner.updated_at = Some(SystemTime::now());
+        true
+    }
+
     /// Return a point-in-time focus snapshot for diagnostics.
     pub fn snapshot(&self) -> FocusSnapshot {
         self.inner
@@ -587,6 +606,24 @@ mod tests {
         );
         assert_eq!(focus_state.current(), Some("v1/native-new".to_string()));
         assert_eq!(focus_state.snapshot().source, Some(FocusSource::NativeLog));
+    }
+
+    #[test]
+    fn server_focus_hint_does_not_record_audit_and_native_wins_back() {
+        let audit = Arc::new(crate::audit::AuditTrail::new());
+        let focus_state = FocusState::new();
+        focus_state.set_audit(audit.clone());
+        assert!(focus_state.set_server_focus(Some("v1/server".to_string())));
+        assert_eq!(focus_state.current(), Some("v1/server".to_string()));
+        assert!(audit.drain(10).is_empty());
+        assert!(!focus_state.set_server_focus(Some("v1/server".to_string())));
+        focus_state.set_resolved_source(
+            FocusSource::NativeLog,
+            Some("v1/native".to_string()),
+            "千牛日志".to_string(),
+        );
+        assert_eq!(focus_state.current(), Some("v1/native".to_string()));
+        assert_eq!(audit.drain(10).len(), 1);
     }
 
     #[test]

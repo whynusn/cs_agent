@@ -15,6 +15,7 @@ from cs_agent.decision.context import (
     sanitize_history,
     session_context,
 )
+from cs_agent.decision.fact_source import fact_freshness_cautions
 from cs_agent.schemas import LLMConfigResponse, LLMConfigUpdate
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -282,6 +283,8 @@ def decision_prompt(
             else [str(item) for item in conversation.get("product_ids", []) if str(item).strip()]
         )
     )
+    freshness_cautions = fact_freshness_cautions(conversation)
+    cautions = list(dict.fromkeys([*list(reply_cautions or []), *freshness_cautions]))
     prompt_context: dict[str, Any] = {
         "客户消息": message,
         "近期对话": sanitize_history(history),
@@ -293,14 +296,14 @@ def decision_prompt(
         "风险与缺失事实": {
             "missing_facts": list(missing_facts or []),
             "risk_flags": list(risk_flags or []),
-            "reply_cautions": list(reply_cautions or []),
+            "reply_cautions": cautions,
         },
         "工具结果": tool_results or [],
         "知识证据": evidence,
         "回复数量": reply_count,
     }
     if isinstance(history_summary, str) and history_summary.strip():
-        prompt_context["历史摘要"] = history_summary.strip()[:800]
+        prompt_context["历史摘要"] = history_summary.strip()[:2000]
     if attachment_count or image_data_urls:
         prompt_context["附件"] = {
             "count": max(attachment_count, len(image_data_urls or [])),

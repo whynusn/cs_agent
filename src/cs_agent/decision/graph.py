@@ -80,6 +80,7 @@ class AgentState(TypedDict, total=False):
     generation_candidates: list[KnowledgeUnit]
     has_attachment: bool
     image_data_urls: list[str]
+    image_unavailable: bool
 
     planned_tools: list[str]
     tool_results: list[dict[str, Any]]
@@ -357,6 +358,19 @@ class LangGraphDecisionService:
             generation_candidates = reply_sources[:3]
 
         signals = list(state.get("signals", []))
+        image_unavailable = has_attachment and not image_data_urls
+        if image_unavailable and not any(
+            signal.code == "IMAGE_UNAVAILABLE" for signal in signals
+        ):
+            signals.append(
+                OperatorSignal(
+                    kind="report",
+                    code="IMAGE_UNAVAILABLE",
+                    severity="warning",
+                    message="客户图片未能加载，已依据文字上下文生成建议，请人工查看原始图片。",
+                    requires_ack=True,
+                )
+            )
         if "high_risk_claim" in risk_flags and not any(
             signal.code == "KNOWLEDGE_REVIEW_REQUIRED" for signal in signals
         ):
@@ -379,6 +393,7 @@ class LangGraphDecisionService:
             "generation_candidates": generation_candidates,
             "has_attachment": has_attachment,
             "image_data_urls": image_data_urls,
+            "image_unavailable": image_unavailable,
             "signals": signals,
         }
 
@@ -450,7 +465,6 @@ class LangGraphDecisionService:
         best = state.get("best")
         generation_candidates = state.get("generation_candidates", [])
         image_data_urls = state.get("image_data_urls", [])
-        has_attachment = state.get("has_attachment", False)
 
         reply_draft = _clean_reply(best.content if best and best.kind in _REPLY_KINDS else None)
         reply_drafts = _local_reply_variants(reply_draft, request.reply_count) if reply_draft else []
@@ -463,7 +477,7 @@ class LangGraphDecisionService:
             for item in (request.history or [])
         )
 
-        if (generation_candidates or image_data_urls or has_agent_reply) and (not has_attachment or image_data_urls):
+        if generation_candidates or image_data_urls or has_agent_reply:
             llm_config = LLMService(self.store).config()
             legacy_enabled = llm_config.enabled and llm_config.provider != "none"
             multi_endpoints_enabled = bool(self.store.list_llm_endpoints(enabled_only=True))
@@ -540,6 +554,9 @@ class LangGraphDecisionService:
             _topic(request.message, state.get("best")),
             None,
         )
+        missing_facts = list(state.get("missing_facts", []))
+        if state.get("image_unavailable"):
+            missing_facts.append("客户图片未能加载，不能推断图片内容，请人工查看原图。")
         return decision_prompt(
             request.message,
             knowledge_evidence(generation_candidates),
@@ -550,7 +567,7 @@ class LangGraphDecisionService:
             tool_results=state.get("tool_results", []),
             order_ids=order_ids,
             product_ids=product_ids,
-            missing_facts=state.get("missing_facts", []),
+            missing_facts=missing_facts,
             risk_flags=sorted(state.get("risk_flags", set())),
             reply_cautions=pre_cautions,
             attachment_count=len(request.attachment_ids),
@@ -568,6 +585,9 @@ class LangGraphDecisionService:
         reply_draft = state.get("reply_draft")
         reply_drafts = state.get("reply_drafts", [])
         signals = list(state.get("signals", []))
+        missing_facts = list(state.get("missing_facts", []))
+        if state.get("image_unavailable"):
+            missing_facts.append("客户图片未能加载，不能推断图片内容，请人工查看原图。")
 
         if state.get("amount_candidate") and reply_draft and "补偿" in reply_draft:
             signals.append(
@@ -596,6 +616,9 @@ class LangGraphDecisionService:
             else int(conversation.get("context_revision", 0))
         )
         if not candidates:
+            cautions = _reply_cautions([], order_ids, has_attachment, topic, reply_draft)
+            if state.get("image_unavailable"):
+                cautions.append("图片未能加载，请人工核对原图后再发送。")
             result = DecisionResponse(
                 decision="ask",
                 reply_draft=reply_draft,
@@ -604,9 +627,9 @@ class LangGraphDecisionService:
                     request, None, order_ids, state.get("facts")
                 ),
                 action_steps=_action_steps(request, None, order_ids, state.get("facts")),
-                reply_cautions=_reply_cautions([], order_ids, has_attachment, topic, reply_draft),
+                reply_cautions=cautions,
                 evidence_ids=[],
-                missing_facts=state.get("missing_facts", []),
+                missing_facts=missing_facts,
                 risk_flags=["no_evidence"],
                 operator_signals=signals,
                 knowledge_snapshot="sqlite-local",
@@ -618,6 +641,8 @@ class LangGraphDecisionService:
             return {"result": result}
 
         reply_cautions = _reply_cautions(primary, order_ids, has_attachment, topic, reply_draft)
+        if state.get("image_unavailable"):
+            reply_cautions.append("图片未能加载，请人工核对原图后再发送。")
         risk_flags = state.get("risk_flags", set())
         output_risks = sorted(
             flag
@@ -626,7 +651,7 @@ class LangGraphDecisionService:
             or any("占位" in caution or "真实物流" in caution for caution in reply_cautions)
         )
         result = DecisionResponse(
-            decision="present" if reply_draft and not state.get("missing_facts") else "ask",
+            decision="present" if reply_draft and not missing_facts else "ask",
             reply_draft=reply_draft,
             reply_drafts=reply_drafts,
             recommended_action=_recommended_action(
@@ -635,7 +660,7 @@ class LangGraphDecisionService:
             action_steps=_action_steps(request, best, order_ids, state.get("facts")),
             reply_cautions=reply_cautions,
             evidence_ids=[unit.knowledge_id for unit in candidates],
-            missing_facts=state.get("missing_facts", []),
+            missing_facts=missing_facts,
             risk_flags=output_risks,
             operator_signals=signals,
             knowledge_snapshot="sqlite-local",

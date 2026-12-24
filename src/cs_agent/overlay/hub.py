@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import WebSocket
@@ -20,6 +21,13 @@ class OverlayHub:
     def __init__(self) -> None:
         self._connections: dict[str, set[WebSocket]] = defaultdict(set)
         self._lock = asyncio.Lock()
+        self._focused_session_key: str | None = None
+
+    @property
+    def focused_session_key(self) -> str | None:
+        """Last focus communicated by the native agent or console."""
+
+        return self._focused_session_key
 
     async def connect(self, websocket: WebSocket, session_key: str) -> None:
         await websocket.accept()
@@ -78,6 +86,48 @@ class OverlayHub:
         )
         return delivered
 
+    async def publish_focus(self, session_key: str | None, *, source: str = "unknown") -> int:
+        """Broadcast a real-time focus transition to all overlay clients."""
+
+        self._focused_session_key = session_key or None
+        message = {
+            "type": "focus",
+            "session_key": self._focused_session_key,
+            "state": "focus_gained" if self._focused_session_key else "focus_cleared",
+            "source": source,
+            "server_time": datetime.now(UTC).isoformat(),
+        }
+        async with self._lock:
+            targets: list[WebSocket] = []
+            seen: set[int] = set()
+            for connections in self._connections.values():
+                for websocket in connections:
+                    identity = id(websocket)
+                    if identity not in seen:
+                        seen.add(identity)
+                        targets.append(websocket)
+        delivered = 0
+        for websocket in targets:
+            try:
+                await websocket.send_json(message)
+                delivered += 1
+            except Exception as exc:  # noqa: BLE001 - a dead client must not block others
+                log_event(
+                    LOGGER,
+                    logging.DEBUG,
+                    "overlay.focus.client_failed",
+                    error_type=type(exc).__name__,
+                )
+        log_event(
+            LOGGER,
+            logging.INFO,
+            "overlay.focus.published",
+            session_key=str(self._focused_session_key or ""),
+            source=source,
+            delivered=delivered,
+        )
+        return delivered
+
     def connection_count(self, session_key: str | None = None) -> int:
         if session_key:
             return len(self._connections.get(session_key, set()))
@@ -89,6 +139,7 @@ class OverlayHub:
         return {
             "total": self.connection_count(),
             "wildcard": self.connection_count("*"),
+            "focused_session_key": self._focused_session_key,
             "sessions": {
                 key: len(connections)
                 for key, connections in sorted(self._connections.items())

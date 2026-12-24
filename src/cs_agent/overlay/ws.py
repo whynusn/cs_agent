@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 
 from cs_agent.api.deps import authorize_overlay, get_store
+from cs_agent.overlay.focus import FOCUS_CLEARED_STATES, apply_focus_update
 from cs_agent.overlay.hub import OverlayHub
 
 
@@ -50,6 +51,30 @@ async def handle_overlay_socket(
                     details={"session_key": session_key},
                 )
                 await websocket.send_json({"type": "ack", "push_id": push_id, "action": action})
+            elif message_type == "focus":
+                # Real-time focus sync over T5 so scheduler priority does not
+                # wait for the next T7 batch upload.
+                state = str(message.get("state") or "").strip().lower()
+                focused = message.get("focused")
+                requested = str(message.get("session_key") or "").strip() or None
+                if focused is False or state in FOCUS_CLEARED_STATES:
+                    requested = None
+                await apply_focus_update(
+                    hub,
+                    getattr(websocket.app.state, "decision_scheduler", None),
+                    requested,
+                    source="ws",
+                )
+                store.add_audit(
+                    actor="overlay",
+                    action="overlay.focus",
+                    object_type="session",
+                    object_id=requested or "none",
+                    details={"source": "ws", "state": state},
+                )
+                await websocket.send_json(
+                    {"type": "focus_ack", "session_key": requested, "state": state}
+                )
             elif message_type in {"sync", "cache_state"}:
                 # Full-duplex cache reconciliation.  Per-session sequences are
                 # not contiguous across sessions, so MAX(sequence) hides gaps.
@@ -73,11 +98,18 @@ async def handle_overlay_socket(
                         "type": "sync_complete",
                         "requested_sessions": len(bounded_items),
                         "sent_pushes": synced,
+                        "focus_session_key": hub.focused_session_key,
                         "server_time": datetime.now(UTC).isoformat(),
                     }
                 )
             elif message_type == "ping":
-                await websocket.send_json({"type": "pong", "server_time": datetime.now(UTC).isoformat()})
+                await websocket.send_json(
+                    {
+                        "type": "pong",
+                        "focus_session_key": hub.focused_session_key,
+                        "server_time": datetime.now(UTC).isoformat(),
+                    }
+                )
     except WebSocketDisconnect:
         return
     finally:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -206,21 +207,43 @@ async def ingest_platform_event_batch(
     )
 
 
-@router.post("/v1/attachments", response_model=AttachmentUploadResponse)
-async def upload_attachment(file: UploadFile = File(...)) -> AttachmentUploadResponse:
-    """Store a small console image for the next decision request."""
+async def _upload_image_bytes(attachment_id: str, file: UploadFile) -> AttachmentUploadResponse:
     content_type = file.content_type or mimetypes.guess_type(file.filename or "")[0] or ""
     if not content_type.startswith("image/"):
         raise HTTPException(status_code=415, detail="目前只支持上传图片。")
     contents = await file.read()
     if len(contents) > 10 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="图片不能超过 10 MB。")
-    attachment_id = f"att_{uuid4().hex}"
     root = Path(os.getenv("CS_AGENT_ATTACHMENT_DIR", "data/attachments"))
     root.mkdir(parents=True, exist_ok=True)
     suffix = Path(file.filename or "image").suffix.lower() or ".img"
-    (root / f"{attachment_id}{suffix}").write_bytes(contents)
+    await _write_attachment(root / f"{attachment_id}{suffix}", contents)
     return AttachmentUploadResponse(
         attachment_id=attachment_id, content_type=content_type,
         file_name=file.filename or f"{attachment_id}{suffix}", size=len(contents),
     )
+
+
+async def _write_attachment(path: Path, contents: bytes) -> None:
+    import asyncio
+
+    await asyncio.to_thread(path.write_bytes, contents)
+
+
+@router.post("/v1/attachments", response_model=AttachmentUploadResponse)
+async def upload_attachment(file: UploadFile = File(...)) -> AttachmentUploadResponse:
+    """Store a small console image for the next decision request."""
+
+    return await _upload_image_bytes(f"att_{uuid4().hex}", file)
+
+
+@router.post("/v1/attachments/{attachment_id}", response_model=AttachmentUploadResponse)
+async def upload_collector_attachment(
+    attachment_id: str, request: Request, file: UploadFile = File(...)
+) -> AttachmentUploadResponse:
+    """Bind collector-prefetched image bytes to an event ``att_*`` id."""
+
+    authenticate_collector(request)
+    if not re.fullmatch(r"att_[0-9A-Za-z_-]{1,64}", attachment_id):
+        raise HTTPException(status_code=400, detail="attachment_id 格式不合法。")
+    return await _upload_image_bytes(attachment_id, file)

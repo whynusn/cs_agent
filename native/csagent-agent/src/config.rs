@@ -143,8 +143,8 @@ impl AgentConfig {
                 .ok()
                 .map(PathBuf::from)
                 .filter(|value| !value.as_os_str().is_empty()),
-            focus_report_interval_ms: env_parse("CS_AGENT_FOCUS_REPORT_INTERVAL_MS", 5_000)
-                .clamp(1_000, 300_000),
+            focus_report_interval_ms: env_parse("CS_AGENT_FOCUS_REPORT_INTERVAL_MS", 1_500)
+                .clamp(500, 300_000),
             relay_ws_enabled: env_bool("CS_AGENT_RELAY_WS_ENABLED", true),
         }
     }

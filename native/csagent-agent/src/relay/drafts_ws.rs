@@ -67,8 +67,10 @@ fn connect_and_serve(context: &RelayContext) -> Result<Duration, String> {
 
 fn serve(context: &RelayContext, websocket: &mut WsStream) -> Result<(), String> {
     let mut last_ping = Instant::now();
+    let mut last_focus_key = context.focus_state.current();
     loop {
         drain_pending_action(context, websocket)?;
+        drain_focus_change(context, websocket, &mut last_focus_key)?;
         if last_ping.elapsed() >= Duration::from_secs(PING_INTERVAL_SECS) {
             websocket
                 .send(Message::Ping(Vec::new()))
@@ -131,6 +133,29 @@ fn drain_pending_action(context: &RelayContext, websocket: &mut WsStream) -> Res
     Ok(())
 }
 
+fn drain_focus_change(
+    context: &RelayContext,
+    websocket: &mut WsStream,
+    last_focus_key: &mut Option<String>,
+) -> Result<(), String> {
+    let current = context.focus_state.current();
+    if &current == last_focus_key {
+        return Ok(());
+    }
+    let state = match (&current, &*last_focus_key) {
+        (Some(_), Some(_)) => "session_switch",
+        (Some(_), None) => "focus_gained",
+        (None, Some(_)) => "focus_cleared",
+        (None, None) => "focus_refresh",
+    };
+    send_text(
+        websocket,
+        json!({"type": "focus", "session_key": current, "state": state}),
+    )?;
+    *last_focus_key = current;
+    Ok(())
+}
+
 /// Handle one server frame.  Decision pushes are detected tolerantly: either
 /// `type == "decision"` or any frame carrying a `decision` object.
 fn handle_text(context: &RelayContext, websocket: &mut WsStream, text: &str) -> Result<(), String> {
@@ -139,6 +164,26 @@ fn handle_text(context: &RelayContext, websocket: &mut WsStream, text: &str) -> 
         Err(_) => return Ok(()),
     };
     let message_type = value.get("type").and_then(Value::as_str);
+    if message_type == Some("focus") {
+        let state = value.get("state").and_then(Value::as_str).unwrap_or("");
+        let requested = if state == "focus_cleared" {
+            None
+        } else {
+            value
+                .get("session_key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        if context.focus_state.set_server_focus(requested) {
+            crate::focus::render_focus(
+                &context.store,
+                &context.overlay_state,
+                &context.focus_state,
+                None,
+            );
+        }
+        return Ok(());
+    }
     let is_push = message_type == Some("decision") || value.get("decision").is_some();
     if !is_push {
         // ack / sync_complete / pong and anything unrecognized: nothing to do.

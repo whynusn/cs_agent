@@ -369,6 +369,7 @@ class IngestionService:
                 text=str(message.get("text") or "") or None,
                 attachments=attachments if isinstance(attachments, list) else [],
                 payload={"source": source},
+                trace_id=str(envelope.get("trace_id") or "") or None,
             )
             if not inserted:
                 # A duplicate delivery can reach processing when legacy rows were
