@@ -208,6 +208,7 @@ class DecisionService:
                             primary, order_ids, has_attachment, _topic(request.message, best), None
                         ),
                         attachment_count=len(request.attachment_ids),
+                        history_summary=request.history_summary,
                     )
                     if on_stage:
                         await on_stage("开始生成客服可读草稿")

@@ -554,6 +554,7 @@ class LangGraphDecisionService:
             risk_flags=sorted(state.get("risk_flags", set())),
             reply_cautions=pre_cautions,
             attachment_count=len(request.attachment_ids),
+            history_summary=request.history_summary,
         )
 
     async def _finalize(self, state: AgentState) -> dict[str, Any]:

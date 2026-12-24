@@ -12,6 +12,8 @@ from cs_agent.core.logging import log_event
 from cs_agent.decision.context import resolve_relevant_order_ids
 from cs_agent.decision.drafting import _MAX_ATTACHMENT_IMAGES
 from cs_agent.decision.graph import DecisionRuntime, create_decision_service
+from cs_agent.decision.summary import get_history_summary, maybe_update_history_summary
+from cs_agent.llm.gateway import LLMGateway
 from cs_agent.overlay.hub import OverlayHub
 from cs_agent.overlay.pushes import create_and_publish_push
 from cs_agent.schemas import Attachment, DecisionHistoryItem, DecisionRequest
@@ -55,6 +57,8 @@ class DecisionScheduler:
         self.policy_version = policy_version
         self._pending: dict[str, PendingDecision] = {}
         self._semaphore = asyncio.Semaphore(max_concurrent_sessions)
+        self._summary_tasks: dict[str, asyncio.Task[str | None]] = {}
+        self.llm_gateway = LLMGateway.for_store(store)
 
     async def submit(self, session_id: str, revision: int | None = None) -> asyncio.Task[None]:
         """Schedule or reschedule a decision, preserving the max-wait deadline."""
@@ -193,6 +197,7 @@ class DecisionScheduler:
             attachments=latest_attachments,
             reply_count=1,
             context_revision=revision,
+            history_summary=get_history_summary(self.store, session_id),
             history=[
                 DecisionHistoryItem(
                     message_id=str(item.get("source_message_id") or "") or None,
@@ -226,6 +231,7 @@ class DecisionScheduler:
             policy_version=self.policy_version,
             result=payload,
         )
+        self._schedule_summary_update(session_id)
         if saved is None or self.hub is None:
             return saved
         await create_and_publish_push(
@@ -238,3 +244,31 @@ class DecisionScheduler:
             revision=revision,
         )
         return saved
+
+    def _schedule_summary_update(self, session_id: str) -> None:
+        """Refresh the rolling summary off the critical decision path."""
+
+        previous = self._summary_tasks.get(session_id)
+        if previous and not previous.done():
+            return
+        task = asyncio.create_task(
+            self._run_summary_update(session_id), name=f"history-summary-{session_id}"
+        )
+        self._summary_tasks[session_id] = task
+
+    async def _run_summary_update(self, session_id: str) -> str | None:
+        try:
+            return await maybe_update_history_summary(
+                self.store, session_id, gateway=self.llm_gateway
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - summary is strictly best-effort
+            log_event(
+                LOGGER,
+                logging.WARNING,
+                "decision.summary.failed",
+                session_id=session_id,
+                error_type=type(exc).__name__,
+            )
+            return None
