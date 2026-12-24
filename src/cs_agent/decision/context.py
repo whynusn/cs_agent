@@ -8,12 +8,26 @@ attachment URIs and stale fields that must not be copied into prompts.
 
 from __future__ import annotations
 
+import json
+import os
 from typing import Any
 
 from cs_agent.knowledge.retrieval import detect_topic
 from cs_agent.schemas import DecisionHistoryItem, KnowledgeUnit
 
 _FACT_KINDS = ("order", "logistics")
+_MAX_HISTORY_ITEMS = 12
+_MAX_HISTORY_CHARS = 1000
+_MAX_FACT_TEXT = 500
+_MAX_FACT_ITEMS = 20
+_MAX_ORDER_IDS = 10
+_MAX_EVIDENCE_TEXT = 2000
+_MAX_EVIDENCE_LIST_ITEMS = 10
+_DEFAULT_CONTEXT_MAX_CHARS = 24000
+_FACT_FIELDS = {
+    "order": ("kind", "order_id", "status", "product_ids", "amount", "pay_time", "created_at", "items"),
+    "logistics": ("kind", "order_id", "company", "status", "mail_no", "nodes"),
+}
 
 
 def facts_by_order(conversation: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -44,6 +58,75 @@ def facts_by_order(conversation: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
+def _bounded_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _bounded_string_list(value: Any, *, items: int, chars: int) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    result: list[str] = []
+    for raw in value[:items]:
+        if isinstance(raw, str) and raw.strip():
+            result.append(_bounded_text(raw, chars))
+        elif isinstance(raw, int) and not isinstance(raw, bool):
+            result.append(str(raw))
+    return result
+
+
+def _bounded_fact(fact: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Keep only the fact fields needed by the prompt and bound their size."""
+
+    bounded: dict[str, Any] = {}
+    for key in _FACT_FIELDS[kind]:
+        if key not in fact:
+            continue
+        value = fact[key]
+        if key in {"kind", "order_id", "status", "company", "mail_no", "pay_time", "created_at"}:
+            bounded[key] = _bounded_text(value, _MAX_FACT_TEXT)
+        elif key == "product_ids":
+            bounded[key] = _bounded_string_list(value, items=_MAX_FACT_ITEMS, chars=200)
+        elif key == "amount":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                bounded[key] = value
+        elif key == "items":
+            items: list[dict[str, Any]] = []
+            if isinstance(value, list):
+                for raw in value[:_MAX_FACT_ITEMS]:
+                    if not isinstance(raw, dict):
+                        continue
+                    entry: dict[str, Any] = {}
+                    if "product_id" in raw:
+                        entry["product_id"] = _bounded_text(raw.get("product_id"), 200)
+                    if "title" in raw:
+                        entry["title"] = _bounded_text(raw.get("title"), _MAX_FACT_TEXT)
+                    if isinstance(raw.get("price"), (int, float)) and not isinstance(raw.get("price"), bool):
+                        entry["price"] = raw["price"]
+                    if isinstance(raw.get("quantity"), int) and not isinstance(raw.get("quantity"), bool):
+                        entry["quantity"] = raw["quantity"]
+                    if entry:
+                        items.append(entry)
+            bounded[key] = items
+        elif key == "nodes":
+            nodes: list[dict[str, str]] = []
+            if isinstance(value, list):
+                for raw in value[:_MAX_FACT_ITEMS]:
+                    if not isinstance(raw, dict):
+                        continue
+                    entry = {}
+                    if "time" in raw:
+                        entry["time"] = _bounded_text(raw.get("time"), 200)
+                    if "description" in raw:
+                        entry["description"] = _bounded_text(raw.get("description"), _MAX_FACT_TEXT)
+                    if entry:
+                        nodes.append(entry)
+            bounded[key] = nodes
+    return bounded
+
+
 def selected_facts(conversation: dict[str, Any], order_ids: list[str]) -> list[dict[str, Any]]:
     """Return facts relevant to the requested orders with observation metadata."""
 
@@ -54,15 +137,15 @@ def selected_facts(conversation: dict[str, Any], order_ids: list[str]) -> list[d
         [order_id for order_id in order_ids if order_id in indexed] if order_ids else list(indexed)
     )
     selected: list[dict[str, Any]] = []
-    for order_id in relevant_order_ids:
+    for order_id in relevant_order_ids[:_MAX_ORDER_IDS]:
         for kind in _FACT_KINDS:
             fact = indexed[order_id].get(kind)
             if not isinstance(fact, dict):
                 continue
-            item = dict(fact)
+            item = _bounded_fact(fact, kind)
             observed_at = timestamps.get(f"{kind}:{order_id}") or timestamps.get(kind)
             if isinstance(observed_at, str) and observed_at:
-                item["observed_at"] = observed_at
+                item["observed_at"] = _bounded_text(observed_at, 100)
             selected.append(item)
     return selected
 
@@ -133,29 +216,39 @@ def _safe_customer_profile(value: Any) -> dict[str, Any]:
 def knowledge_evidence(units: list[KnowledgeUnit]) -> list[dict[str, Any]]:
     """Project selected knowledge with the fields needed to apply it safely."""
 
-    return [
-        {
-            "knowledge_id": unit.knowledge_id,
-            "version": unit.version,
-            "title": unit.title,
-            "kind": unit.kind,
-            "trigger": unit.trigger,
-            "content": unit.content,
-            "conditions": unit.conditions,
-            "constraints": unit.constraints,
-            "notes": unit.notes,
-            "variables": unit.variables,
-            "risk_flags": unit.risk_flags,
-        }
-        for unit in units
-    ]
+    evidence: list[dict[str, Any]] = []
+    for unit in units:
+        evidence.append(
+            {
+                "knowledge_id": _bounded_text(unit.knowledge_id, 200),
+                "version": unit.version,
+                "title": _bounded_text(unit.title, 300),
+                "kind": unit.kind,
+                "trigger": _bounded_text(unit.trigger, 500),
+                "content": _bounded_text(unit.content, _MAX_EVIDENCE_TEXT),
+                "conditions": _bounded_string_list(
+                    unit.conditions, items=_MAX_EVIDENCE_LIST_ITEMS, chars=_MAX_FACT_TEXT
+                ),
+                "constraints": _bounded_string_list(
+                    unit.constraints, items=_MAX_EVIDENCE_LIST_ITEMS, chars=_MAX_FACT_TEXT
+                ),
+                "notes": _bounded_text(unit.notes, 1000),
+                "variables": _bounded_string_list(
+                    unit.variables, items=_MAX_EVIDENCE_LIST_ITEMS, chars=200
+                ),
+                "risk_flags": _bounded_string_list(
+                    unit.risk_flags, items=_MAX_EVIDENCE_LIST_ITEMS, chars=200
+                ),
+            }
+        )
+    return evidence
 
 
 def sanitize_history(history: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """Keep only fields that help the model understand prior turns."""
 
     sanitized: list[dict[str, Any]] = []
-    for item in history or []:
+    for item in (history or [])[-_MAX_HISTORY_ITEMS:]:
         if isinstance(item, DecisionHistoryItem):
             data = item.model_dump()
         elif isinstance(item, dict):
@@ -164,14 +257,97 @@ def sanitize_history(history: list[dict[str, Any]] | None) -> list[dict[str, Any
             continue
         entry = {
             key: data[key]
-            for key in ("message_id", "actor_type", "occurred_at", "text")
+            for key in ("message_id", "actor_type", "occurred_at")
             if data.get(key) not in (None, "")
         }
+        entry["text"] = _bounded_text(data.get("text"), _MAX_HISTORY_CHARS)
         attachment_count = data.get("attachment_count")
         if isinstance(attachment_count, int) and attachment_count > 0:
             entry["attachment_count"] = attachment_count
         sanitized.append(entry)
     return sanitized
+
+
+def context_budget_chars() -> int:
+    """Read the prompt character budget; zero or invalid values disable trimming."""
+
+    raw = os.getenv("CS_AGENT_CONTEXT_MAX_CHARS", str(_DEFAULT_CONTEXT_MAX_CHARS)).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_CONTEXT_MAX_CHARS
+    return max(0, value)
+
+
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def fit_prompt_context(context: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    """Trim the lowest-value prompt sections until the JSON context fits a budget."""
+
+    if max_chars <= 0 or _json_size(context) <= max_chars:
+        return context
+    history = context.get("近期对话")
+    if isinstance(history, list):
+        history = list(history)
+        context["近期对话"] = history
+        while history and _json_size(context) > max_chars:
+            history.pop(0)
+    tool_results = context.get("工具结果")
+    if isinstance(tool_results, list):
+        tool_results = list(tool_results)
+        context["工具结果"] = tool_results
+        while tool_results and _json_size(context) > max_chars:
+            tool_results.pop()
+    evidence = context.get("知识证据")
+    if isinstance(evidence, list):
+        evidence = list(evidence)
+        context["知识证据"] = evidence
+        while len(evidence) > 1 and _json_size(context) > max_chars:
+            evidence.pop()
+    session = context.get("会话事实")
+    facts = session.get("facts") if isinstance(session, dict) else None
+    if isinstance(facts, list):
+        facts = list(facts)
+        session["facts"] = facts
+        while len(facts) > 1 and _json_size(context) > max_chars:
+            facts.pop()
+    if _json_size(context) > max_chars and isinstance(evidence, list):
+        for index, raw_item in enumerate(evidence):
+            if not isinstance(raw_item, dict):
+                continue
+            item = dict(raw_item)
+            evidence[index] = item
+            for key in ("content", "notes", "trigger", "title"):
+                value = item.get(key)
+                if not isinstance(value, str) or not value:
+                    continue
+                text = value
+                while text and _json_size(context) > max_chars:
+                    overflow = _json_size(context) - max_chars
+                    cut = max(1, min(len(text), overflow))
+                    text = text[:-cut]
+                    item[key] = f"{text}…" if text else ""
+                if _json_size(context) <= max_chars:
+                    break
+            if _json_size(context) <= max_chars:
+                break
+            for key in ("conditions", "constraints", "variables", "risk_flags"):
+                value = item.get(key)
+                if isinstance(value, list) and len(value) > 1 and _json_size(context) > max_chars:
+                    item[key] = value[:1]
+            if _json_size(context) <= max_chars:
+                break
+    message = context.get("客户消息")
+    if isinstance(message, str) and message and _json_size(context) > max_chars:
+        text = message
+        while text and _json_size(context) > max_chars:
+            overflow = _json_size(context) - max_chars
+            cut = max(1, min(len(text), overflow))
+            text = text[:-cut]
+            context["客户消息"] = f"{text}…" if text else ""
+    return context
 
 
 def retrieval_query(

@@ -3,6 +3,7 @@ import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from cs_agent.decision.context import selected_facts
 from cs_agent.decision.graph import (
     LangGraphDecisionService,
     create_decision_service,
@@ -209,6 +210,97 @@ def test_decision_prompt_whitelists_conversation_and_selects_current_order_fact(
         "last_message",
     ):
         assert forbidden not in user
+
+
+def test_context_projection_bounds_fact_fields_and_drops_unknown_keys():
+    conversation = {
+        "facts_by_order": {
+            "order-1": {
+                "order": {
+                    "kind": "order",
+                    "order_id": "order-1",
+                    "status": "PAID",
+                    "secret": "must-not-leak",
+                    "items": [
+                        {"product_id": f"sku-{index}", "title": "商品" * 500}
+                        for index in range(30)
+                    ],
+                }
+            }
+        }
+    }
+    facts = selected_facts(conversation, ["order-1"])
+    assert len(facts) == 1
+    assert "secret" not in facts[0]
+    assert len(facts[0]["items"]) == 20
+    assert len(facts[0]["items"][0]["title"]) == 501
+    assert facts[0]["items"][0]["title"].endswith("…")
+
+
+def test_decision_prompt_trims_context_to_budget_but_keeps_core_facts(monkeypatch):
+    monkeypatch.setenv("CS_AGENT_CONTEXT_MAX_CHARS", "1800")
+    history = [
+        {
+            "message_id": f"m-{index}",
+            "actor_type": "customer",
+            "text": f"历史消息-{index}-" + "内容" * 80,
+        }
+        for index in range(12)
+    ]
+    evidence = [
+        {
+            "knowledge_id": "kn_1",
+            "version": 1,
+            "title": "知识",
+            "kind": "template",
+            "content": "规则内容" * 1000,
+            "conditions": ["条件"],
+            "constraints": ["约束"],
+            "notes": "备注",
+            "variables": [],
+            "risk_flags": [],
+        },
+        {"knowledge_id": "kn_2", "version": 1, "title": "次要知识", "kind": "template", "content": "次要"},
+    ]
+    conversation = {
+        "facts_by_order": {
+            "order-1": {
+                "order": {
+                    "kind": "order",
+                    "order_id": "order-1",
+                    "status": "PAID",
+                    "items": [{"product_id": "sku-1", "title": "测试商品" * 200}],
+                }
+            }
+        }
+    }
+    _, user = decision_prompt(
+        "当前问题",
+        evidence,
+        conversation,
+        history=history,
+        order_ids=["order-1"],
+        missing_facts=["缺失事实"],
+        risk_flags=["high_risk_claim"],
+    )
+    assert len(user) <= 1800
+    payload = json.loads(user)
+    assert payload["客户消息"] == "当前问题"
+    assert payload["风险与缺失事实"]["missing_facts"] == ["缺失事实"]
+    assert payload["风险与缺失事实"]["risk_flags"] == ["high_risk_claim"]
+    assert payload["会话事实"]["facts"][0]["status"] == "PAID"
+    assert len(payload["近期对话"]) < 12
+    assert len(payload["知识证据"]) == 1
+    assert payload["知识证据"][0]["content"].endswith("…")
+
+
+def test_decision_prompt_truncates_oversized_customer_message(monkeypatch):
+    monkeypatch.setenv("CS_AGENT_CONTEXT_MAX_CHARS", "500")
+    _, user = decision_prompt("很长" * 1000, [], {}, history=[], tool_results=[])
+    assert len(user) <= 500
+    payload = json.loads(user)
+    assert payload["客户消息"].endswith("…")
+    assert len(payload["客户消息"]) < 500
 
 
 def test_follow_up_retrieval_uses_recent_customer_history(tmp_path):

@@ -9,7 +9,12 @@ from typing import Any
 
 import httpx
 
-from cs_agent.decision.context import sanitize_history, session_context
+from cs_agent.decision.context import (
+    context_budget_chars,
+    fit_prompt_context,
+    sanitize_history,
+    session_context,
+)
 from cs_agent.schemas import LLMConfigResponse, LLMConfigUpdate
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -297,6 +302,7 @@ def decision_prompt(
             "count": max(attachment_count, len(image_data_urls or [])),
             "images_loaded": len(image_data_urls or []),
         }
+    prompt_context = fit_prompt_context(prompt_context, context_budget_chars())
     context = json.dumps(prompt_context, ensure_ascii=False)
     if image_data_urls:
         user: str | list[dict[str, Any]] = [{"type": "text", "text": context}]
