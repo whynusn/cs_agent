@@ -6,6 +6,12 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from cs_agent.core.logging import log_event
+from cs_agent.decision.context import (
+    fact_consistency_issues,
+    knowledge_evidence,
+    retrieval_query,
+    selected_facts,
+)
 from cs_agent.decision.drafting import (
     _REPLY_KINDS,
     _action_steps,
@@ -43,12 +49,13 @@ class DecisionService:
     ) -> DecisionResponse:
         """Build a deterministic, evidence-linked recommendation."""
 
-        units = self.store.list_knowledge(status="published")
-        candidates = retrieve(request.message, units, limit=5)
-        if on_stage:
-            await on_stage("已读取内部上下文")
         conversation = self.store.get_conversation(request.conversation_id) or {}
         order_ids = request.order_ids or conversation.get("order_ids", [])
+        units = self.store.list_knowledge(status="published")
+        facts = selected_facts(conversation, order_ids)
+        candidates = retrieve(retrieval_query(request.message, request.history, facts), units, limit=5)
+        if on_stage:
+            await on_stage("已读取内部上下文")
         signals: list[OperatorSignal] = []
         missing_facts: list[str] = []
         risk_flags: set[str] = set()
@@ -69,7 +76,10 @@ class DecisionService:
                     message="系统未完成订单关联，请检查平台接入层或会话上下文。", requires_ack=True,
                 )
             )
-        if request.attachment_ids or conversation.get("attachments"):
+        for issue in fact_consistency_issues(conversation, order_ids):
+            if issue not in missing_facts:
+                missing_facts.append(issue)
+        if request.attachment_ids:
             signals.append(
                 OperatorSignal(
                     kind="report", code="ATTACHMENT_REVIEW_REQUIRED", severity="warning",
@@ -96,7 +106,7 @@ class DecisionService:
         reply_sources = [unit for unit in candidates if unit.kind in _REPLY_KINDS]
         best = reply_sources[0] if reply_sources else (candidates[0] if candidates else None)
         generation_candidates = reply_sources[:3]
-        has_attachment = bool(request.attachment_ids or conversation.get("attachments"))
+        has_attachment = bool(request.attachment_ids)
         image_data_urls = _load_uploaded_images(request.attachment_ids)
         if image_data_urls:
             # Image-only input has no OCR text for lexical retrieval. Keep the
@@ -128,6 +138,16 @@ class DecisionService:
             best = reply_sources[0] if reply_sources else (candidates[0] if candidates else None)
             generation_candidates = reply_sources[:3]
 
+        if "high_risk_claim" in risk_flags and not any(
+            signal.code == "KNOWLEDGE_REVIEW_REQUIRED" for signal in signals
+        ):
+            signals.append(
+                OperatorSignal(
+                    kind="present", code="KNOWLEDGE_REVIEW_REQUIRED", severity="high",
+                    message="命中的知识包含高风险表述，发送前需要人工复核。", requires_ack=True,
+                )
+            )
+
         # The deterministic recommendation is available before any remote model call.
         # Emit it as a separate structured event so the operator can start reading and
         # acting while the customer-facing draft is still being generated.
@@ -149,15 +169,24 @@ class DecisionService:
             llm_config = LLMService(self.store).config()
             if llm_config.enabled and llm_config.provider != "none":
                 try:
+                    conversation_product_ids = [
+                        str(item) for item in (conversation.get("product_ids") or [])
+                    ]
                     system, user = decision_prompt(
                         request.message,
-                        [
-                            {"title": item.title, "kind": item.kind, "content": item.content,
-                             "conditions": item.conditions, "constraints": item.constraints}
-                            for item in generation_candidates
-                        ],
-                        conversation, request.reply_count, image_data_urls,
+                        knowledge_evidence(generation_candidates),
+                        conversation,
+                        request.reply_count,
+                        image_data_urls,
                         history=[item.model_dump() for item in request.history],
+                        order_ids=order_ids,
+                        product_ids=list(dict.fromkeys([*request.product_ids, *conversation_product_ids])),
+                        missing_facts=missing_facts,
+                        risk_flags=sorted(risk_flags),
+                        reply_cautions=_reply_cautions(
+                            primary, order_ids, has_attachment, _topic(request.message, best), None
+                        ),
+                        attachment_count=len(request.attachment_ids),
                     )
                     if on_stage:
                         await on_stage("开始生成客服可读草稿")
@@ -205,6 +234,11 @@ class DecisionService:
                     message="已生成客户可读草稿，请完成上方确认项后发送。",
                 )
             )
+        context_revision = (
+            request.context_revision
+            if request.context_revision is not None
+            else int(conversation.get("context_revision", 0))
+        )
         if not candidates:
             return DecisionResponse(
                 decision="ask", reply_draft=reply_draft, reply_drafts=reply_drafts,
@@ -213,7 +247,7 @@ class DecisionService:
                 reply_cautions=_reply_cautions([], order_ids, has_attachment, _topic(request.message, None), reply_draft),
                 evidence_ids=[], missing_facts=missing_facts,
                 risk_flags=["no_evidence"], operator_signals=signals,
-                knowledge_snapshot="sqlite-local", context_revision=int(conversation.get("context_revision", 0)),
+                knowledge_snapshot="sqlite-local", context_revision=context_revision,
                 model_name=model_name, generation_status=generation_status,
             )
         reply_cautions = _reply_cautions(primary, order_ids, has_attachment, _topic(request.message, best), reply_draft)
@@ -230,6 +264,6 @@ class DecisionService:
             evidence_ids=[unit.knowledge_id for unit in candidates],
             missing_facts=missing_facts,
             risk_flags=output_risks, operator_signals=signals,
-            knowledge_snapshot="sqlite-local", context_revision=int(conversation.get("context_revision", 0)),
+            knowledge_snapshot="sqlite-local", context_revision=context_revision,
             model_name=model_name, generation_status=generation_status,
         )

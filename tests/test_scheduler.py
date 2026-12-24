@@ -146,7 +146,30 @@ def test_scheduler_max_wait_flushes_before_quiet_window_elapses(tmp_path):
         assert elapsed < 0.5
         assert len(store.list_decisions(session_id)) == 1
 
-    asyncio.run(scenario())
+        asyncio.run(scenario())
+
+
+def _fact_event(conversation_id: str, message_type: str, key: str, fact: dict) -> dict:
+    now = datetime.now(UTC)
+    return {
+        "schema_version": "1.0",
+        "event_id": f"evt_{uuid4().hex}",
+        "message_type": message_type,
+        "producer": "test-collector",
+        "producer_instance": "vm-01",
+        "trace_id": f"trace_{uuid4().hex}",
+        "occurred_at": now.isoformat(),
+        "sent_at": now.isoformat(),
+        "sequence": 1,
+        "idempotency_key": f"fact|{uuid4().hex}",
+        "payload": {
+            "platform": "qianniu",
+            "shop_id": "shop-001",
+            "account_id": "agent-001",
+            "conversation_id": conversation_id,
+            key: fact,
+        },
+    }
 
 
 def test_scheduler_injects_recent_conversation_history(tmp_path):
@@ -166,8 +189,73 @@ def test_scheduler_injects_recent_conversation_history(tmp_path):
         await scheduler.submit(session_id, revision)
         await asyncio.sleep(0.04)
         assert len(decision_service.requests) == 1
-        history = decision_service.requests[0].history
-        assert [item.text for item in history] == ["收到货破损严重", "收货要多久"]
-        assert [item.actor_type for item in history] == ["customer", "customer"]
+        request = decision_service.requests[0]
+        assert request.message == "收货要多久"
+        assert request.context_revision == revision
+        history = request.history
+        assert [item.text for item in history] == ["收到货破损严重"]
+        assert [item.actor_type for item in history] == ["customer"]
+        assert history[0].message_id
+
+    asyncio.run(scenario())
+
+
+def test_scheduler_refreshes_pending_decision_after_fact_update(tmp_path):
+    async def scenario() -> None:
+        store = SQLiteStore(tmp_path / "refresh.sqlite3")
+        conversation_id = f"conv-{uuid4().hex}"
+        store.add_knowledge(_knowledge())
+        first = store.ingestion.ingest_standard(_event(conversation_id, "物流怎么还没到？"))
+        session_id = first.session_id
+        assert session_id
+        decision_service = CapturingDecisionService()
+        scheduler = DecisionScheduler(
+            store,
+            decision_service=decision_service,
+            hub=RecordingHub(),
+            quiet_window_ms=30,
+            max_wait_ms=200,
+        )
+        revision = int(store.get_session(session_id)["revision"])
+        await scheduler.submit(session_id, revision)
+        store.ingestion.ingest_standard(
+            _fact_event(
+                conversation_id,
+                "platform.logistics.updated",
+                "logistics",
+                {"order_id": "order-1", "status": "IN_TRANSIT", "company": "Example Express"},
+            )
+        )
+        updated_revision = int(store.get_session(session_id)["revision"])
+        assert updated_revision == revision + 1
+        await scheduler.refresh_if_pending(session_id, updated_revision)
+        await asyncio.sleep(0.08)
+        assert len(decision_service.requests) == 1
+        request = decision_service.requests[0]
+        assert request.context_revision == updated_revision
+        assert request.order_ids == ["order-1"]
+        assert decision_service.requests[0].message == "物流怎么还没到？"
+
+    asyncio.run(scenario())
+
+
+def test_scheduler_history_uses_latest_messages_and_excludes_current(tmp_path):
+    async def scenario() -> None:
+        store = SQLiteStore(tmp_path / "history-latest.sqlite3")
+        conversation_id = f"conv-{uuid4().hex}"
+        for index in range(105):
+            store.ingestion.ingest_standard(_event(conversation_id, f"消息-{index}", sequence=index))
+        session_id = store.get_session_by_identity("qianniu", "shop-001", "agent-001", conversation_id)["session_id"]
+        decision_service = CapturingDecisionService()
+        scheduler = DecisionScheduler(
+            store, decision_service=decision_service, hub=RecordingHub(), quiet_window_ms=10, max_wait_ms=100
+        )
+        revision = int(store.get_session(session_id)["revision"])
+        await scheduler.submit(session_id, revision)
+        await asyncio.sleep(0.04)
+        assert len(decision_service.requests) == 1
+        request = decision_service.requests[0]
+        assert request.message == "消息-104"
+        assert [item.text for item in request.history] == [f"消息-{index}" for index in range(92, 104)]
 
     asyncio.run(scenario())

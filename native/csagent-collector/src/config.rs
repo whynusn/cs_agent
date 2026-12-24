@@ -20,9 +20,14 @@ pub struct CollectorConfig {
     pub shop_id: String,
     pub operator_account: String,
     pub operator_user_id: String,
+    /// Seller id embedded in Qianniu conversation ids (`<buyer>.1-<seller>.1#...`).
+    pub seller_id: String,
 
     pub memory_enabled: bool,
     pub process_names: Vec<String>,
+    pub renderer_enabled: bool,
+    pub renderer_process_names: Vec<String>,
+    pub renderer_scan_interval_ms: u64,
     pub signature_text: String,
     pub json_parser_enabled: bool,
     pub fast_interval_ms: u64,
@@ -74,6 +79,7 @@ impl CollectorConfig {
             shop_id: "unknown-shop".to_string(),
             operator_account: user_name(),
             operator_user_id: String::new(),
+            seller_id: String::new(),
 
             memory_enabled: true,
             process_names: vec![
@@ -82,6 +88,9 @@ impl CollectorConfig {
                 "AliWorkbench".to_string(),
                 "QianniuLikeTarget64".to_string(),
             ],
+            renderer_enabled: true,
+            renderer_process_names: vec!["AliRender".to_string()],
+            renderer_scan_interval_ms: 15_000,
             signature_text: "QNLKMSG".to_string(),
             json_parser_enabled: true,
             fast_interval_ms: 250,
@@ -118,6 +127,7 @@ impl CollectorConfig {
         let env_shop_id = env_string("CS_AGENT_SHOP_ID", "");
         let env_operator = env_string("CS_AGENT_OPERATOR_ACCOUNT", "");
         let env_operator_user_id = env_string("CS_AGENT_OPERATOR_USER_ID", "");
+        let env_seller_id = env_string("CS_AGENT_SELLER_ID", "");
         let env_instance = env_string("CS_AGENT_PRODUCER_INSTANCE", "");
 
         config.server_url = get_string(&map, "server.url", &config.server_url)
@@ -138,6 +148,11 @@ impl CollectorConfig {
         ]);
         config.operator_user_id =
             get_string(&map, "collector.operator_user_id", &env_operator_user_id);
+        config.seller_id = first_non_empty_option([
+            map_value(&map, "collector.seller_id"),
+            (!env_seller_id.is_empty()).then_some(env_seller_id.clone()),
+            Some(config.seller_id.clone()),
+        ]);
         config.producer_instance = first_non_empty_option([
             map_value(&map, "collector.instance"),
             (!env_instance.is_empty()).then_some(env_instance.clone()),
@@ -146,6 +161,19 @@ impl CollectorConfig {
 
         config.memory_enabled = get_bool(&map, "memory.enabled", config.memory_enabled);
         config.process_names = get_list(&map, "memory.process_names", &config.process_names);
+        config.renderer_enabled =
+            get_bool(&map, "memory.renderer_enabled", config.renderer_enabled);
+        config.renderer_process_names = get_list(
+            &map,
+            "memory.renderer_process_names",
+            &config.renderer_process_names,
+        );
+        config.renderer_scan_interval_ms = get_number(
+            &map,
+            "memory.renderer_scan_interval_ms",
+            config.renderer_scan_interval_ms,
+        )
+        .max(250);
         config.signature_text = get_string(&map, "memory.signature_text", &config.signature_text);
         config.json_parser_enabled = get_bool(
             &map,
@@ -238,6 +266,19 @@ impl CollectorConfig {
             .unwrap_or(image_name)
             .to_ascii_lowercase();
         self.process_names.iter().any(|name| {
+            let name = name.trim().to_ascii_lowercase();
+            image == name || image == format!("{name}.exe")
+        })
+    }
+
+    /// Detect an AliRender-family process by executable image name.
+    pub fn matches_renderer_process_name(&self, image_name: &str) -> bool {
+        let image = image_name
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(image_name)
+            .to_ascii_lowercase();
+        self.renderer_process_names.iter().any(|name| {
             let name = name.trim().to_ascii_lowercase();
             image == name || image == format!("{name}.exe")
         })
@@ -420,12 +461,15 @@ mod tests {
         assert!(config.matches_process_name("AliWorkbench.exe"));
         assert!(config.matches_process_name("aliworkbench"));
         assert!(!config.matches_process_name("explorer.exe"));
+        assert!(config.matches_renderer_process_name("AliRender.exe"));
+        assert!(config.matches_renderer_process_name("alirender"));
+        assert!(!config.matches_renderer_process_name("AliWorkbench.exe"));
     }
 
     #[test]
     fn parses_csharp_compatible_ini_sections() {
         let path = write_ini(
-            "# comment\n[server]\nurl = http://127.0.0.1:9000/\ntoken = secret\ntimeout_ms = 3000\n\n[collector]\nid = vm-test\nshop_id = shop-123\noperator_account = op-1\n\n[memory]\nfast_interval_ms = 120\nmax_events_per_full_scan = 33\n\n[uia]\nenabled = false\n\n[udp]\nenabled = true\nport = 9443\n\n[log]\ndirectory = /tmp/csagent-test-logs\n",
+            "# comment\n[server]\nurl = http://127.0.0.1:9000/\ntoken = secret\ntimeout_ms = 3000\n\n[collector]\nid = vm-test\nshop_id = shop-123\noperator_account = op-1\n\n[memory]\nfast_interval_ms = 120\nmax_events_per_full_scan = 33\nrenderer_enabled = false\nrenderer_process_names = AliRender,CustomRender\nrenderer_scan_interval_ms = 1500\n\n[uia]\nenabled = false\n\n[udp]\nenabled = true\nport = 9443\n\n[log]\ndirectory = /tmp/csagent-test-logs\n",
         );
         let args = vec!["-c".to_string(), path.to_string_lossy().into_owned()];
         let config = CollectorConfig::load(&args);
@@ -438,6 +482,12 @@ mod tests {
         assert_eq!(config.operator_account, "op-1");
         assert_eq!(config.fast_interval_ms, 120);
         assert_eq!(config.max_events_per_scan, 33);
+        assert!(!config.renderer_enabled);
+        assert_eq!(
+            config.renderer_process_names,
+            vec!["AliRender".to_string(), "CustomRender".to_string()]
+        );
+        assert_eq!(config.renderer_scan_interval_ms, 1500);
         assert!(!config.uia_enabled);
         assert!(config.udp_enabled);
         assert_eq!(config.udp_port, 9443);

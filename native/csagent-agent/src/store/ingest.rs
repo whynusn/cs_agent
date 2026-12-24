@@ -103,6 +103,10 @@ impl Store {
             }
         };
 
+        let is_order_or_logistics_fact = matches!(
+            event.message_type.as_str(),
+            "platform.order.updated" | "platform.logistics.updated"
+        );
         let actor = event.payload.actor.as_ref();
         let operator = event.is_operator_message();
         let sender_role = if operator { "agent" } else { "customer" };
@@ -123,23 +127,25 @@ impl Store {
             .unwrap_or_else(|| event.idempotency_key.clone());
         let new_revision = old_revision + 1;
 
-        transaction.execute(
-            "INSERT INTO messages(event_id, session_id, source_message_id, sender_role, sender_id, receiver_id, direction, message_type, text, occurred_at, sequence) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                event.event_id,
-                session_id,
-                source_message_id,
-                sender_role,
-                sender_id,
-                receiver_id,
-                if operator { "out" } else { "in" },
-                message_type,
-                text,
-                event.occurred_at,
-                event.sequence
-            ],
-        )?;
+        if !is_order_or_logistics_fact {
+            transaction.execute(
+                "INSERT INTO messages(event_id, session_id, source_message_id, sender_role, sender_id, receiver_id, direction, message_type, text, occurred_at, sequence) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    event.event_id,
+                    session_id,
+                    source_message_id,
+                    sender_role,
+                    sender_id,
+                    receiver_id,
+                    if operator { "out" } else { "in" },
+                    message_type,
+                    text,
+                    event.occurred_at,
+                    event.sequence
+                ],
+            )?;
+        }
         transaction.execute(
             "INSERT INTO processed_events(event_id, idempotency_key, session_id, accepted_at) VALUES(?1, ?2, ?3, ?4)",
             params![event.event_id, event.idempotency_key, session_id, now],
@@ -151,7 +157,7 @@ impl Store {
 
         // A buyer message is the only trigger for a local draft in the native
         // MVP.  Operator replies are ingested but never generate new drafts.
-        if !operator && !text.trim().is_empty() {
+        if !is_order_or_logistics_fact && !operator && !text.trim().is_empty() {
             let push = OverlayPush {
                 push_type: "decision".to_string(),
                 push_id: new_id("push"),

@@ -20,6 +20,8 @@ pub enum SendError {
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("server rejected event {event_id} ({code})")]
+    Rejected { event_id: String, code: String },
 }
 
 /// Submit events and persist failed batches for a later retry.
@@ -88,21 +90,39 @@ impl Sender {
     ) -> Result<EventBatchResponse, SendError> {
         metrics::global().record_post_attempt();
         match self.post_json_raw(path, body) {
-            Ok(bytes) => match serde_json::from_slice::<EventBatchResponse>(&bytes) {
-                Ok(response) => {
-                    metrics::global().record_post_success();
-                    Ok(response)
-                }
-                Err(error) => {
-                    metrics::global().record_post_failure();
-                    self.persist_failed(events, &error.to_string())?;
-                    Err(error.into())
-                }
-            },
+            Ok(bytes) => self.parse_response(&bytes, events),
             Err(error) => {
                 metrics::global().record_post_failure();
                 self.persist_failed(events, &error.to_string())?;
                 Err(error)
+            }
+        }
+    }
+
+    fn parse_response(
+        &self,
+        bytes: &[u8],
+        events: &[PlatformEvent],
+    ) -> Result<EventBatchResponse, SendError> {
+        match serde_json::from_slice::<EventBatchResponse>(bytes) {
+            Ok(response) if response.rejected.is_empty() => {
+                metrics::global().record_post_success();
+                Ok(response)
+            }
+            Ok(response) => {
+                metrics::global().record_post_failure();
+                let rejected = &response.rejected[0];
+                let error = SendError::Rejected {
+                    event_id: rejected.event_id.clone(),
+                    code: rejected.code.clone(),
+                };
+                self.persist_failed(events, &error.to_string())?;
+                Err(error)
+            }
+            Err(error) => {
+                metrics::global().record_post_failure();
+                self.persist_failed(events, &error.to_string())?;
+                Err(error.into())
             }
         }
     }
@@ -150,4 +170,102 @@ pub(crate) fn uuid_like() -> u64 {
         .map(|value| value.subsec_nanos() as u64)
         .unwrap_or(0);
     nanos ^ (crate::logging::now_millis().rotate_left(17))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csagent_proto::{
+        Actor, MessageContent, PlatformEventPayload, RejectedEvent, PROTOCOL_VERSION,
+    };
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "csagent-sender-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn event(event_id: &str) -> PlatformEvent {
+        PlatformEvent {
+            schema_version: PROTOCOL_VERSION.to_string(),
+            event_id: event_id.to_string(),
+            message_type: "platform.message.created".to_string(),
+            producer: "csagent-native-collector".to_string(),
+            producer_instance: "test".to_string(),
+            trace_id: None,
+            causation_id: None,
+            occurred_at: "2026-11-27T00:00:00.000Z".to_string(),
+            sent_at: "2026-11-27T00:00:00.000Z".to_string(),
+            sequence: 1,
+            idempotency_key: event_id.to_string(),
+            payload: PlatformEventPayload {
+                platform: "taobao".to_string(),
+                shop_id: "shop-1".to_string(),
+                account_id: Some("operator-1".to_string()),
+                buyer_id: Some("buyer-1".to_string()),
+                conversation_id: Some("conversation-1".to_string()),
+                actor: Some(Actor {
+                    actor_type: "customer".to_string(),
+                    id: "buyer-1".to_string(),
+                }),
+                message: Some(MessageContent {
+                    source_message_id: event_id.to_string(),
+                    message_type: "text".to_string(),
+                    text: "hello".to_string(),
+                    attachments: None,
+                }),
+                order: None,
+                logistics: None,
+                source: None,
+            },
+        }
+    }
+
+    fn sender_and_outbox(root: &Path) -> (Sender, Arc<OutboxStore>) {
+        let mut config = CollectorConfig::load(&[]);
+        config.server_url = "http://127.0.0.1:1".to_string();
+        let outbox = Arc::new(OutboxStore::new(root, 10, 1024 * 1024));
+        (Sender::new(config, outbox.clone()), outbox)
+    }
+
+    #[test]
+    fn rejected_2xx_ack_keeps_single_event_persisted_for_retry() {
+        let root = temp_dir("rejected-ack");
+        let (sender, outbox) = sender_and_outbox(&root);
+        let event = event("evt-rejected");
+        let body = serde_json::json!({
+            "batch_id": "batch-rejected",
+            "accepted": [],
+            "duplicates": [],
+            "rejected": [RejectedEvent {
+                event_id: event.event_id.clone(),
+                code: "VALIDATION_ERROR".to_string(),
+                message: "payload is invalid".to_string(),
+            }],
+            "server_time": "2026-11-27T00:00:00.000Z",
+        });
+
+        let error = sender
+            .parse_response(
+                &serde_json::to_vec(&body).expect("ack serializes"),
+                std::slice::from_ref(&event),
+            )
+            .expect_err("a rejected event is not successful delivery");
+
+        assert!(matches!(
+            error,
+            SendError::Rejected { event_id, code }
+                if event_id == "evt-rejected" && code == "VALIDATION_ERROR"
+        ));
+        assert_eq!(outbox.load(), vec![event]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ from cs_agent.decision.graph import (
     create_decision_service,
 )
 from cs_agent.decision.legacy import DecisionService
+from cs_agent.llm.gateway import LLMGateway
 from cs_agent.llm.legacy import decision_prompt
 from cs_agent.schemas import DecisionRequest, KnowledgeUnit
 from cs_agent.storage.sqlite import SQLiteStore
@@ -120,15 +122,184 @@ def test_langgraph_graph_definition_is_linear_and_complete():
 def test_decision_prompt_injects_recent_history_and_tool_results():
     _, user = decision_prompt(
         "当前消息",
-        [{"title": "知识", "kind": "template", "content": "内容"}],
+        [{"knowledge_id": "kn_1", "version": 2, "title": "知识", "kind": "template", "content": "内容",
+          "conditions": ["条件"], "constraints": ["约束"], "notes": "备注", "risk_flags": ["high_risk_claim"]}],
         {"order_ids": ["order-1"]},
-        history=[{"actor_type": "customer", "text": "历史消息"}],
+        history=[{"message_id": "mid-1", "actor_type": "customer", "actor_id": "buyer-secret", "text": "历史消息"}],
         tool_results=[{"tool": "product_cost_query", "status": "ok", "data": {"cost": 128.5}}],
+        order_ids=["order-1"],
+        product_ids=["product-1"],
+        missing_facts=["订单关联未完成"],
+        risk_flags=["high_risk_claim"],
+        reply_cautions=["先确认图片"],
+        attachment_count=1,
     )
     assert "近期对话" in user
     assert "历史消息" in user
     assert "工具结果" in user
     assert "product_cost_query" in user
+    payload = json.loads(user)
+    assert payload["近期对话"][0]["message_id"] == "mid-1"
+    assert "actor_id" not in payload["近期对话"][0]
+    assert payload["风险与缺失事实"] == {
+        "missing_facts": ["订单关联未完成"],
+        "risk_flags": ["high_risk_claim"],
+        "reply_cautions": ["先确认图片"],
+    }
+    assert payload["知识证据"][0]["notes"] == "备注"
+    assert payload["知识证据"][0]["version"] == 2
+    assert payload["附件"] == {"count": 1, "images_loaded": 0}
+
+
+def test_decision_prompt_whitelists_conversation_and_selects_current_order_fact():
+    conversation = {
+        "conversation_id": "conv-secret",
+        "platform": "qianniu",
+        "shop_id": "shop-secret",
+        "buyer_id": "buyer-secret",
+        "operator_account": "operator-secret",
+        "collector_id": "collector-secret",
+        "context_revision": 9,
+        "association_status": "confirmed",
+        "order_ids": ["order-1"],
+        "product_ids": ["sku-1"],
+        "facts": {
+            "order": {"kind": "order", "order_id": "order-1", "status": "PAID"},
+            "logistics": {"kind": "logistics", "order_id": "order-other", "status": "SHIPPED"},
+        },
+        "last_message": "旧消息",
+        "attachments": [{"attachment_id": "att_1", "uri": "https://example.invalid/private"}],
+        "customer_profile": {"phone": "private"},
+    }
+    _, user = decision_prompt(
+        "我的订单怎么样了？",
+        [],
+        conversation,
+        order_ids=["order-1"],
+        product_ids=["sku-1"],
+    )
+    payload = json.loads(user)
+    assert payload["会话事实"] == {
+        "order_ids": ["order-1"],
+        "product_ids": ["sku-1"],
+        "association_status": "confirmed",
+        "facts": [{"kind": "order", "order_id": "order-1", "status": "PAID"}],
+    }
+    for forbidden in (
+        "conv-secret",
+        "shop-secret",
+        "buyer-secret",
+        "operator-secret",
+        "collector-secret",
+        "order_other",
+        "private",
+        "last_message",
+    ):
+        assert forbidden not in user
+
+
+def test_follow_up_retrieval_uses_recent_customer_history(tmp_path):
+    store = SQLiteStore(tmp_path / "retrieval-history.sqlite3")
+    knowledge = KnowledgeUnit(
+        knowledge_id=f"kn_{uuid4().hex[:16]}",
+        tenant_id="default",
+        kind="template",
+        title="商品划痕处理",
+        trigger="划痕 破损",
+        content="实在是很不好意思亲亲，这边核实后为您处理。",
+        conditions=["客户反馈商品划痕或破损"],
+        constraints=["不得直接承诺金额"],
+        notes="确认破损范围",
+        risk_flags=[],
+        status="published",
+        created_at=datetime.now(UTC),
+    )
+    store.add_knowledge(knowledge)
+    request = DecisionRequest(
+        platform="manual",
+        shop_id="shop-test",
+        conversation_id=f"conv-{uuid4().hex}",
+        message="怎么处理",
+        order_ids=["order-1"],
+        history=[{"actor_type": "customer", "text": "床收到时有划痕"}],
+    )
+    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    assert knowledge.knowledge_id in result.evidence_ids
+
+
+def test_fact_mismatch_is_reported_as_missing_fact(tmp_path):
+    store = SQLiteStore(tmp_path / "fact-mismatch.sqlite3")
+    conversation_id = f"conv-{uuid4().hex}"
+    store.connection.execute(
+        "INSERT INTO conversations (conversation_id, revision, payload) VALUES (?, ?, ?)",
+        (
+            conversation_id,
+            1,
+            json.dumps(
+                {
+                    "conversation_id": conversation_id,
+                    "association_status": "confirmed",
+                    "order_ids": ["order-1"],
+                    "facts": {"order": {"kind": "order", "order_id": "order-2", "status": "PAID"}},
+                }
+            ),
+        ),
+    )
+    store.connection.commit()
+    marker = f"破损处理-{uuid4().hex}"
+    store.add_knowledge(_knowledge(marker))
+    request = DecisionRequest(
+        platform="manual",
+        shop_id="shop-test",
+        conversation_id=conversation_id,
+        message=marker,
+        order_ids=["order-1"],
+    )
+    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    assert "当前订单事实缺失" in result.missing_facts
+    assert result.decision == "ask"
+
+
+def test_stale_conversation_attachment_does_not_block_llm_on_text_turn(tmp_path, monkeypatch):
+    store = SQLiteStore(tmp_path / "stale-attachment.sqlite3")
+    marker = f"附件后续文本-{uuid4().hex}"
+    store.add_knowledge(_knowledge(marker))
+    store.set_setting("llm.enabled", "true")
+    store.set_setting("llm.provider", "openai_compatible")
+    store.set_setting("llm.model", "test-model")
+    store.set_setting("llm.base_url", "http://example.invalid/v1")
+    conversation_id = f"conv-{uuid4().hex}"
+    store.connection.execute(
+        "INSERT INTO conversations (conversation_id, revision, payload) VALUES (?, ?, ?)",
+        (
+            conversation_id,
+            1,
+            json.dumps(
+                {
+                    "conversation_id": conversation_id,
+                    "attachments": [{"attachment_id": "att_old", "content_type": "image/jpeg", "uri": "x"}],
+                    "order_ids": ["order-1"],
+                }
+            ),
+        ),
+    )
+    store.connection.commit()
+
+    async def fake_complete(self, *, system, user, capability="decision", purpose="decision"):
+        return "模型生成的草稿"
+
+    monkeypatch.setattr(LLMGateway, "complete_with_legacy_fallback", fake_complete)
+    request = DecisionRequest(
+        platform="manual",
+        shop_id="shop-test",
+        conversation_id=conversation_id,
+        message=marker,
+        order_ids=["order-1"],
+    )
+    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    assert result.generation_status == "llm_grounded"
+    assert result.reply_draft == "模型生成的草稿"
+    assert not any(signal.code == "ATTACHMENT_REVIEW_REQUIRED" for signal in result.operator_signals)
 
 
 def test_factory_selects_langgraph_by_default_and_supports_legacy(tmp_path, monkeypatch):

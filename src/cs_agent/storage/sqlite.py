@@ -21,6 +21,24 @@ def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def _merge_ids(previous: Any, current: Any) -> list[str]:
+    """Merge conversation IDs in first-seen order without coercing malformed values."""
+
+    merged: list[str] = []
+    seen: set[str] = set()
+    for values in (previous, current):
+        if not isinstance(values, (list, tuple)):
+            continue
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            normalized = value.strip()
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                merged.append(normalized)
+    return merged
+
+
 class SQLiteStore:
     """Thread-safe SQLite store with JSON payloads and simple indexed fields."""
 
@@ -1188,10 +1206,13 @@ class SQLiteStore:
         with self._lock:
             rows = self._connection.execute(
                 """
-                SELECT * FROM session_messages
-                WHERE session_id = ?
+                SELECT * FROM (
+                    SELECT * FROM session_messages
+                    WHERE session_id = ?
+                    ORDER BY occurred_at DESC, event_id DESC
+                    LIMIT ?
+                )
                 ORDER BY occurred_at, event_id
-                LIMIT ?
                 """,
                 (session_id, limit),
             ).fetchall()
@@ -1445,8 +1466,50 @@ class SQLiteStore:
             ).fetchone()
             previous = json.loads(row["payload"]) if row else {}
             revision = int(row["revision"]) + 1 if row else 1
-            order_ids = event.order_ids or previous.get("order_ids", [])
+            order_ids = _merge_ids(previous.get("order_ids"), event.order_ids)
+            order_item_ids = _merge_ids(previous.get("order_item_ids"), event.order_item_ids)
+            product_ids = _merge_ids(previous.get("product_ids"), event.product_ids)
             association_status = "confirmed" if len(order_ids) == 1 else "ambiguous" if order_ids else "missing"
+            fact = event.payload.get("fact") if isinstance(event.payload, dict) else None
+            previous_facts = previous.get("facts")
+            facts = dict(previous_facts) if isinstance(previous_facts, dict) else {}
+            previous_by_order = previous.get("facts_by_order")
+            facts_by_order: dict[str, dict[str, Any]] = {}
+            if isinstance(previous_by_order, dict):
+                for order_id_key, entry in previous_by_order.items():
+                    if isinstance(order_id_key, str) and isinstance(entry, dict):
+                        facts_by_order[order_id_key] = dict(entry)
+            previous_timestamps = previous.get("fact_timestamps")
+            fact_timestamps: dict[str, str] = {}
+            if isinstance(previous_timestamps, dict):
+                for key, value in previous_timestamps.items():
+                    if isinstance(key, str) and isinstance(value, str) and value:
+                        fact_timestamps[key] = value
+            fact_kind = fact.get("kind") if isinstance(fact, dict) else None
+            if isinstance(fact_kind, str) and fact_kind in {"order", "logistics"} and isinstance(fact, dict):
+                occurred = event.occurred_at
+                if occurred.tzinfo is None:
+                    occurred = occurred.replace(tzinfo=UTC)
+                incoming_ts = occurred.astimezone(UTC).isoformat()
+                fact_order_id = str(fact.get("order_id") or "") or "_"
+                order_key = f"{fact_kind}:{fact_order_id}"
+                if incoming_ts >= fact_timestamps.get(order_key, ""):
+                    facts_by_order.setdefault(fact_order_id, {})[fact_kind] = fact
+                    fact_timestamps[order_key] = incoming_ts
+                    if incoming_ts >= fact_timestamps.get(fact_kind, ""):
+                        facts[fact_kind] = fact
+                        fact_timestamps[fact_kind] = incoming_ts
+            is_message_event = event.event_type == "message"
+            attachments = (
+                [item.model_dump() for item in event.attachments]
+                if is_message_event
+                else previous.get("attachments", [])
+            )
+            last_message = (
+                event.message_text or ""
+                if is_message_event
+                else previous.get("last_message", "")
+            )
             state = {
                 **previous,
                 "conversation_id": event.conversation_id,
@@ -1457,10 +1520,13 @@ class SQLiteStore:
                 "buyer_id": event.buyer_id or previous.get("buyer_id"),
                 "customer_profile": event.payload.get("customer_profile") or previous.get("customer_profile", {}),
                 "order_ids": order_ids,
-                "order_item_ids": event.order_item_ids or previous.get("order_item_ids", []),
-                "product_ids": event.product_ids or previous.get("product_ids", []),
-                "last_message": event.message_text or previous.get("last_message"),
-                "attachments": [item.model_dump() for item in event.attachments] or previous.get("attachments", []),
+                "order_item_ids": order_item_ids,
+                "product_ids": product_ids,
+                "facts": facts,
+                "facts_by_order": facts_by_order,
+                "fact_timestamps": fact_timestamps,
+                "last_message": last_message,
+                "attachments": attachments,
                 "association_status": association_status,
                 "context_revision": revision,
                 "updated_at": _utc_now().isoformat(),

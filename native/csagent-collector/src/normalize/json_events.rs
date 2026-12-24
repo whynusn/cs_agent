@@ -158,6 +158,7 @@ pub fn parse_json_like(
             platform: config.platform.clone(),
             shop_id: config.shop_id.clone(),
             account_id: Some(operator_account),
+            buyer_id: buyer.clone(),
             conversation_id: Some(conversation),
             actor: Some(Actor {
                 actor_type: if outgoing { "agent" } else { "customer" }.to_string(),
@@ -173,6 +174,8 @@ pub fn parse_json_like(
                 text: content,
                 attachments: None,
             }),
+            order: None,
+            logistics: None,
             source: Some(serde_json::json!({
                 "detection_source": "memory_json",
                 "memory_address": format!("{address:016x}"),

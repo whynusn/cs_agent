@@ -290,6 +290,7 @@ class CollectorHeartbeat(BaseModel):
     hostname: str | None = None
     queue_length: int = 0
     memory_status: str | None = None
+    renderer_status: str | None = None
     uia_status: str | None = None
     max_pending_events: int | None = None
     outbox_files: int | None = None
@@ -301,10 +302,12 @@ class CollectorHeartbeat(BaseModel):
 class DecisionHistoryItem(BaseModel):
     """One prior turn injected into grounded decision context."""
 
+    message_id: str | None = None
     actor_type: str = "customer"
     actor_id: str | None = None
     occurred_at: str | None = None
     text: str = ""
+    attachment_count: int = 0
 
 
 class DecisionRequest(BaseModel):
@@ -320,6 +323,7 @@ class DecisionRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     reply_count: int = Field(default=1, ge=1, le=5)
     history: list[DecisionHistoryItem] = Field(default_factory=list)
+    context_revision: int | None = None
 
 
 class OperatorSignal(BaseModel):

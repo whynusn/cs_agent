@@ -57,6 +57,59 @@ pub struct MessageContent {
     pub attachments: Option<Vec<serde_json::Value>>,
 }
 
+/// One normalized order line item extracted from an order card.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderItem {
+    pub product_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<u64>,
+}
+
+/// Normalized order fact extracted from a platform response.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderFact {
+    pub order_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default)]
+    pub product_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pay_time: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<OrderItem>,
+}
+
+/// One normalized logistics tracking node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogisticsNode {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub time: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// Normalized logistics fact extracted from a platform response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogisticsFact {
+    pub order_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub company: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mail_no: String,
+    #[serde(default)]
+    pub nodes: Vec<LogisticsNode>,
+}
+
 /// Payload for the subset of platform events handled by the native agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlatformEventPayload {
@@ -65,11 +118,17 @@ pub struct PlatformEventPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Actor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<MessageContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<OrderFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logistics: Option<LogisticsFact>,
     /// Preserve collector-specific evidence without making it canonical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<serde_json::Value>,
@@ -238,7 +297,14 @@ impl PlatformEvent {
         if self.idempotency_key.trim().is_empty() {
             return Err(ProtoError::EmptyField("idempotency_key"));
         }
-        if self.message_type != "platform.message.created" {
+        const SUPPORTED: [&str; 5] = [
+            "platform.message.created",
+            "platform.customer.updated",
+            "platform.order.updated",
+            "platform.logistics.updated",
+            "platform.attachment.created",
+        ];
+        if !SUPPORTED.contains(&self.message_type.as_str()) {
             return Err(ProtoError::UnsupportedMessageType(
                 self.message_type.clone(),
             ));
@@ -248,6 +314,27 @@ impl PlatformEvent {
         }
         if self.payload.shop_id.trim().is_empty() {
             return Err(ProtoError::EmptyField("payload.shop_id"));
+        }
+        match self.message_type.as_str() {
+            "platform.order.updated"
+                if self
+                    .payload
+                    .order
+                    .as_ref()
+                    .is_none_or(|order| order.order_id.trim().is_empty()) =>
+            {
+                return Err(ProtoError::EmptyField("payload.order.order_id"));
+            }
+            "platform.logistics.updated"
+                if self
+                    .payload
+                    .logistics
+                    .as_ref()
+                    .is_none_or(|logistics| logistics.order_id.trim().is_empty()) =>
+            {
+                return Err(ProtoError::EmptyField("payload.logistics.order_id"));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -368,6 +455,7 @@ mod tests {
                 platform: "taobao".to_string(),
                 shop_id: "shop-1".to_string(),
                 account_id: Some("op-1".to_string()),
+                buyer_id: Some("buyer-1".to_string()),
                 conversation_id: Some("conv-1".to_string()),
                 actor: Some(Actor {
                     actor_type: "customer".to_string(),
@@ -379,6 +467,8 @@ mod tests {
                     text: "hello".to_string(),
                     attachments: None,
                 }),
+                order: None,
+                logistics: None,
                 source: None,
             },
         }

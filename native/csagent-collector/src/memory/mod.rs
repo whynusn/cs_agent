@@ -7,6 +7,9 @@
 mod patterns;
 #[cfg(windows)]
 mod regions;
+mod renderer;
+
+pub use renderer::RendererCollector;
 
 use std::sync::Arc;
 

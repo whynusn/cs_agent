@@ -89,6 +89,14 @@ class DecisionScheduler:
             raise ValueError("session not found")
         await self._make_decision(session_id, int(session["revision"]))
 
+    async def refresh_if_pending(self, session_id: str, revision: int | None = None) -> None:
+        """Re-run an already queued decision after non-message context updates."""
+
+        existing = self._pending.get(session_id)
+        if existing is None or existing.task.done():
+            return
+        await self.submit(session_id, revision)
+
     async def _run(self, session_id: str, revision: int, delay: float) -> None:
         try:
             if delay:
@@ -136,6 +144,11 @@ class DecisionScheduler:
             for item in latest.get("attachments") or []:
                 if isinstance(item, dict) and item.get("attachment_id"):
                     attachments.append(str(item["attachment_id"]))
+        latest_event_id = str(latest.get("event_id") or "") if latest else ""
+        prior_messages = [
+            item for item in messages
+            if not latest_event_id or str(item.get("event_id") or "") != latest_event_id
+        ]
         request = DecisionRequest(
             tenant_id="default",
             platform=str(session["platform"]),
@@ -146,14 +159,17 @@ class DecisionScheduler:
             product_ids=[str(item) for item in conversation.get("product_ids", [])],
             attachment_ids=attachments,
             reply_count=1,
+            context_revision=revision,
             history=[
                 DecisionHistoryItem(
+                    message_id=str(item.get("source_message_id") or "") or None,
                     actor_type=str(item.get("actor_type") or "system"),
                     actor_id=str(item["actor_id"]) if item.get("actor_id") else None,
                     occurred_at=str(item.get("occurred_at") or "") or None,
                     text=str(item.get("text") or ""),
+                    attachment_count=len(item.get("attachments") or []),
                 )
-                for item in messages[-12:]
+                for item in prior_messages[-12:]
             ],
         )
         try:

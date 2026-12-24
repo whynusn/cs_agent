@@ -5,7 +5,9 @@
 //! with canonical buyer/operator identities.
 
 pub mod dedup;
+pub mod fact_events;
 pub mod identity;
 pub mod json_events;
 pub mod msgpack;
 pub mod msgpack_events;
+pub mod order_cards;

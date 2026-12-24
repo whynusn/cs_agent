@@ -23,6 +23,7 @@
         "platform": {"type": "string", "minLength": 1},
         "shop_id": {"type": "string", "minLength": 1},
         "account_id": {"type": "string"},
+        "buyer_id": {"type": "string"},
         "conversation_id": {"type": "string"},
         "actor": {
           "type": "object",
@@ -35,6 +36,51 @@
             "type": {"type": "string"},
             "text": {"type": "string"},
             "attachments": {"type": "array", "items": {"type": "object"}}
+          }
+        },
+        "order": {
+          "type": "object",
+          "required": ["order_id"],
+          "properties": {
+            "order_id": {"type": "string", "minLength": 1},
+            "status": {"type": "string"},
+            "product_ids": {"type": "array", "items": {"type": "string"}},
+            "amount": {"type": ["number", "null"]},
+            "pay_time": {"type": "string"},
+            "created_at": {"type": "string"},
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["product_id"],
+                "properties": {
+                  "product_id": {"type": "string", "minLength": 1},
+                  "title": {"type": "string"},
+                  "price": {"type": ["number", "null"]},
+                  "quantity": {"type": ["integer", "null"]}
+                }
+              }
+            }
+          }
+        },
+        "logistics": {
+          "type": "object",
+          "required": ["order_id"],
+          "properties": {
+            "order_id": {"type": "string", "minLength": 1},
+            "company": {"type": "string"},
+            "status": {"type": "string"},
+            "mail_no": {"type": "string"},
+            "nodes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "time": {"type": "string"},
+                  "description": {"type": "string"}
+                }
+              }
+            }
           }
         },
         "source": {"type": "object"}

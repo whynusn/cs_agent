@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import mimetypes
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -13,6 +14,7 @@ from cs_agent.api.deps import (
     authenticate_collector,
     get_store,
     is_outbound_customer_service_message,
+    refresh_pending_decision,
     schedule_decision,
 )
 from cs_agent.ingestion.service import EventValidationError, IngestionService
@@ -40,6 +42,8 @@ async def ingest_platform_event(
     result = IngestionService(store).ingest_legacy(event)
     if not is_outbound_customer_service_message(event):
         schedule_decision(request, result.session_id, result.context_revision)
+    else:
+        refresh_pending_decision(request, result.session_id, result.context_revision)
     return result
 
 
@@ -70,8 +74,13 @@ async def ingest_platform_event_batch(
             duplicates.append(result.event_id or event_id)
         elif result.accepted:
             accepted.append(result.event_id or event_id)
-            if not is_outbound_customer_service_message(event):
+            if (
+                event.get("message_type") == "platform.message.created"
+                and not is_outbound_customer_service_message(event)
+            ):
                 schedule_decision(request, result.session_id, result.context_revision)
+            else:
+                refresh_pending_decision(request, result.session_id, result.context_revision)
     return EventBatchResponse(
         batch_id=batch.batch_id or f"batch_{uuid4().hex[:12]}",
         accepted=accepted,
@@ -91,7 +100,7 @@ async def upload_attachment(file: UploadFile = File(...)) -> AttachmentUploadRes
     if len(contents) > 10 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="图片不能超过 10 MB。")
     attachment_id = f"att_{uuid4().hex}"
-    root = Path("data/attachments")
+    root = Path(os.getenv("CS_AGENT_ATTACHMENT_DIR", "data/attachments"))
     root.mkdir(parents=True, exist_ok=True)
     suffix = Path(file.filename or "image").suffix.lower() or ".img"
     (root / f"{attachment_id}{suffix}").write_bytes(contents)

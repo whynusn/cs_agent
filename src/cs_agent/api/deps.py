@@ -75,3 +75,14 @@ def schedule_decision(request: Request, session_id: str | None, revision: int | 
     scheduler = getattr(request.app.state, "decision_scheduler", None)
     if scheduler is not None:
         asyncio.create_task(scheduler.submit(session_id, revision))
+
+
+def refresh_pending_decision(request: Request, session_id: str | None, revision: int | None) -> None:
+    """Re-schedule a pending decision when facts or an outbound reply change context."""
+
+    if not session_id:
+        return
+    scheduler = getattr(request.app.state, "decision_scheduler", None)
+    refresh = getattr(scheduler, "refresh_if_pending", None)
+    if refresh is not None:
+        asyncio.create_task(refresh(session_id, revision))

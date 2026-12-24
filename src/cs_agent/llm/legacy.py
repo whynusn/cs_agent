@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from cs_agent.decision.context import sanitize_history, session_context
 from cs_agent.schemas import LLMConfigResponse, LLMConfigUpdate
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -234,15 +235,24 @@ def decision_prompt(
     image_data_urls: list[str] | None = None,
     history: list[dict[str, Any]] | None = None,
     tool_results: list[dict[str, Any]] | None = None,
+    *,
+    order_ids: list[str] | None = None,
+    product_ids: list[str] | None = None,
+    missing_facts: list[str] | None = None,
+    risk_flags: list[str] | None = None,
+    reply_cautions: list[str] | None = None,
+    attachment_count: int = 0,
 ) -> tuple[str, str | list[dict[str, Any]]]:
     """Build a compact grounded prompt; callers keep evidence IDs locally."""
 
     system = (
-        "你是电商售后客服决策助手。只依据给出的知识证据、工具结果、近期对话和会话事实回答。"
+        "你是电商售后客服决策助手。只依据给出的知识证据、工具结果、近期对话、会话事实和风险与缺失事实回答。"
+        "必须遵守风险与缺失事实中的限制；缺失事实未解决时先向客户询问必要信息，不要假装已经掌握订单或物流状态。"
         "工具结果是系统实时查询得到的辅助事实；工具失败、跳过或为空时不要编造工具数据，也不要声称已经查询成功。"
         "近期对话按时间顺序提供，仅用于理解语境；不要复述历史，也不要把历史中的旧状态当成当前事实。"
         "只输出可以直接发给客户的中文纯文本。不要输出标题、Markdown、代码块、注解、处理要点、"
-        "人工确认说明或‘回复草稿’字样。知识中的条件句只能作为条件，不能当成已经发生的事实。"
+        "人工确认说明或‘回复草稿’字样。知识中的条件句只能作为条件，不能当成已经发生的事实；"
+        "知识证据中的条件、约束、备注和风险标记必须遵守。"
         "不要编造订单状态、物流节点、金额、承诺或已执行动作；缺少事实时向客户询问必要信息，"
         "不要说‘已经安排’‘马上安排’‘已经联系’等未被事实证明的动作，改成‘核实后安排’；"
         "订单号由系统内部关联，绝不向客户索取或提示订单号；除非知识明确要求，不要索取手机号等额外隐私信息。"
@@ -250,17 +260,44 @@ def decision_prompt(
         + ("图片已经作为上下文提供，但它可能是聊天截图而不是商品细节图。先判断图片类型并读取其中的客户诉求；只有截图中没有清晰商品细节、且确实无法判断问题时，才请客户补充商品细节照片，不要索要聊天截图本身。" if image_data_urls else "")
         + "回复要短、口语化、像真实客服在聊天，不要写‘购物体验’‘为了准确核实情况’‘我们收到了’‘这个问题我们认’‘面子工程’等内部或书面套话，不要把客户重新推回取证流程。若知识模板中出现XX元而事实没有提供金额，必须保留XX元占位，不要改写成‘相应补偿’。当图片或文字只描述做工、表面不精细且没有显示结构性损坏时，优先沿用‘实在是很不好意思亲亲，出厂的时候确实没有做好，是我们的问题。您放心，这个不影响使用的’这类人工口吻。"
     )
-    context = json.dumps(
-        {
-            "客户消息": message,
-            "近期对话": history or [],
-            "会话事实": conversation,
-            "工具结果": tool_results or [],
-            "知识证据": evidence,
-            "回复数量": reply_count,
-        },
-        ensure_ascii=False,
+    conversation = conversation if isinstance(conversation, dict) else {}
+    resolved_order_ids = list(
+        dict.fromkeys(
+            order_ids
+            if order_ids is not None
+            else [str(item) for item in conversation.get("order_ids", []) if str(item).strip()]
+        )
     )
+    resolved_product_ids = list(
+        dict.fromkeys(
+            product_ids
+            if product_ids is not None
+            else [str(item) for item in conversation.get("product_ids", []) if str(item).strip()]
+        )
+    )
+    prompt_context: dict[str, Any] = {
+        "客户消息": message,
+        "近期对话": sanitize_history(history),
+        "会话事实": session_context(
+            conversation,
+            order_ids=resolved_order_ids,
+            product_ids=resolved_product_ids,
+        ),
+        "风险与缺失事实": {
+            "missing_facts": list(missing_facts or []),
+            "risk_flags": list(risk_flags or []),
+            "reply_cautions": list(reply_cautions or []),
+        },
+        "工具结果": tool_results or [],
+        "知识证据": evidence,
+        "回复数量": reply_count,
+    }
+    if attachment_count or image_data_urls:
+        prompt_context["附件"] = {
+            "count": max(attachment_count, len(image_data_urls or [])),
+            "images_loaded": len(image_data_urls or []),
+        }
+    context = json.dumps(prompt_context, ensure_ascii=False)
     if image_data_urls:
         user: str | list[dict[str, Any]] = [{"type": "text", "text": context}]
         user.extend({"type": "image_url", "image_url": {"url": url}} for url in image_data_urls)

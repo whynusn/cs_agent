@@ -68,10 +68,13 @@ fn fixture_events_deserialize_and_validate() {
     );
     for event in &events {
         assert_eq!(event.schema_version, PROTOCOL_VERSION);
-        // The native MVP only drafts on buyer messages; every other schema-valid
-        // message type must still deserialize but is rejected by the gate.
-        if event.message_type == "platform.message.created" {
-            event.validate().expect("message event is protocol-valid");
+        if event.message_type == "platform.message.created"
+            || event.message_type == "platform.order.updated"
+            || event.message_type == "platform.logistics.updated"
+        {
+            event
+                .validate()
+                .expect("supported fixture event is protocol-valid");
             assert!(
                 event.canonical_identity().is_some(),
                 "fixture event {} carries full identity",
@@ -125,6 +128,26 @@ fn platform_event_schema_message_type_enum_matches_protocol() {
         .map(|value| value.as_str().expect("enum entry is a string").to_string())
         .collect::<Vec<_>>();
     assert_eq!(allowed, PROTOCOL_MESSAGE_TYPES);
+}
+
+#[test]
+fn order_and_logistics_facts_round_trip_without_raw_payloads() {
+    let events = fixture_events();
+    let order = events
+        .iter()
+        .find(|event| event.message_type == "platform.order.updated")
+        .expect("order fixture");
+    let logistics = events
+        .iter()
+        .find(|event| event.message_type == "platform.logistics.updated")
+        .expect("logistics fixture");
+    assert_eq!(order.payload.order.as_ref().unwrap().order_id, "order-1001");
+    assert_eq!(
+        logistics.payload.logistics.as_ref().unwrap().order_id,
+        "order-1002"
+    );
+    let serialized = serde_json::to_value(order).expect("order serializes");
+    assert!(serialized.pointer("/payload/order/order_id").is_some());
 }
 
 #[test]

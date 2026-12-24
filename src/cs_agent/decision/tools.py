@@ -48,11 +48,9 @@ class ToolContext:
 
     @property
     def attachment_ids(self) -> list[str]:
-        """Attachment IDs from the request or the persisted conversation."""
+        """Attachment IDs for the current customer turn only."""
 
-        attachments = self.conversation.get("attachments") or []
-        conversation_ids = [item.get("attachment_id") if isinstance(item, dict) else item for item in attachments]
-        return list(dict.fromkeys([*self.request.attachment_ids, *conversation_ids]))
+        return list(dict.fromkeys(self.request.attachment_ids))
 
 
 @dataclass(slots=True)

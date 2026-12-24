@@ -113,6 +113,7 @@ pub fn parse_message_pack(
             platform: config.platform.clone(),
             shop_id: config.shop_id.clone(),
             account_id: Some(operator_account),
+            buyer_id: Some(buyer.clone()),
             conversation_id: Some(conversation_id),
             actor: Some(Actor {
                 actor_type: if outgoing {
@@ -128,6 +129,8 @@ pub fn parse_message_pack(
                 text,
                 attachments: None,
             }),
+            order: None,
+            logistics: None,
             source: Some(source),
         },
     })

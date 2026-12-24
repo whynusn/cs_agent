@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 
 from cs_agent.core.logging import log_event
@@ -19,6 +20,13 @@ _ALLOWED_MESSAGE_TYPES = {
     "platform.order.updated",
     "platform.logistics.updated",
     "platform.attachment.created",
+}
+_LEGACY_EVENT_TYPES = {
+    "platform.message.created": "message",
+    "platform.customer.updated": "customer_update",
+    "platform.order.updated": "order_update",
+    "platform.logistics.updated": "logistics_update",
+    "platform.attachment.created": "attachment",
 }
 
 
@@ -76,13 +84,14 @@ class IngestionService:
                 conversation_id=conversation_id,
                 collector_id=envelope.get("producer_instance"),
             )
+            conversation = self.store.get_conversation(conversation_id) if conversation_id else None
             return PlatformEventResponse(
                 accepted=True,
                 duplicate=True,
                 event_id=event_id,
                 conversation_id=conversation_id,
                 context_revision=int(session["revision"]) if session else 0,
-                association_status="confirmed" if account_id and conversation_id else "ambiguous",
+                association_status=_association_status(conversation, account_id, conversation_id),
                 session_id=session_id,
                 session_key=session.get("session_key") if session else None,
                 session_state=session.get("state") if session else None,
@@ -95,9 +104,8 @@ class IngestionService:
         session_id = row.get("session_id")
         session = self.store.get_session(session_id) if session_id else None
         conversation_id = str(payload.get("conversation_id") or "")
-        association_status = (
-            "confirmed" if account_id and conversation_id else "ambiguous" if conversation_id or account_id else "missing"
-        )
+        conversation = self.store.get_conversation(conversation_id) if conversation_id else None
+        association_status = _association_status(conversation, account_id, conversation_id)
         log_event(
             LOGGER,
             logging.INFO,
@@ -164,6 +172,16 @@ class IngestionService:
             attachments = message.get("attachments") or []
             if not text and not attachments:
                 raise EventValidationError("SCHEMA_INVALID", "message.text or attachments are required")
+        elif message_type == "platform.order.updated":
+            order = payload.get("order")
+            order_id = order.get("order_id") if isinstance(order, dict) else None
+            if not isinstance(order_id, str) or not order_id.strip():
+                raise EventValidationError("SCHEMA_INVALID", "payload.order.order_id is required")
+        elif message_type == "platform.logistics.updated":
+            logistics = payload.get("logistics")
+            order_id = logistics.get("order_id") if isinstance(logistics, dict) else None
+            if not isinstance(order_id, str) or not order_id.strip():
+                raise EventValidationError("SCHEMA_INVALID", "payload.logistics.order_id is required")
         return event
 
     def process_event(self, event_id: str) -> bool:
@@ -231,7 +249,17 @@ class IngestionService:
             or (actor_id if actor_type == "customer" else "")
             or None
         )
-        order_ids = [str(item) for item in (payload.get("order_ids") or []) if str(item).strip()]
+        order = payload.get("order") if isinstance(payload.get("order"), dict) else {}
+        logistics = payload.get("logistics") if isinstance(payload.get("logistics"), dict) else {}
+        order_ids = _clean_ids(payload.get("order_ids"))
+        order_ids.extend(_clean_ids([order.get("order_id")]))
+        order_ids.extend(_clean_ids([logistics.get("order_id")]))
+        order_ids = list(dict.fromkeys(order_ids))
+        order_item_ids = _clean_ids(payload.get("order_item_ids"))
+        product_ids = _clean_ids(payload.get("product_ids"))
+        product_ids.extend(_clean_ids(order.get("product_ids")))
+        product_ids = list(dict.fromkeys(product_ids))
+        fact = _normalized_fact(envelope.get("message_type"), order, logistics)
         occurred_at = parse_timestamp(envelope.get("occurred_at") or row["occurred_at"])
         resolution = self.sessions.resolve(
             platform=platform,
@@ -256,15 +284,17 @@ class IngestionService:
                         platform=platform,
                         shop_id=shop_id,
                         conversation_id=conversation_id,
-                        event_type="message" if envelope.get("message_type") == "platform.message.created" else "customer_update",
+                        event_type=_LEGACY_EVENT_TYPES.get(str(envelope.get("message_type")), "customer_update"),
                         occurred_at=occurred_at,
                         collector_id=str(envelope.get("producer_instance") or "") or None,
                         operator_account=account_id,
                         buyer_id=buyer_id,
                         order_ids=order_ids,
+                        order_item_ids=order_item_ids,
+                        product_ids=product_ids,
                         message_text=str(message.get("text") or "") or None,
                         attachments=[Attachment.model_validate(item) for item in attachments if isinstance(item, dict)],
-                        payload={"standard_event": True},
+                        payload={"standard_event": True, "fact": fact},
                     )
                     self.store.update_conversation(ambiguous_event)
                 except Exception as exc:  # noqa: BLE001 - association evidence is best-effort
@@ -312,17 +342,19 @@ class IngestionService:
                     platform=platform,
                     shop_id=shop_id,
                     conversation_id=conversation_id,
-                    event_type="message" if envelope.get("message_type") == "platform.message.created" else "customer_update",
+                    event_type=_LEGACY_EVENT_TYPES.get(str(envelope.get("message_type")), "customer_update"),
                     occurred_at=parse_timestamp(occurred_at),
                     collector_id=str(envelope.get("producer_instance") or "") or None,
                     operator_account=account_id,
-                    buyer_id=str(actor.get("id") or "") or None,
+                    buyer_id=buyer_id,
                     order_ids=order_ids,
+                    order_item_ids=order_item_ids,
+                    product_ids=product_ids,
                     message_text=str(message.get("text") or "") or None,
                     attachments=[
                         Attachment.model_validate(item) for item in attachments if isinstance(item, dict)
                     ],
-                    payload={"standard_event": True},
+                    payload={"standard_event": True, "fact": fact},
                 )
                 self.store.update_conversation(legacy_event)
             except Exception as exc:  # noqa: BLE001 - legacy snapshot is best-effort
@@ -407,3 +439,139 @@ class IngestionService:
             session_key=session.get("session_key") if session else None,
             session_state=session.get("state") if session else None,
         )
+
+
+def _association_status(
+    conversation: dict[str, Any] | None,
+    account_id: str | None,
+    conversation_id: str,
+) -> str:
+    """Report the stored order association, preserving legacy identity fallback."""
+
+    if conversation and conversation.get("order_ids"):
+        status = conversation.get("association_status")
+        return str(status) if status in {"confirmed", "ambiguous", "missing"} else "ambiguous"
+    if account_id and conversation_id:
+        return "confirmed"
+    if conversation_id or account_id:
+        return "ambiguous"
+    return "missing"
+
+
+def _clean_ids(value: Any) -> list[str]:
+    """Return non-empty scalar IDs without retaining arbitrary payload objects."""
+
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        values = [value]
+    elif isinstance(value, (list, tuple)):
+        values = value
+    else:
+        return []
+
+    cleaned: list[str] = []
+    for item in values:
+        if isinstance(item, str):
+            normalized = item.strip()
+        elif isinstance(item, int) and not isinstance(item, bool):
+            normalized = str(item)
+        else:
+            continue
+        if normalized:
+            cleaned.append(normalized)
+    return cleaned
+
+
+def _clean_text(value: Any) -> str:
+    """Keep only expected textual fields from a platform fact."""
+
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _clean_scalar_text(value: Any) -> str:
+    """Accept string or integer identifiers without retaining objects."""
+
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _clean_quantity(value: Any) -> int | None:
+    """Keep bounded non-negative integer quantities."""
+
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000:
+        return value
+    return None
+
+
+def _clean_amount(value: Any) -> int | float | None:
+    """Keep finite numeric amounts while excluding booleans and malformed values."""
+
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return None
+
+
+def _normalized_order_items(value: Any) -> list[dict[str, Any]]:
+    """Project at most 50 allowlisted order lines without copying extra keys."""
+
+    if not isinstance(value, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for raw in value[:50]:
+        if not isinstance(raw, dict):
+            continue
+        product_id = _clean_scalar_text(raw.get("product_id"))
+        if not product_id:
+            continue
+        items.append(
+            {
+                "product_id": product_id,
+                "title": _clean_text(raw.get("title"))[:200],
+                "price": _clean_amount(raw.get("price")),
+                "quantity": _clean_quantity(raw.get("quantity")),
+            }
+        )
+    return items
+
+
+def _normalized_fact(
+    message_type: str | None,
+    order: dict[str, Any],
+    logistics: dict[str, Any],
+) -> dict[str, Any]:
+    """Project only allowlisted order/logistics fields into conversation state."""
+
+    if message_type == "platform.order.updated" and order:
+        return {
+            "kind": "order",
+            "order_id": _clean_text(order.get("order_id")),
+            "status": _clean_text(order.get("status")),
+            "product_ids": list(dict.fromkeys(_clean_ids(order.get("product_ids")))),
+            "amount": _clean_amount(order.get("amount")),
+            "pay_time": _clean_text(order.get("pay_time")),
+            "created_at": _clean_text(order.get("created_at")),
+            "items": _normalized_order_items(order.get("items")),
+        }
+    if message_type == "platform.logistics.updated" and logistics:
+        nodes = logistics.get("nodes") if isinstance(logistics.get("nodes"), list) else []
+        return {
+            "kind": "logistics",
+            "order_id": _clean_text(logistics.get("order_id")),
+            "company": _clean_text(logistics.get("company")),
+            "status": _clean_text(logistics.get("status")),
+            "mail_no": _clean_text(logistics.get("mail_no")),
+            "nodes": [
+                {
+                    "time": _clean_text(node.get("time")),
+                    "description": _clean_text(node.get("description")),
+                }
+                for node in nodes
+                if isinstance(node, dict)
+                and (_clean_text(node.get("time")) or _clean_text(node.get("description")))
+            ],
+        }
+    return {}

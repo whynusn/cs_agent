@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import os
 import re
 from pathlib import Path
 
@@ -85,7 +86,7 @@ def _local_reply_variants(reply: str, count: int) -> list[str]:
 
 def _load_uploaded_images(attachment_ids: list[str]) -> list[str]:
     """Load only locally uploaded images; platform URLs remain review signals."""
-    root = Path("data/attachments")
+    root = Path(os.getenv("CS_AGENT_ATTACHMENT_DIR", "data/attachments"))
     urls: list[str] = []
     for attachment_id in attachment_ids[:4]:
         if not re.fullmatch(r"att_[0-9a-f]{32}", attachment_id):

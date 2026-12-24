@@ -125,6 +125,7 @@ mod tests {
                 platform: "taobao".to_string(),
                 shop_id: "shop-1".to_string(),
                 account_id: Some("op-1".to_string()),
+                buyer_id: None,
                 conversation_id: Some("conv-1".to_string()),
                 actor: Some(Actor {
                     actor_type: "customer".to_string(),
@@ -136,6 +137,8 @@ mod tests {
                     text: "hello".to_string(),
                     attachments: None,
                 }),
+                order: None,
+                logistics: None,
                 source: None,
             },
         }

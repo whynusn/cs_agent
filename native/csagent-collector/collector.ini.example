@@ -22,6 +22,9 @@ platform = taobao
 [memory]
 enabled = true
 process_names = Qianniu,qianniu,AliWorkbench,QianniuLikeTarget64
+renderer_enabled = true
+renderer_process_names = AliRender
+renderer_scan_interval_ms = 15000
 signature_text =
 json_parser_enabled = true
 fast_interval_ms = 250

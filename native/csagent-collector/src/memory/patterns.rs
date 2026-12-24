@@ -7,6 +7,7 @@ use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
 use crate::config::CollectorConfig;
 use crate::metrics;
 use crate::normalize::dedup::SeenCache;
+use crate::normalize::fact_events::parse_fact_events;
 use crate::normalize::identity;
 use crate::normalize::json_events::parse_json_like;
 use crate::normalize::msgpack_events::parse_message_pack;
@@ -61,6 +62,23 @@ pub const JSON_MID_SIGNATURE: &[u8] = b"\"mid\":\"";
 pub const JSON_MID_UTF16_SIGNATURE: &[u8] = &[
     0x22, 0x00, 0x6d, 0x00, 0x69, 0x00, 0x64, 0x00, 0x22, 0x00, 0x3a, 0x00, 0x22, 0x00,
 ];
+/// Candidate markers for order and logistics response objects.
+///
+/// The trailing quote is intentionally omitted so both quoted string ids and
+/// Qianniu's numeric `bizOrderId`/`logisticsStatus` fields are detected.
+pub const ORDER_FACT_SIGNATURES: [&[u8]; 5] = [
+    b"\"bizOrderId\":",
+    b"\"tradeSimpleList\":",
+    b"\"logisticsStatus\":",
+    b"\"orderId\":",
+    b"\"mailNo\":",
+];
+/// Same candidate markers in UTF-16LE memory.
+pub const ORDER_FACT_UTF16_SIGNATURES: [&[u8]; 3] = [
+    b"\"\0o\0r\0d\0e\0r\0I\0d\0\"\0:\0",
+    b"\"\0b\0i\0z\0O\0r\0d\0e\0r\0I\0d\0\"\0:\0",
+    b"\"\0l\0o\0g\0i\0s\0t\0i\0c\0s\0S\0t\0a\0t\0u\0s\0\"\0:\0",
+];
 /// Fixed lab-record marker used by the synthetic Qianniu fixture.
 pub const LAB_RECORD_SIGNATURE: &[u8] = b"QNLKMSG";
 const LAB_RECORD_SIZE: usize = 256;
@@ -100,6 +118,54 @@ pub fn scan_buffer(
 
     if !config.json_parser_enabled {
         return;
+    }
+
+    for pattern in ORDER_FACT_SIGNATURES {
+        let positions = find_all(buffer, pattern);
+        JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
+        for index in positions {
+            for event in parse_fact_events(
+                config,
+                buffer,
+                index,
+                buffer.len(),
+                false,
+                base_address + index as u64,
+            ) {
+                if event.validate().is_ok() {
+                    JSON_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    metrics::global().record_parse_hit("memory_order_fact");
+                    accept_event(seen, event, events);
+                    if events.len() >= config.max_events_per_scan {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    for pattern in ORDER_FACT_UTF16_SIGNATURES {
+        let positions = find_all(buffer, pattern);
+        JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
+        for index in positions {
+            for event in parse_fact_events(
+                config,
+                buffer,
+                index,
+                buffer.len(),
+                true,
+                base_address + index as u64,
+            ) {
+                if event.validate().is_ok() {
+                    JSON_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    metrics::global().record_parse_hit("memory_order_fact");
+                    accept_event(seen, event, events);
+                    if events.len() >= config.max_events_per_scan {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     let msgpack_positions = find_all(buffer, &MESSAGE_PACK_SIGNATURE);
@@ -213,6 +279,7 @@ pub fn parse_lab_record(
             } else {
                 config.operator_account.clone()
             }),
+            buyer_id: Some("lab-buyer".to_string()),
             conversation_id: Some("lab-conversation".to_string()),
             actor: Some(Actor {
                 actor_type: "customer".to_string(),
@@ -224,6 +291,8 @@ pub fn parse_lab_record(
                 text,
                 attachments: None,
             }),
+            order: None,
+            logistics: None,
             source: Some(serde_json::json!({
                 "detection_source": "memory_signature",
                 "memory_address": format!("{address:016x}"),

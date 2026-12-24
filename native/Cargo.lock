@@ -125,6 +125,7 @@ name = "csagent-collector"
 version = "0.1.0"
 dependencies = [
  "csagent-proto",
+ "memchr",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

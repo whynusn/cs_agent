@@ -708,6 +708,7 @@ mod tests {
                 platform: "taobao".to_string(),
                 shop_id: "unknown-shop".to_string(),
                 account_id: Some("tb940472610424".to_string()),
+                buyer_id: Some("tb_buyer".to_string()),
                 conversation_id: Some(conversation_id.to_string()),
                 actor: Some(Actor {
                     actor_type: "customer".to_string(),
@@ -719,6 +720,8 @@ mod tests {
                     text: text.to_string(),
                     attachments: None,
                 }),
+                order: None,
+                logistics: None,
                 source: None,
             },
         }
@@ -856,7 +859,6 @@ mod tests {
         let focus_state = FocusState::new();
         let overlay_state = Arc::new(Mutex::new(OverlayState::default()));
         let conversation_a = "2223047093745.1-2218407736478.1#11001@cntaobao";
-        let conversation_b = "2210908689876.1-2218407736478.1#11001@cntaobao";
         store
             .ingest_batch(&EventBatchRequest {
                 batch_id: None,

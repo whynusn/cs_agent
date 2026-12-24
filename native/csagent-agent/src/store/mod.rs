@@ -113,8 +113,8 @@ impl Store {
 mod tests {
     use super::*;
     use csagent_proto::{
-        Actor, EventBatchRequest, FocusResolveRequest, MessageContent, PlatformEvent,
-        PlatformEventPayload, PROTOCOL_VERSION,
+        Actor, EventBatchRequest, FocusResolveRequest, LogisticsFact, LogisticsNode,
+        MessageContent, OrderFact, PlatformEvent, PlatformEventPayload, PROTOCOL_VERSION,
     };
 
     fn event(event_id: &str, actor_type: &str, text: &str) -> PlatformEvent {
@@ -134,6 +134,7 @@ mod tests {
                 platform: "taobao".to_string(),
                 shop_id: "shop".to_string(),
                 account_id: Some("operator".to_string()),
+                buyer_id: Some("buyer".to_string()),
                 conversation_id: Some("conversation".to_string()),
                 actor: Some(Actor {
                     actor_type: actor_type.to_string(),
@@ -149,9 +150,44 @@ mod tests {
                     text: text.to_string(),
                     attachments: None,
                 }),
+                order: None,
+                logistics: None,
                 source: None,
             },
         }
+    }
+
+    fn order_event(event_id: &str) -> PlatformEvent {
+        let mut event = event(event_id, "customer", "");
+        event.message_type = "platform.order.updated".to_string();
+        event.payload.actor = None;
+        event.payload.message = None;
+        event.payload.order = Some(OrderFact {
+            order_id: "order-202611270001".to_string(),
+            status: "paid".to_string(),
+            product_ids: vec!["sku-1".to_string(), "sku-2".to_string()],
+            amount: Some(1299.0),
+            ..Default::default()
+        });
+        event
+    }
+
+    fn logistics_event(event_id: &str) -> PlatformEvent {
+        let mut event = event(event_id, "customer", "");
+        event.message_type = "platform.logistics.updated".to_string();
+        event.payload.actor = None;
+        event.payload.message = None;
+        event.payload.logistics = Some(LogisticsFact {
+            order_id: "order-202611270001".to_string(),
+            company: "Example Express".to_string(),
+            status: "in_transit".to_string(),
+            mail_no: "TRACK-123".to_string(),
+            nodes: vec![LogisticsNode {
+                time: "2026-11-27T08:30:00Z".to_string(),
+                description: "Arrived at sorting center".to_string(),
+            }],
+        });
+        event
     }
 
     fn open_store() -> Store {
@@ -250,6 +286,70 @@ mod tests {
 
         assert_eq!(first_response.accepted, vec!["evt-1"]);
         assert_eq!(second_response.duplicates, vec!["evt-1"]);
+    }
+
+    #[test]
+    fn order_and_logistics_facts_update_context_without_messages_or_buyer_pushes() {
+        let store = open_store();
+        let order = order_event("evt-order");
+        let logistics = logistics_event("evt-logistics");
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-facts".to_string()),
+            events: vec![order.clone(), logistics.clone()],
+        };
+
+        let response = store.ingest_batch(&batch).expect("ingest facts");
+
+        assert_eq!(response.accepted, vec!["evt-order", "evt-logistics"]);
+        assert!(response.duplicates.is_empty());
+        assert!(response.rejected.is_empty());
+
+        let sessions = store.list_sessions(10).expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["platform"], "taobao");
+        assert_eq!(sessions[0]["shop_id"], "shop");
+        assert_eq!(sessions[0]["account_id"], "operator");
+        assert_eq!(sessions[0]["conversation_id"], "conversation");
+        assert_eq!(sessions[0]["context_revision"], 2);
+        assert_eq!(sessions[0]["latest_push_sequence"], 0);
+
+        let session_id = sessions[0]["session_id"].as_str().expect("session id");
+        assert!(store
+            .list_messages(session_id, 10)
+            .expect("messages")
+            .expect("session exists")
+            .is_empty());
+        let (pushes, last_sequence) = store.list_pushes(None, 0, 10).expect("pushes");
+        assert!(pushes.is_empty());
+        assert_eq!(last_sequence, 0);
+
+        let duplicate_batch = EventBatchRequest {
+            batch_id: Some("batch-facts-replay".to_string()),
+            events: vec![order, logistics],
+        };
+        let duplicate_response = store
+            .ingest_batch(&duplicate_batch)
+            .expect("ack duplicate facts");
+
+        assert!(duplicate_response.accepted.is_empty());
+        assert_eq!(
+            duplicate_response.duplicates,
+            vec!["evt-order", "evt-logistics"]
+        );
+        assert!(duplicate_response.rejected.is_empty());
+        let sessions_after_replay = store.list_sessions(10).expect("sessions after replay");
+        assert_eq!(sessions_after_replay.len(), 1);
+        assert_eq!(sessions_after_replay[0]["context_revision"], 2);
+        assert!(store
+            .list_messages(session_id, 10)
+            .expect("messages after replay")
+            .expect("session exists")
+            .is_empty());
+        assert!(store
+            .list_pushes(None, 0, 10)
+            .expect("pushes after replay")
+            .0
+            .is_empty());
     }
 
     #[test]

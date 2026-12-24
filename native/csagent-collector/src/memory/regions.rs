@@ -36,6 +36,57 @@ pub(super) struct RegionHits {
     pub(super) hits: usize,
 }
 
+pub(super) fn open_matching_processes(
+    config: &CollectorConfig,
+    renderer: bool,
+) -> Vec<(HANDLE, u32)> {
+    let mut targets: Vec<(HANDLE, u32, u64)> = Vec::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let image = String::from_utf16_lossy(
+                    entry
+                        .szExeFile
+                        .split(|value| *value == 0)
+                        .next()
+                        .unwrap_or(&[]),
+                );
+                let matches = if renderer {
+                    config.matches_renderer_process_name(&image)
+                } else {
+                    config.matches_process_name(&image)
+                };
+                if matches && entry.th32ProcessID != 0 {
+                    if let Ok(handle) = OpenProcess(
+                        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                        false,
+                        entry.th32ProcessID,
+                    ) {
+                        let working_set = process_working_set(&handle);
+                        targets.push((handle, entry.th32ProcessID, working_set));
+                    }
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    targets.sort_by(|left, right| right.2.cmp(&left.2));
+    targets
+        .into_iter()
+        .map(|(handle, process_id, _)| (handle, process_id))
+        .collect()
+}
+
 pub(super) fn open_target(config: &CollectorConfig) -> Option<(HANDLE, u32)> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;

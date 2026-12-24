@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::config::{machine_name, CollectorConfig};
 use crate::logging;
-use crate::memory::MemoryCollector;
+use crate::memory::{MemoryCollector, RendererCollector};
 use crate::metrics;
 use crate::normalize::dedup::SeenCache;
 use crate::outbox::Sender;
@@ -24,6 +24,7 @@ pub struct CollectorApp {
     outbox: Arc<OutboxStore>,
     queue: Arc<EventQueue>,
     memory: Arc<Mutex<MemoryCollector>>,
+    renderer: Arc<Mutex<RendererCollector>>,
     uia_status: Arc<Mutex<String>>,
     uia: Option<UiaWatcher>,
     file: Option<FileWatcher>,
@@ -45,6 +46,7 @@ impl CollectorApp {
         let seen = Arc::new(SeenCache::new(config.max_seen_events));
         let queue = Arc::new(EventQueue::new(outbox.clone()));
         let memory = Arc::new(Mutex::new(MemoryCollector::new(seen.clone())));
+        let renderer = Arc::new(Mutex::new(RendererCollector::new(seen.clone())));
         let trigger = Arc::new(TriggerSignal::default());
         let shared_config = Arc::new(Mutex::new(config.clone()));
         let uia = UiaWatcher::new(shared_config.clone(), trigger.clone());
@@ -60,6 +62,7 @@ impl CollectorApp {
             outbox,
             queue,
             memory,
+            renderer,
             uia_status,
             uia,
             file,
@@ -170,8 +173,27 @@ impl CollectorApp {
                 .expect("spawn post loop"),
         );
 
+        let renderer_config = self.config.clone();
+        let renderer_collector = self.renderer.clone();
+        let renderer_queue = self.queue.clone();
+        let renderer_running = self.running.clone();
+        self.workers.push(
+            std::thread::Builder::new()
+                .name("csagent-collector-renderer".to_string())
+                .spawn(move || {
+                    renderer_loop(
+                        renderer_config,
+                        renderer_collector,
+                        renderer_queue,
+                        renderer_running,
+                    )
+                })
+                .expect("spawn renderer loop"),
+        );
+
         let heartbeat_config = self.config.clone();
         let heartbeat_memory = self.memory.clone();
+        let heartbeat_renderer = self.renderer.clone();
         let heartbeat_queue = self.queue.clone();
         let heartbeat_outbox = self.outbox.clone();
         let heartbeat_uia = self.uia_status.clone();
@@ -184,6 +206,7 @@ impl CollectorApp {
                     heartbeat_loop(
                         heartbeat_config,
                         heartbeat_memory,
+                        heartbeat_renderer,
                         heartbeat_queue,
                         heartbeat_outbox,
                         heartbeat_uia,
@@ -339,6 +362,69 @@ fn scan_loop(
     }
 }
 
+fn renderer_loop(
+    config: Arc<Mutex<CollectorConfig>>,
+    renderer: Arc<Mutex<RendererCollector>>,
+    queue: Arc<EventQueue>,
+    running: Arc<AtomicBool>,
+) {
+    let mut last_throttle_log = Instant::now() - Duration::from_secs(10);
+    while running.load(Ordering::SeqCst) {
+        let snapshot = config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !snapshot.memory_enabled || !snapshot.renderer_enabled {
+            if sleep_interruptible(&running, 1_000) {
+                return;
+            }
+            continue;
+        }
+        if queue.len() >= snapshot.max_pending_events {
+            if last_throttle_log.elapsed() >= Duration::from_secs(10) {
+                last_throttle_log = Instant::now();
+                logging::warn(
+                    "renderer.throttled_queue_full",
+                    &[
+                        ("queue", &queue.len().to_string()),
+                        (
+                            "max_pending_events",
+                            &snapshot.max_pending_events.to_string(),
+                        ),
+                    ],
+                );
+            }
+            if sleep_interruptible(&running, 1_000) {
+                return;
+            }
+            continue;
+        }
+
+        let started = Instant::now();
+        let events = renderer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scan_once(&snapshot);
+        if !events.is_empty() {
+            let count = events.len();
+            for event in events {
+                metrics::global().record_event_enqueued();
+                queue.enqueue_persisted(event);
+            }
+            logging::info("renderer.events", &[("count", &count.to_string())]);
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let sleep_ms = snapshot
+            .renderer_scan_interval_ms
+            .max(250)
+            .saturating_sub(elapsed_ms)
+            .max(250);
+        if sleep_interruptible(&running, sleep_ms) {
+            return;
+        }
+    }
+}
+
 fn post_loop(queue: Arc<EventQueue>, sender: Sender, running: Arc<AtomicBool>) {
     while running.load(Ordering::SeqCst) {
         let Some(event) = queue.try_dequeue() else {
@@ -379,6 +465,7 @@ fn post_loop(queue: Arc<EventQueue>, sender: Sender, running: Arc<AtomicBool>) {
 fn heartbeat_loop(
     config: Arc<Mutex<CollectorConfig>>,
     memory: Arc<Mutex<MemoryCollector>>,
+    renderer: Arc<Mutex<RendererCollector>>,
     queue: Arc<EventQueue>,
     outbox: Arc<OutboxStore>,
     uia_status: Arc<Mutex<String>>,
@@ -391,6 +478,11 @@ fn heartbeat_loop(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let memory_status = memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+            .to_string();
+        let renderer_status = renderer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .status()
@@ -410,6 +502,7 @@ fn heartbeat_loop(
             "queue_length": queue.len(),
             "max_pending_events": snapshot.max_pending_events,
             "memory_status": memory_status,
+            "renderer_status": renderer_status,
             "uia_status": uia,
             "outbox_files": outbox_stats.files,
             "outbox_bytes": outbox_stats.bytes,

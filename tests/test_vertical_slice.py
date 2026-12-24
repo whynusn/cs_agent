@@ -143,6 +143,7 @@ def test_collector_identity_and_heartbeat() -> None:
             "version": "2.0.0-alpha1",
             "queue_length": 0,
             "memory_status": "hot:new=0",
+            "renderer_status": "renderer processes=1 scanned_pids=1 events=0",
             "uia_status": "polling",
         },
     )
@@ -152,7 +153,10 @@ def test_collector_identity_and_heartbeat() -> None:
 
     collectors = client.get("/v1/platform/collectors")
     assert collectors.status_code == 200
-    assert any(item["collector_id"] == "collector-test-1" for item in collectors.json()["items"])
+    items = collectors.json()["items"]
+    assert any(item["collector_id"] == "collector-test-1" for item in items)
+    stored = next(item for item in items if item["collector_id"] == "collector-test-1")
+    assert stored["renderer_status"] == "renderer processes=1 scanned_pids=1 events=0"
 
 
 def test_outbound_operator_reply_is_stored_as_agent_message() -> None:

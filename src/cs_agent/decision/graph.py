@@ -10,6 +10,12 @@ from typing import Any, Protocol, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from cs_agent.core.logging import log_event
+from cs_agent.decision.context import (
+    fact_consistency_issues,
+    knowledge_evidence,
+    retrieval_query,
+    selected_facts,
+)
 from cs_agent.decision.drafting import (
     _REPLY_KINDS,
     _action_steps,
@@ -212,7 +218,10 @@ class LangGraphDecisionService:
                     requires_ack=True,
                 )
             )
-        if request.attachment_ids or conversation.get("attachments"):
+        for issue in fact_consistency_issues(conversation, order_ids):
+            if issue not in missing_facts:
+                missing_facts.append(issue)
+        if request.attachment_ids:
             signals.append(
                 OperatorSignal(
                     kind="report",
@@ -242,7 +251,9 @@ class LangGraphDecisionService:
     async def _retrieve_knowledge(self, state: AgentState) -> dict[str, Any]:
         request = state["request"]
         units = self.store.list_knowledge(status="published")
-        candidates = retrieve(request.message, units, limit=5)
+        facts = selected_facts(state.get("conversation", {}), state.get("order_ids", []))
+        query = retrieval_query(request.message, request.history, facts)
+        candidates = retrieve(query, units, limit=5)
         await self._stage(state, f"已筛选 {len(candidates)} 条相关知识")
         return {"units": units, "candidates": candidates}
 
@@ -275,11 +286,10 @@ class LangGraphDecisionService:
         request = state["request"]
         candidates = list(state.get("candidates", []))
         units = state.get("units", [])
-        conversation = state.get("conversation", {})
         reply_sources = [unit for unit in candidates if unit.kind in _REPLY_KINDS]
         best = reply_sources[0] if reply_sources else (candidates[0] if candidates else None)
         generation_candidates = reply_sources[:3]
-        has_attachment = bool(request.attachment_ids or conversation.get("attachments"))
+        has_attachment = bool(request.attachment_ids)
         image_data_urls = _load_uploaded_images(request.attachment_ids)
         primary = state.get("primary", [])
         risk_flags = state.get("risk_flags", set())
@@ -312,6 +322,20 @@ class LangGraphDecisionService:
             best = reply_sources[0] if reply_sources else (candidates[0] if candidates else None)
             generation_candidates = reply_sources[:3]
 
+        signals = list(state.get("signals", []))
+        if "high_risk_claim" in risk_flags and not any(
+            signal.code == "KNOWLEDGE_REVIEW_REQUIRED" for signal in signals
+        ):
+            signals.append(
+                OperatorSignal(
+                    kind="present",
+                    code="KNOWLEDGE_REVIEW_REQUIRED",
+                    severity="high",
+                    message="命中的知识包含高风险表述，发送前需要人工复核。",
+                    requires_ack=True,
+                )
+            )
+
         return {
             "candidates": candidates,
             "primary": primary,
@@ -321,6 +345,7 @@ class LangGraphDecisionService:
             "generation_candidates": generation_candidates,
             "has_attachment": has_attachment,
             "image_data_urls": image_data_urls,
+            "signals": signals,
         }
 
     def _tool_context(self, state: AgentState) -> ToolContext:
@@ -461,25 +486,33 @@ class LangGraphDecisionService:
         from cs_agent.llm.legacy import decision_prompt
 
         request = state["request"]
+        conversation = state.get("conversation", {})
         generation_candidates = state.get("generation_candidates", [])
         image_data_urls = state.get("image_data_urls", [])
+        order_ids = state.get("order_ids", [])
+        conversation_product_ids = [str(item) for item in (conversation.get("product_ids") or [])]
+        product_ids = list(dict.fromkeys([*request.product_ids, *conversation_product_ids]))
+        pre_cautions = _reply_cautions(
+            state.get("primary", []),
+            order_ids,
+            state.get("has_attachment", False),
+            _topic(request.message, state.get("best")),
+            None,
+        )
         return decision_prompt(
             request.message,
-            [
-                {
-                    "title": item.title,
-                    "kind": item.kind,
-                    "content": item.content,
-                    "conditions": item.conditions,
-                    "constraints": item.constraints,
-                }
-                for item in generation_candidates
-            ],
-            state.get("conversation", {}),
+            knowledge_evidence(generation_candidates),
+            conversation,
             request.reply_count,
             image_data_urls,
             history=[item.model_dump() for item in request.history],
             tool_results=state.get("tool_results", []),
+            order_ids=order_ids,
+            product_ids=product_ids,
+            missing_facts=state.get("missing_facts", []),
+            risk_flags=sorted(state.get("risk_flags", set())),
+            reply_cautions=pre_cautions,
+            attachment_count=len(request.attachment_ids),
         )
 
     async def _finalize(self, state: AgentState) -> dict[str, Any]:
@@ -515,6 +548,11 @@ class LangGraphDecisionService:
             )
 
         topic = _topic(request.message, best)
+        context_revision = (
+            request.context_revision
+            if request.context_revision is not None
+            else int(conversation.get("context_revision", 0))
+        )
         if not candidates:
             result = DecisionResponse(
                 decision="ask",
@@ -528,7 +566,7 @@ class LangGraphDecisionService:
                 risk_flags=["no_evidence"],
                 operator_signals=signals,
                 knowledge_snapshot="sqlite-local",
-                context_revision=int(conversation.get("context_revision", 0)),
+                context_revision=context_revision,
                 model_name=state.get("model_name"),
                 generation_status=state.get("generation_status", "local_grounded"),
                 tool_results=state.get("tool_results", []),
@@ -555,7 +593,7 @@ class LangGraphDecisionService:
             risk_flags=output_risks,
             operator_signals=signals,
             knowledge_snapshot="sqlite-local",
-            context_revision=int(conversation.get("context_revision", 0)),
+            context_revision=context_revision,
             model_name=state.get("model_name"),
             generation_status=state.get("generation_status", "local_grounded"),
             tool_results=state.get("tool_results", []),
