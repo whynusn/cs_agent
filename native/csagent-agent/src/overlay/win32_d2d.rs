@@ -134,7 +134,7 @@ pub(crate) mod palette {
     pub const ACCENT_PRESSED: Rgba = Rgba::argb(0xcc, 0x60cdff);
     /// `accent-foreground` on `#60CDFF`.
     pub const TEXT_ON_ACCENT: Rgba = Rgba::rgb(0x000000);
-    pub const ACCENT_SOFT_BG: Rgba = Rgba::argb(0x1f, 0x60cdff);
+    pub const ACCENT_SOFT_BG: Rgba = Rgba::argb(0x26, 0x60cdff);
 
     /// WinUI `SystemFillColorSuccessIcon` Dark.
     pub const SUCCESS: Rgba = Rgba::rgb(0x6ccb5f);
@@ -515,7 +515,7 @@ impl D2dRenderer {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
-                PCWSTR::null(),
+                w!("zh-CN"),
             )
         }
         .ok()?;

@@ -194,15 +194,15 @@ fn close_rect() -> LRect {
 }
 
 fn prev_draft_rect() -> LRect {
-    LRect::new(16.0, 230.0, 32.0, 32.0)
+    LRect::new(16.0, 230.0, 28.0, 32.0)
 }
 
 fn version_label_rect() -> LRect {
-    LRect::new(52.0, 230.0, 40.0, 32.0)
+    LRect::new(44.0, 230.0, 32.0, 32.0)
 }
 
 fn next_draft_rect() -> LRect {
-    LRect::new(96.0, 230.0, 32.0, 32.0)
+    LRect::new(76.0, 230.0, 28.0, 32.0)
 }
 
 fn dismiss_rect() -> LRect {
@@ -734,6 +734,7 @@ struct ViewSnapshot {
     push_id: Option<String>,
     preview_key: Option<String>,
     highlight_key: Option<String>,
+    customers: Vec<CustomerCard>,
 }
 
 unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
@@ -768,6 +769,7 @@ unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
                 push_id: card.push_id.clone(),
                 preview_key: Some(selected_key.clone()),
                 highlight_key: Some(selected_key),
+                customers,
             }
         } else {
             let status = if state.status.is_empty() {
@@ -799,11 +801,16 @@ unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
                 push_id: state.current_push_id.clone(),
                 preview_key: None,
                 highlight_key: highlight,
+                customers,
             }
         }
     };
 
     let mut changed = false;
+    if snapshot.customers != app.customers {
+        app.customers = snapshot.customers;
+        changed = true;
+    }
     if snapshot.customer != app.last_customer {
         app.last_customer = snapshot.customer;
         changed = true;
