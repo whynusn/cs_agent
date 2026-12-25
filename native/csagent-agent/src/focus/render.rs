@@ -59,8 +59,24 @@ pub fn render_focus(
     );
     if let Ok(mut state) = overlay_state.lock() {
         crate::overlay::apply_push(&mut state, latest_push.as_ref(), &latest_customer_text);
+        state.focused_session_key = Some(session_key.clone());
         state.customers = cards;
     }
+}
+
+/// Derive a short 1–3 digit buyer tag from `conversation_id` for avatars.
+fn avatar_label(conversation_id: &str) -> String {
+    let head = conversation_id
+        .split(['.', '#', '-'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let digits: Vec<char> = head.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return "客".to_string();
+    }
+    let start = digits.len().saturating_sub(3);
+    digits[start..].iter().collect()
 }
 
 /// Build the multi-customer overview from local SQLite state.
@@ -125,6 +141,15 @@ fn customer_cards(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let push_id = push
+            .as_ref()
+            .and_then(|item| item.get("push_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let conversation_id = session
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         cards.push(CustomerCard {
             session_key: key.to_string(),
             customer_text: customer_text.chars().take(80).collect(),
@@ -132,9 +157,19 @@ fn customer_cards(
             status: status.to_string(),
             requires_ack,
             updated_at,
+            push_id,
+            avatar_label: avatar_label(conversation_id),
         });
     }
-    cards.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    // Keep the focused session pinned to the top of the master list so its
+    // position never shifts under incoming background pushes.
+    cards.sort_by(|a, b| {
+        let a_focused = a.session_key == focused_key;
+        let b_focused = b.session_key == focused_key;
+        b_focused
+            .cmp(&a_focused)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
     cards.truncate(24);
     cards
 }

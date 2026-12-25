@@ -64,6 +64,10 @@ pub struct CustomerCard {
     pub status: String,
     pub requires_ack: bool,
     pub updated_at: String,
+    /// Source push id so copy/dismiss on a selected row attributes correctly.
+    pub push_id: Option<String>,
+    /// Compact buyer identifier rendered inside the circular avatar.
+    pub avatar_label: String,
 }
 
 fn _string_list(value: Option<&serde_json::Value>, limit: usize) -> Vec<String> {
@@ -108,6 +112,8 @@ pub struct OverlayState {
     pub refresh_handled_at: Option<SystemTime>,
     /// Multi-customer overview cards, newest activity first.
     pub customers: Vec<CustomerCard>,
+    /// Session key currently focused in the client; drives the master list anchor.
+    pub focused_session_key: Option<String>,
     /// Currently selected session key for preview inside the expanded view.
     pub preview_session_key: Option<String>,
     /// Push currently displayed, used to attribute copy/dismiss actions.
@@ -134,6 +140,27 @@ impl OverlayState {
             self.refresh_detail_line();
         }
         &self.draft
+    }
+
+    /// Step back to the previous draft version and return its text.
+    pub fn prev_draft(&mut self) -> &str {
+        if self.reply_drafts.len() > 1 {
+            let len = self.reply_drafts.len();
+            self.draft_index = (self.draft_index + len - 1) % len;
+            self.draft = self.reply_drafts[self.draft_index].clone();
+            self.refresh_detail_line();
+        }
+        &self.draft
+    }
+
+    /// Compact pagination label such as `1/2` for the draft stepper.
+    pub fn version_label(&self) -> String {
+        let total = self
+            .reply_drafts
+            .len()
+            .max(usize::from(!self.draft.is_empty()))
+            .max(1);
+        format!("{}/{}", self.draft_index + 1, total)
     }
 
     /// Recompute the evidence/risk/version footer from the current draft index.
@@ -274,75 +301,91 @@ pub fn upsert_customer_card(state: &mut OverlayState, card: CustomerCard) {
 /// native window painter so layout, typography and animation can be verified
 /// in GitHub Actions.
 pub fn seed_preview_state(state: &mut OverlayState) {
+    let card = |index: u32,
+                avatar: &str,
+                customer_text: &str,
+                draft: &str,
+                status: &str,
+                requires_ack: bool,
+                updated_at: &str| {
+        CustomerCard {
+            session_key: format!("preview/session-{index}"),
+            customer_text: customer_text.into(),
+            draft: draft.into(),
+            status: status.into(),
+            requires_ack,
+            updated_at: updated_at.into(),
+            push_id: Some(format!("preview-push-{index}")),
+            avatar_label: avatar.into(),
+        }
+    };
+    let focused = card(
+        2,
+        "742",
+        "收到的礼盒少了一个赠品，这个怎么补？",
+        "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。",
+        "需人工确认",
+        true,
+        "2026-12-24T10:31:42Z",
+    );
+    // Focused session stays first so the master list order never jumps under
+    // live previews; remaining customers follow newest activity.
     let cards = vec![
-        CustomerCard {
-            session_key: "preview/session-1".into(),
-            customer_text: "昨天拍的护肤品还没发货，能帮我催一下吗？".into(),
-            draft: "亲，已为您核实订单，仓库正在加急处理，预计今天 18:00 前发出。".into(),
-            status: "待回复".into(),
-            requires_ack: false,
-            updated_at: "2026-12-24T10:32:11Z".into(),
-        },
-        CustomerCard {
-            session_key: "preview/session-2".into(),
-            customer_text: "收到的礼盒少了一个赠品，这个怎么补？".into(),
-            draft: "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。".into(),
-            status: "需人工确认".into(),
-            requires_ack: true,
-            updated_at: "2026-12-24T10:31:42Z".into(),
-        },
-        CustomerCard {
-            session_key: "preview/session-3".into(),
-            customer_text: "想问下这款精华敏感肌可以用吗？".into(),
-            draft: "这款精华配方温和，建议先在耳后做局部测试后再全脸使用哦。".into(),
-            status: "待回复".into(),
-            requires_ack: false,
-            updated_at: "2026-12-24T10:29:18Z".into(),
-        },
-        CustomerCard {
-            session_key: "preview/session-4".into(),
-            customer_text: "快递显示签收了但我没拿到，麻烦查一下。".into(),
-            draft: "".into(),
-            status: "等待建议".into(),
-            requires_ack: false,
-            updated_at: "2026-12-24T10:27:05Z".into(),
-        },
-        CustomerCard {
-            session_key: "preview/session-5".into(),
-            customer_text: "优惠券叠加规则是什么，满减还能一起用吗？".into(),
-            draft: "满减与店铺券可叠加，具体以结算页展示的实付金额为准。".into(),
-            status: "待回复".into(),
-            requires_ack: false,
-            updated_at: "2026-12-24T10:25:50Z".into(),
-        },
-        CustomerCard {
-            session_key: "preview/session-6".into(),
-            customer_text: "发票抬头填错了，能重开吗？".into(),
-            draft: "可以重开，请在订单页提交正确抬头，我们审核后 1-2 个工作日寄出。".into(),
-            status: "待回复".into(),
-            requires_ack: false,
-            updated_at: "2026-12-24T10:22:14Z".into(),
-        },
+        focused.clone(),
+        card(
+            1,
+            "318",
+            "昨天拍的护肤品还没发货，能帮我催一下吗？",
+            "亲，已为您核实订单，仓库正在加急处理，预计今天 18:00 前发出。",
+            "待回复",
+            false,
+            "2026-12-24T10:32:11Z",
+        ),
+        card(
+            3,
+            "905",
+            "想问下这款精华敏感肌可以用吗？",
+            "这款精华配方温和，建议先在耳后做局部测试后再全脸使用哦。",
+            "待回复",
+            false,
+            "2026-12-24T10:29:18Z",
+        ),
+        card(
+            4,
+            "266",
+            "快递显示签收了但我没拿到，麻烦查一下。",
+            "",
+            "等待建议",
+            false,
+            "2026-12-24T10:27:05Z",
+        ),
+        card(
+            5,
+            "104",
+            "优惠券叠加规则是什么，满减还能一起用吗？",
+            "满减与店铺券可叠加，具体以结算页展示的实付金额为准。",
+            "待回复",
+            false,
+            "2026-12-24T10:25:50Z",
+        ),
     ];
 
     *state = OverlayState {
         status: "需人工确认".into(),
-        customer_text: "收到的礼盒少了一个赠品，这个怎么补？".into(),
-        draft: "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。".into(),
+        customer_text: focused.customer_text.clone(),
+        draft: focused.draft.clone(),
         reply_drafts: vec![
-            "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。".into(),
+            focused.draft.clone(),
             "您好，赠品漏发我们优先为您补寄，方便发一下礼盒和清单照片吗？".into(),
         ],
         draft_index: 0,
-        confirmation_items: vec![
-            "请核对已授权补偿金额后再发送".into(),
-            "建议先查看买家上传的礼盒照片".into(),
-        ],
+        confirmation_items: vec!["请核对已授权补偿金额后再发送".into()],
         evidence_count: 3,
         risk_count: 1,
-        customers: cards.clone(),
-        preview_session_key: Some(cards[0].session_key.clone()),
-        current_push_id: Some("preview-push".into()),
+        customers: cards,
+        focused_session_key: Some(focused.session_key.clone()),
+        preview_session_key: None,
+        current_push_id: focused.push_id.clone(),
         ..OverlayState::default()
     };
     state.refresh_detail_line();
@@ -483,15 +526,31 @@ mod tests {
     }
 
     #[test]
+    fn prev_draft_cycles_and_updates_pagination_label() {
+        let mut state = OverlayState::default();
+        let push = serde_json::json!({
+            "push_id": "push-p",
+            "decision": {"reply_draft": "版本一", "reply_drafts": ["版本一", "版本二"]}
+        });
+        apply_push(&mut state, Some(&push), "咨询");
+        assert_eq!(state.version_label(), "1/2");
+        assert_eq!(state.prev_draft(), "版本二");
+        assert_eq!(state.version_label(), "2/2");
+        assert_eq!(state.prev_draft(), "版本一");
+        assert_eq!(state.version_label(), "1/2");
+    }
+
+    #[test]
     fn seed_preview_state_fills_multi_customer_view() {
         let mut state = OverlayState::default();
         seed_preview_state(&mut state);
         assert!(state.customers.len() >= 5);
         assert_eq!(
-            state.preview_session_key,
-            Some(state.customers[0].session_key.clone())
+            state.customers[0].session_key,
+            state.focused_session_key.clone().unwrap()
         );
-        assert!(state.detail_line.contains("草稿 1/2"));
+        assert_eq!(state.preview_session_key, None);
+        assert_eq!(state.version_label(), "1/2");
         assert!(!state.confirmation_items.is_empty());
     }
 }

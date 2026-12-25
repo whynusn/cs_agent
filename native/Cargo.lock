@@ -118,6 +118,7 @@ dependencies = [
  "uuid",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
