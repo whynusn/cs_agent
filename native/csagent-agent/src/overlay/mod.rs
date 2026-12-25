@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod motion;
+
 #[cfg(windows)]
 mod win32;
 
@@ -49,6 +52,23 @@ pub struct OverlayAction {
 
 const MAX_CONFIRMATIONS: usize = 4;
 const MAX_CONFIRMATION_CHARS: usize = 72;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_CUSTOMER_CARDS: usize = 24;
+
+/// One customer entry in the expandable multi-customer overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomerCard {
+    pub session_key: String,
+    pub customer_text: String,
+    pub draft: String,
+    pub status: String,
+    pub requires_ack: bool,
+    pub updated_at: String,
+    /// Source push id so copy/dismiss on a selected row attributes correctly.
+    pub push_id: Option<String>,
+    /// Compact buyer identifier rendered inside the circular avatar.
+    pub avatar_label: String,
+}
 
 fn _string_list(value: Option<&serde_json::Value>, limit: usize) -> Vec<String> {
     let Some(array) = value.and_then(serde_json::Value::as_array) else {
@@ -90,6 +110,12 @@ pub struct OverlayState {
     pub refresh_requested_at: Option<SystemTime>,
     /// Presentation diagnostics: when the native window handled the repaint.
     pub refresh_handled_at: Option<SystemTime>,
+    /// Multi-customer overview cards, newest activity first.
+    pub customers: Vec<CustomerCard>,
+    /// Session key currently focused in the client; drives the master list anchor.
+    pub focused_session_key: Option<String>,
+    /// Currently selected session key for preview inside the expanded view.
+    pub preview_session_key: Option<String>,
     /// Push currently displayed, used to attribute copy/dismiss actions.
     pub current_push_id: Option<String>,
     /// Action observed by the native window, drained by the relay.
@@ -114,6 +140,27 @@ impl OverlayState {
             self.refresh_detail_line();
         }
         &self.draft
+    }
+
+    /// Step back to the previous draft version and return its text.
+    pub fn prev_draft(&mut self) -> &str {
+        if self.reply_drafts.len() > 1 {
+            let len = self.reply_drafts.len();
+            self.draft_index = (self.draft_index + len - 1) % len;
+            self.draft = self.reply_drafts[self.draft_index].clone();
+            self.refresh_detail_line();
+        }
+        &self.draft
+    }
+
+    /// Compact pagination label such as `1/2` for the draft stepper.
+    pub fn version_label(&self) -> String {
+        let total = self
+            .reply_drafts
+            .len()
+            .max(usize::from(!self.draft.is_empty()))
+            .max(1);
+        format!("{}/{}", self.draft_index + 1, total)
     }
 
     /// Recompute the evidence/risk/version footer from the current draft index.
@@ -227,11 +274,133 @@ pub fn apply_push(
     request_refresh();
 }
 
+/// Merge one customer card into the overview, keeping newest activity first.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn upsert_customer_card(state: &mut OverlayState, card: CustomerCard) {
+    if card.session_key.trim().is_empty() {
+        return;
+    }
+    if let Some(existing) = state
+        .customers
+        .iter_mut()
+        .find(|item| item.session_key == card.session_key)
+    {
+        *existing = card;
+    } else {
+        state.customers.push(card);
+    }
+    state
+        .customers
+        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    state.customers.truncate(MAX_CUSTOMER_CARDS);
+}
+
+/// Populate a deterministic multi-customer state for CI screenshot preview.
+///
+/// This never touches the local database or the server; it only feeds the
+/// native window painter so layout, typography and animation can be verified
+/// in GitHub Actions.
+pub fn seed_preview_state(state: &mut OverlayState) {
+    let card = |index: u32,
+                avatar: &str,
+                customer_text: &str,
+                draft: &str,
+                status: &str,
+                requires_ack: bool,
+                updated_at: &str| {
+        CustomerCard {
+            session_key: format!("preview/session-{index}"),
+            customer_text: customer_text.into(),
+            draft: draft.into(),
+            status: status.into(),
+            requires_ack,
+            updated_at: updated_at.into(),
+            push_id: Some(format!("preview-push-{index}")),
+            avatar_label: avatar.into(),
+        }
+    };
+    let focused = card(
+        2,
+        "742",
+        "收到的礼盒少了一个赠品，这个怎么补？",
+        "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。",
+        "需人工确认",
+        true,
+        "2026-12-24T10:31:42Z",
+    );
+    // Focused session stays first so the master list order never jumps under
+    // live previews; remaining customers follow newest activity.
+    let cards = vec![
+        focused.clone(),
+        card(
+            1,
+            "318",
+            "昨天拍的护肤品还没发货，能帮我催一下吗？",
+            "亲，已为您核实订单，仓库正在加急处理，预计今天 18:00 前发出。",
+            "待回复",
+            false,
+            "2026-12-24T10:32:11Z",
+        ),
+        card(
+            3,
+            "905",
+            "想问下这款精华敏感肌可以用吗？",
+            "这款精华配方温和，建议先在耳后做局部测试后再全脸使用哦。",
+            "待回复",
+            false,
+            "2026-12-24T10:29:18Z",
+        ),
+        card(
+            4,
+            "266",
+            "快递显示签收了但我没拿到，麻烦查一下。",
+            "",
+            "等待建议",
+            false,
+            "2026-12-24T10:27:05Z",
+        ),
+        card(
+            5,
+            "104",
+            "优惠券叠加规则是什么，满减还能一起用吗？",
+            "满减与店铺券可叠加，具体以结算页展示的实付金额为准。",
+            "待回复",
+            false,
+            "2026-12-24T10:25:50Z",
+        ),
+    ];
+
+    *state = OverlayState {
+        status: "需人工确认".into(),
+        customer_text: focused.customer_text.clone(),
+        draft: focused.draft.clone(),
+        reply_drafts: vec![
+            focused.draft.clone(),
+            "您好，赠品漏发我们优先为您补寄，方便发一下礼盒和清单照片吗？".into(),
+        ],
+        draft_index: 0,
+        confirmation_items: vec!["请核对已授权补偿金额后再发送".into()],
+        evidence_count: 3,
+        risk_count: 1,
+        customers: cards,
+        focused_session_key: Some(focused.session_key.clone()),
+        preview_session_key: None,
+        current_push_id: focused.push_id.clone(),
+        ..OverlayState::default()
+    };
+    state.refresh_detail_line();
+}
+
 /// Run the overlay until the user closes it.
-pub fn run(state: Arc<Mutex<OverlayState>>) -> Result<(), String> {
+pub fn run(state: Arc<Mutex<OverlayState>>, preview: bool) -> Result<(), String> {
+    if preview {
+        if let Ok(mut guard) = state.lock() {
+            seed_preview_state(&mut guard);
+        }
+    }
     #[cfg(windows)]
     {
-        win32::run(state)
+        win32::run(state, preview)
     }
     #[cfg(not(windows))]
     {
@@ -316,5 +485,72 @@ mod tests {
         assert!(state.detail_line.contains("草稿 2/2"));
         assert_eq!(state.next_draft(), "版本一");
         assert!(state.detail_line.contains("草稿 1/2"));
+    }
+
+    #[test]
+    fn upsert_customer_card_keeps_newest_activity_first() {
+        let mut state = OverlayState::default();
+        upsert_customer_card(
+            &mut state,
+            CustomerCard {
+                session_key: "a".into(),
+                customer_text: "A".into(),
+                updated_at: "2026-12-24T10:00:00Z".into(),
+                ..CustomerCard::default()
+            },
+        );
+        upsert_customer_card(
+            &mut state,
+            CustomerCard {
+                session_key: "b".into(),
+                customer_text: "B".into(),
+                updated_at: "2026-12-24T10:01:00Z".into(),
+                ..CustomerCard::default()
+            },
+        );
+        assert_eq!(state.customers.len(), 2);
+        assert_eq!(state.customers[0].session_key, "b");
+
+        upsert_customer_card(
+            &mut state,
+            CustomerCard {
+                session_key: "a".into(),
+                customer_text: "A 更新".into(),
+                updated_at: "2026-12-24T10:02:00Z".into(),
+                ..CustomerCard::default()
+            },
+        );
+        assert_eq!(state.customers.len(), 2);
+        assert_eq!(state.customers[0].session_key, "a");
+        assert_eq!(state.customers[0].customer_text, "A 更新");
+    }
+
+    #[test]
+    fn prev_draft_cycles_and_updates_pagination_label() {
+        let mut state = OverlayState::default();
+        let push = serde_json::json!({
+            "push_id": "push-p",
+            "decision": {"reply_draft": "版本一", "reply_drafts": ["版本一", "版本二"]}
+        });
+        apply_push(&mut state, Some(&push), "咨询");
+        assert_eq!(state.version_label(), "1/2");
+        assert_eq!(state.prev_draft(), "版本二");
+        assert_eq!(state.version_label(), "2/2");
+        assert_eq!(state.prev_draft(), "版本一");
+        assert_eq!(state.version_label(), "1/2");
+    }
+
+    #[test]
+    fn seed_preview_state_fills_multi_customer_view() {
+        let mut state = OverlayState::default();
+        seed_preview_state(&mut state);
+        assert!(state.customers.len() >= 5);
+        assert_eq!(
+            state.customers[0].session_key,
+            state.focused_session_key.clone().unwrap()
+        );
+        assert_eq!(state.preview_session_key, None);
+        assert_eq!(state.version_label(), "1/2");
+        assert!(!state.confirmation_items.is_empty());
     }
 }

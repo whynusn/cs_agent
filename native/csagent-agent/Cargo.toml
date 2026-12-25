@@ -22,3 +22,4 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-core.workspace = true
+windows-numerics = "0.2"

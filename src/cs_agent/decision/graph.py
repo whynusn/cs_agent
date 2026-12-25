@@ -676,7 +676,8 @@ def create_decision_service(store: SQLiteStore) -> DecisionRuntime:
     """Create the configured decision runtime.
 
     ``CS_AGENT_AGENT_RUNTIME=langgraph`` (default) uses the LangGraph state
-    machine. ``legacy`` keeps the previous single-pass implementation available
+    machine. ``react`` enables the autonomous, tool-calling ReAct loop.
+    ``legacy`` keeps the previous single-pass implementation available
     for rollback and A/B comparison.
     """
 
@@ -685,4 +686,8 @@ def create_decision_service(store: SQLiteStore) -> DecisionRuntime:
         return DecisionService(store)
     if runtime_name in {"", "langgraph", "graph"}:
         return LangGraphDecisionService(store)
+    if runtime_name == "react":
+        from cs_agent.decision.react import ReactDecisionService
+
+        return ReactDecisionService(store)
     raise ValueError(f"unknown agent runtime: {runtime_name}")
