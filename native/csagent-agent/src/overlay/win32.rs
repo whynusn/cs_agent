@@ -1048,8 +1048,8 @@ fn draw_layout(d: &mut D2dRenderer, app: &App) {
     // 4. Human-in-the-loop confirmation slot (fixed slot so buttons never jump).
     if let Some(first) = app.last_confirmations.first() {
         d.circle(23.0, 212.0, 6.5, palette::CAUTION);
-        d.icon_line(23.0, 209.1, 23.0, 212.6, 1.6, palette::CAUTION_GLYPH);
-        d.circle(23.0, 215.1, 0.95, palette::CAUTION_GLYPH);
+        d.icon_line(23.0, 208.8, 23.0, 212.5, 1.8, palette::CAUTION_GLYPH);
+        d.circle(23.0, 215.2, 1.1, palette::CAUTION_GLYPH);
         d.text(
             "caption",
             first,

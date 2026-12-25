@@ -524,7 +524,7 @@ impl D2dRenderer {
             let _ = format.SetParagraphAlignment(para_align);
             let _ = format.SetWordWrapping(wrap);
             // Optical baseline: center of uniform line box + optical glyph half-height.
-            let baseline = line_height / 2.0 + size * 0.36;
+            let baseline = line_height / 2.0 + size * 0.39;
             let _ =
                 format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, baseline);
             let granularity = if ellipsis {
