@@ -981,7 +981,7 @@ unsafe fn draw_customer_overview(hdc: HDC, app: &App, window_height: i32) {
 
     if let Some(key) = app.preview_key.as_deref() {
         let card = app.customers.iter().find(|item| item.session_key == key);
-        let strip = rect(16, 548, 388, 28);
+        let strip = rect(16, 546, 388, 34);
         draw_round_rect(
             hdc,
             &strip,
@@ -989,21 +989,41 @@ unsafe fn draw_customer_overview(hdc: HDC, app: &App, window_height: i32) {
             Some(palette::SUGGESTION_BORDER),
             8,
         );
-        let label = match card {
-            Some(card) => format!("只读预览 · {} · 再点同一行返回当前会话", card.status),
-            None => "只读预览 · 再点同一行返回当前会话".to_string(),
+        let (line1, line2) = match card {
+            Some(card) => (
+                format!("只读预览 · {} · {}", card.status, card.customer_text),
+                if card.draft.trim().is_empty() {
+                    "暂无建议草稿 · 再点同一行返回当前会话".to_string()
+                } else {
+                    format!("建议：{} · 再点同一行返回", card.draft)
+                },
+            ),
+            None => ("只读预览".to_string(), "再点同一行返回当前会话".to_string()),
         };
         draw_text(
             hdc,
-            &label,
+            &line1,
             RECT {
                 left: strip.left + dp(10),
-                top: strip.top,
+                top: strip.top + dp(2),
                 right: strip.right - dp(10),
-                bottom: strip.bottom,
+                bottom: strip.top + dp(18),
             },
             app.label_font,
             palette::SUGGESTION_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_text(
+            hdc,
+            &line2,
+            RECT {
+                left: strip.left + dp(10),
+                top: strip.top + dp(18),
+                right: strip.right - dp(10),
+                bottom: strip.bottom - dp(2),
+            },
+            app.label_font,
+            palette::MUTED,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     }
