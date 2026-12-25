@@ -8,6 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Query, Request
 
 from cs_agent.api.deps import authenticate_collector, get_store
+from cs_agent.overlay.focus import apply_focus_update, resolve_focus_key
 from cs_agent.schemas import FocusHistoryBatch
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -23,22 +24,18 @@ async def upload_focus_history(
     authenticate_collector(request)
     entries = [entry.model_dump(mode="json") for entry in batch.entries]
     stored = store.add_focus_history_entries(entries)
-    focus_key = next(
-        (
-            entry.session_key
-            for entry in reversed(batch.entries)
-            if entry.session_key and entry.state in {"active", "focused", "open"}
-        ),
-        None,
-    )
-    scheduler = getattr(request.app.state, "decision_scheduler", None)
-    if focus_key and scheduler is not None:
-        setter = getattr(scheduler, "set_focused_session", None)
-        if setter is not None:
-            await setter(focus_key)
+    focus_key, observed = resolve_focus_key(entries)
+    if observed:
+        await apply_focus_update(
+            getattr(request.app.state, "overlay_hub", None),
+            getattr(request.app.state, "decision_scheduler", None),
+            focus_key,
+            source="t7",
+        )
     return {
         "accepted": stored,
         "batch_id": batch.batch_id or f"fhbatch_{uuid4().hex[:12]}",
+        "focus_session_key": focus_key if observed else None,
         "server_time": datetime.now(UTC).isoformat(),
     }
 

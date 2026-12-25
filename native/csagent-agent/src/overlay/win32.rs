@@ -50,8 +50,9 @@ const WM_APP_REFRESH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 const ID_COPY_BUTTON: isize = 2001;
 const ID_DISMISS_BUTTON: isize = 2002;
 const ID_CLOSE_BUTTON: isize = 2003;
+const ID_NEXT_DRAFT_BUTTON: isize = 2004;
 const WINDOW_WIDTH: i32 = 420;
-const WINDOW_HEIGHT: i32 = 252;
+const WINDOW_HEIGHT: i32 = 318;
 
 static BACKGROUND_BRUSH: AtomicIsize = AtomicIsize::new(0);
 static FIELD_BRUSH: AtomicIsize = AtomicIsize::new(0);
@@ -143,6 +144,9 @@ struct App {
     last_customer: String,
     last_draft: String,
     last_status: String,
+    last_confirmations: Vec<String>,
+    last_detail: String,
+    has_draft_versions: bool,
     hover_button: isize,
     pressed_button: isize,
 }
@@ -192,6 +196,9 @@ fn run_native(state: Arc<Mutex<OverlayState>>) -> Result<()> {
             last_customer: String::new(),
             last_draft: String::new(),
             last_status: String::new(),
+            last_confirmations: Vec::new(),
+            last_detail: String::new(),
+            has_draft_versions: false,
             hover_button: 0,
             pressed_button: 0,
         });
@@ -401,7 +408,7 @@ unsafe fn create_components(app: &mut App, hwnd: HWND) {
 
 unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
     let mut changed = false;
-    let (customer, draft, status) = {
+    let (customer, draft, status, confirmations, detail, has_versions) = {
         let mut state = app.state.lock().expect("overlay mutex poisoned");
         if let Some(expiry) = state.notice_until {
             if std::time::Instant::now() >= expiry {
@@ -418,7 +425,14 @@ unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
         } else {
             state.status.clone()
         };
-        (state.customer_text.clone(), state.draft.clone(), status)
+        (
+            state.customer_text.clone(),
+            state.active_draft().to_string(),
+            status,
+            state.confirmation_items.clone(),
+            state.detail_line.clone(),
+            state.reply_drafts.len() > 1,
+        )
     };
 
     if customer != app.last_customer {
@@ -432,6 +446,15 @@ unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
     }
     if status != app.last_status {
         app.last_status = status;
+        changed = true;
+    }
+    if confirmations != app.last_confirmations {
+        app.last_confirmations = confirmations;
+        changed = true;
+    }
+    if detail != app.last_detail || has_versions != app.has_draft_versions {
+        app.last_detail = detail;
+        app.has_draft_versions = has_versions;
         changed = true;
     }
 
@@ -479,6 +502,7 @@ unsafe fn paint_window(hwnd: HWND, app: &App) {
     draw_header(memory_dc, app);
     draw_buyer_panel(memory_dc, app);
     draw_suggestion_panel(memory_dc, app);
+    draw_confirmation_panel(memory_dc, app);
     draw_actions(memory_dc, app);
 
     let _ = BitBlt(
@@ -585,9 +609,59 @@ unsafe fn draw_suggestion_panel(hdc: HDC, app: &App) {
     draw_round_rect(hdc, &edit_field_rect(), palette::FIELD, Some(border), 10);
 }
 
+unsafe fn draw_confirmation_panel(hdc: HDC, app: &App) {
+    let panel = rect(16, 200, 388, 62);
+    let has_confirmations = !app.last_confirmations.is_empty();
+    draw_round_rect(
+        hdc,
+        &panel,
+        palette::SURFACE,
+        Some(if has_confirmations {
+            palette::SUGGESTION_BORDER
+        } else {
+            palette::BORDER
+        }),
+        10,
+    );
+    if has_confirmations {
+        for (index, item) in app.last_confirmations.iter().take(2).enumerate() {
+            draw_text(
+                hdc,
+                &format!("• {item}"),
+                rect(26, 204 + index as i32 * 18, 368, 18),
+                app.label_font,
+                palette::SUGGESTION_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    } else {
+        draw_text(
+            hdc,
+            "无待确认项，发送前请核对草稿。",
+            rect(26, 204, 368, 18),
+            app.label_font,
+            palette::SUBTLE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+    if !app.last_detail.is_empty() {
+        draw_text(
+            hdc,
+            &app.last_detail,
+            rect(26, 242, 368, 16),
+            app.label_font,
+            palette::MUTED,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+}
+
 unsafe fn draw_actions(hdc: HDC, app: &App) {
     draw_button(hdc, app, ID_COPY_BUTTON);
     draw_button(hdc, app, ID_DISMISS_BUTTON);
+    if app.has_draft_versions {
+        draw_button(hdc, app, ID_NEXT_DRAFT_BUTTON);
+    }
 }
 
 unsafe fn draw_button(hdc: HDC, app: &App, id: isize) {
@@ -644,6 +718,7 @@ unsafe fn draw_button(hdc: HDC, app: &App, id: isize) {
     let text = match id {
         ID_COPY_BUTTON => "复制",
         ID_CLOSE_BUTTON => "×",
+        ID_NEXT_DRAFT_BUTTON => "下一版",
         _ => "忽略",
     };
     draw_text(
@@ -681,6 +756,8 @@ unsafe fn handle_action(app: &mut App, hwnd: HWND, id: isize) {
             {
                 let mut state = app.state.lock().expect("overlay mutex poisoned");
                 state.draft.clear();
+                state.reply_drafts.clear();
+                state.draft_index = 0;
                 state.status = "已忽略".to_string();
                 state.notice_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
@@ -691,6 +768,20 @@ unsafe fn handle_action(app: &mut App, hwnd: HWND, id: isize) {
             }
             refresh_state(app, hwnd);
         }
+        ID_NEXT_DRAFT_BUTTON => {
+            let next = {
+                let mut state = app.state.lock().expect("overlay mutex poisoned");
+                if state.reply_drafts.len() > 1 {
+                    Some(state.next_draft().to_string())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = next {
+                set_control_text(app.draft, &next);
+                refresh_state(app, hwnd);
+            }
+        }
         ID_CLOSE_BUTTON => {
             let _ = DestroyWindow(hwnd);
         }
@@ -700,8 +791,9 @@ unsafe fn handle_action(app: &mut App, hwnd: HWND, id: isize) {
 
 fn button_rect(id: isize) -> RECT {
     match id {
-        ID_COPY_BUTTON => rect(16, 208, 116, 30),
-        ID_DISMISS_BUTTON => rect(140, 208, 116, 30),
+        ID_COPY_BUTTON => rect(16, 272, 116, 30),
+        ID_DISMISS_BUTTON => rect(140, 272, 116, 30),
+        ID_NEXT_DRAFT_BUTTON => rect(272, 272, 116, 30),
         ID_CLOSE_BUTTON => rect(378, 15, 26, 24),
         _ => rect(0, 0, 0, 0),
     }
@@ -716,7 +808,12 @@ fn edit_control_rect() -> RECT {
 }
 
 fn button_at(point: POINT) -> Option<isize> {
-    for id in [ID_COPY_BUTTON, ID_DISMISS_BUTTON, ID_CLOSE_BUTTON] {
+    for id in [
+        ID_COPY_BUTTON,
+        ID_DISMISS_BUTTON,
+        ID_NEXT_DRAFT_BUTTON,
+        ID_CLOSE_BUTTON,
+    ] {
         if point_in_rect(point, &button_rect(id)) {
             return Some(id);
         }
@@ -750,6 +847,7 @@ fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
 fn status_color(status: &str) -> COLORREF {
     match status {
         "待回复" | "生成中" => palette::ACCENT,
+        "需人工确认" => palette::DANGER,
         "已复制" => palette::SUCCESS,
         "复制失败" => palette::DANGER,
         _ => palette::SUBTLE,

@@ -28,7 +28,7 @@ _TOPIC_TERMS: dict[str, tuple[str, ...]] = {
     "compensation": ("补偿", "赔付", "金额", "补偿金", "赔偿", "补偿方案"),
     "installation": ("安装", "组装", "装不上", "上门安装", "安装师傅", "固定"),
     "invoice": ("发票", "开票", "专票", "普票", "税号", "报销凭证"),
-    "gift": ("赠品", "赠送", "没送", "少送", "小样", "礼品"),
+    "gift": ("赠品", "赠送", "赠品没", "赠品少", "没送", "少送", "小样", "礼品"),
 }
 _SYNONYMS: dict[str, tuple[str, ...]] = {
     "质量": ("破损", "损坏", "瑕疵", "划痕", "掉漆", "变形"),
@@ -61,7 +61,10 @@ def _tokens(text: str) -> list[str]:
 def detect_topic(text: str) -> str | None:
     """Route a query to one business intent before retrieving evidence."""
 
-    scores = {topic: sum(text.count(term) for term in terms) for topic, terms in _TOPIC_TERMS.items()}
+    scores = {
+        topic: sum(text.count(term) * (1 + len(term) // 2) for term in terms)
+        for topic, terms in _TOPIC_TERMS.items()
+    }
     best_topic, best_score = max(scores.items(), key=lambda item: item[1])
     return best_topic if best_score else None
 

@@ -107,7 +107,7 @@ uv sync
 uv run uvicorn cs_agent.main:app --reload
 ```
 
-The default database is `data/cs_agent.sqlite3`. Set `CS_AGENT_DB_PATH` to use another path. Set `CS_AGENT_CONTEXT_MAX_CHARS` to cap the JSON context sent to the model (default `24000`; `0` disables trimming). Logs are redacted JSONL in `data/logs/cs-agent.jsonl`.
+The default database is `data/cs_agent.sqlite3`. Set `CS_AGENT_DB_PATH` to use another path. Set `CS_AGENT_CONTEXT_MAX_CHARS` to cap the JSON context sent to the model (default `48000`; `0` disables trimming). Raw history is injected uncompressed up to `CS_AGENT_RAW_HISTORY_MAX_CHARS` (default `32000`) or `CS_AGENT_RAW_HISTORY_MAX_ITEMS` (default `600`); crossing either threshold compresses only the overflow prefix into a rolling summary rather than truncating it. Logs are redacted JSONL in `data/logs/cs-agent.jsonl`.
 
 ## Memory-collector event API
 

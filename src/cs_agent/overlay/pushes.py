@@ -31,6 +31,7 @@ async def create_and_publish_push(
         "session_id": session_id,
         "session_key": session_key,
         "decision_id": decision_id,
+        "trace_id": payload.get("trace_id"),
         "sequence": revision,
         "expires_at": (now + timedelta(seconds=30)).isoformat(),
         "replace_key": f"{session_id}:{revision}",

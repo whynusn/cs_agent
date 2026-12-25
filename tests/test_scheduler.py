@@ -329,7 +329,7 @@ def test_scheduler_history_uses_latest_messages_and_excludes_current(tmp_path):
         assert len(decision_service.requests) == 1
         request = decision_service.requests[0]
         assert request.message == "消息-104"
-        assert [item.text for item in request.history] == [f"消息-{index}" for index in range(92, 104)]
+        assert [item.text for item in request.history] == [f"消息-{index}" for index in range(104)]
 
     asyncio.run(scenario())
 

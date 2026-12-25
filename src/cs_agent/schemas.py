@@ -332,6 +332,7 @@ class DecisionRequest(BaseModel):
     context_revision: int | None = None
     restrict_order_ids: bool = False
     history_summary: str | None = None
+    trace_id: str | None = None
 
     @model_validator(mode="after")
     def _derive_attachment_ids(self) -> "DecisionRequest":

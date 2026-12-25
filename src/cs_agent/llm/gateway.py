@@ -53,7 +53,20 @@ class LLMGateway:
         self.circuit_threshold = circuit_threshold
         self.circuit_open_seconds = circuit_open_seconds
         self._circuits: dict[str, CircuitState] = defaultdict(CircuitState)
+        self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._semaphore_limits: dict[str, int] = {}
+        self._in_flight: dict[str, int] = defaultdict(int)
         self.last_model_name: str | None = None
+
+    def _semaphore_for(self, endpoint: dict[str, Any]) -> asyncio.Semaphore:
+        """Return a per-endpoint semaphore that tracks configured concurrency."""
+
+        endpoint_id = str(endpoint["endpoint_id"])
+        limit = max(1, int(endpoint.get("max_concurrency") or 1))
+        if endpoint_id not in self._semaphores or self._semaphore_limits.get(endpoint_id) != limit:
+            self._semaphores[endpoint_id] = asyncio.Semaphore(limit)
+            self._semaphore_limits[endpoint_id] = limit
+        return self._semaphores[endpoint_id]
 
     @classmethod
     def for_store(cls, store: SQLiteStore) -> LLMGateway:
@@ -84,6 +97,8 @@ class LLMGateway:
                     "capabilities": endpoint["capabilities"],
                     "state": current,
                     "failures": state.failures,
+                    "max_concurrency": max(1, int(endpoint.get("max_concurrency") or 1)),
+                    "in_flight": self._in_flight.get(str(endpoint["endpoint_id"]), 0),
                 }
             )
         return items
@@ -117,12 +132,18 @@ class LLMGateway:
         last_error: Exception | None = None
         for endpoint in candidates:
             started = time.perf_counter()
+            endpoint_id = str(endpoint["endpoint_id"])
             try:
-                content = await self._call(endpoint, system=system, user=user)
-                self._record_success(endpoint["endpoint_id"])
+                async with self._semaphore_for(endpoint):
+                    self._in_flight[endpoint_id] += 1
+                    try:
+                        content = await self._call(endpoint, system=system, user=user)
+                    finally:
+                        self._in_flight[endpoint_id] -= 1
+                self._record_success(endpoint_id)
                 self.last_model_name = str(endpoint["model"])
                 self.store.record_llm_call(
-                    endpoint_id=endpoint["endpoint_id"],
+                    endpoint_id=endpoint_id,
                     purpose=purpose,
                     status="ok",
                     latency_ms=round((time.perf_counter() - started) * 1000, 2),
@@ -131,9 +152,9 @@ class LLMGateway:
                 return content
             except Exception as exc:  # noqa: BLE001 - try the next endpoint
                 last_error = exc
-                self._record_failure(endpoint["endpoint_id"])
+                self._record_failure(endpoint_id)
                 self.store.record_llm_call(
-                    endpoint_id=endpoint["endpoint_id"],
+                    endpoint_id=endpoint_id,
                     purpose=purpose,
                     status="failed",
                     latency_ms=round((time.perf_counter() - started) * 1000, 2),
@@ -143,7 +164,7 @@ class LLMGateway:
                     LOGGER,
                     logging.WARNING,
                     "llm.gateway.endpoint_failed",
-                    endpoint_id=endpoint["endpoint_id"],
+                    endpoint_id=endpoint_id,
                     error_type=type(exc).__name__,
                 )
         raise NoLLMEndpointAvailable(f"all_llm_endpoints_failed:{type(last_error).__name__ if last_error else 'unknown'}")

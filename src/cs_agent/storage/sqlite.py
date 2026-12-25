@@ -196,6 +196,7 @@ class SQLiteStore:
                     text TEXT,
                     attachments_json TEXT NOT NULL DEFAULT '[]',
                     payload TEXT NOT NULL DEFAULT '{}',
+                    trace_id TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_session_messages_session_time
@@ -251,6 +252,7 @@ class SQLiteStore:
                     policy_version TEXT NOT NULL,
                     status TEXT NOT NULL,
                     result TEXT NOT NULL,
+                    trace_id TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_decision_input
@@ -299,7 +301,14 @@ class SQLiteStore:
             self._migrate_platform_events()
             self._migrate_conversations()
             self._migrate_knowledge_units()
+            self._migrate_trace_columns()
             self._backfill_knowledge_keys()
+
+    def _migrate_trace_columns(self) -> None:
+        for table in ("session_messages", "decisions"):
+            columns = {row[1] for row in self._connection.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "trace_id" not in columns:
+                self._connection.execute(f"ALTER TABLE {table} ADD COLUMN trace_id TEXT")
 
     def _migrate_platform_events(self) -> None:
         columns = {row[1] for row in self._connection.execute("PRAGMA table_info(platform_events)").fetchall()}
@@ -1306,6 +1315,7 @@ class SQLiteStore:
         text: str | None,
         attachments: list[dict[str, Any]],
         payload: dict[str, Any],
+        trace_id: str | None = None,
     ) -> bool:
         with self._lock, self._connection:
             existing = self._connection.execute(
@@ -1317,8 +1327,8 @@ class SQLiteStore:
                 """
                 INSERT INTO session_messages (
                     event_id, session_id, source_message_id, occurred_at, actor_type, actor_id,
-                    message_type, text, attachments_json, payload, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    message_type, text, attachments_json, payload, trace_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -1331,6 +1341,7 @@ class SQLiteStore:
                     text,
                     json.dumps(attachments, ensure_ascii=False),
                     json.dumps(payload, ensure_ascii=False),
+                    trace_id,
                     _utc_now().isoformat(),
                 ),
             )
@@ -1359,6 +1370,69 @@ class SQLiteStore:
                 """,
                 (session_id, limit),
             ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = _row_dict(row) or {}
+            item["attachments"] = json.loads(item.get("attachments_json") or "[]")
+            items.append(item)
+        return items
+
+    def list_session_messages_for_context(
+        self, session_id: str, *, max_chars: int = 100_000, max_items: int = 2000
+    ) -> list[dict[str, Any]]:
+        """Return the newest raw messages within a character budget, in chronological order.
+
+        Unlike ``list_session_messages`` this is not capped at 100 rows, so a
+        long conversation can inject its full raw history up to the configured
+        budget without silently dropping older turns.
+        """
+
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM session_messages
+                WHERE session_id = ?
+                ORDER BY occurred_at DESC, event_id DESC
+                LIMIT ?
+                """,
+                (session_id, max_items),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        total = 0
+        for row in rows:
+            item = _row_dict(row) or {}
+            attachments_json = item.get("attachments_json") or "[]"
+            size = len(str(item.get("text") or "")) + len(attachments_json)
+            if items and total + size > max_chars:
+                break
+            item["attachments"] = json.loads(attachments_json)
+            items.append(item)
+            total += size
+        items.reverse()
+        return items
+
+    def list_session_messages_after_event(
+        self, session_id: str, after_event_id: str | None, *, limit: int = 5000
+    ) -> list[dict[str, Any]]:
+        """Return all messages inserted after a watermark event, oldest first."""
+
+        with self._lock:
+            if after_event_id:
+                rows = self._connection.execute(
+                    """
+                    SELECT * FROM session_messages
+                    WHERE session_id = ? AND rowid > (
+                        SELECT rowid FROM session_messages WHERE event_id = ? LIMIT 1
+                    )
+                    ORDER BY rowid ASC LIMIT ?
+                    """,
+                    (session_id, after_event_id, limit),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT * FROM session_messages WHERE session_id = ? ORDER BY rowid ASC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
         items: list[dict[str, Any]] = []
         for row in rows:
             item = _row_dict(row) or {}
@@ -1411,7 +1485,13 @@ class SQLiteStore:
             )
 
     def save_decision(
-        self, *, session_id: str, input_revision: int, policy_version: str, result: dict[str, Any]
+        self,
+        *,
+        session_id: str,
+        input_revision: int,
+        policy_version: str,
+        result: dict[str, Any],
+        trace_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Persist one idempotent decision for a session revision."""
 
@@ -1433,8 +1513,8 @@ class SQLiteStore:
             with self._lock, self._connection:
                 self._connection.execute(
                     """
-                    INSERT INTO decisions (decision_id, session_id, input_revision, policy_version, status, result, created_at)
-                    VALUES (?, ?, ?, ?, 'completed', ?, ?)
+                    INSERT INTO decisions (decision_id, session_id, input_revision, policy_version, status, result, trace_id, created_at)
+                    VALUES (?, ?, ?, ?, 'completed', ?, ?, ?)
                     """,
                     (
                         decision_id,
@@ -1442,6 +1522,7 @@ class SQLiteStore:
                         input_revision,
                         policy_version,
                         json.dumps(result, ensure_ascii=False),
+                        trace_id,
                         created_at,
                     ),
                 )
@@ -1462,6 +1543,7 @@ class SQLiteStore:
             "policy_version": policy_version,
             "status": "completed",
             "result": json.dumps(result, ensure_ascii=False),
+            "trace_id": trace_id,
             "created_at": created_at,
         }
 
@@ -1594,6 +1676,15 @@ class SQLiteStore:
                 payload["cursor"] = item.get("rowid")
             items.append(item)
         return items
+
+    def max_push_cursor(self) -> int:
+        """Return the newest global overlay push cursor, or 0 when empty."""
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COALESCE(MAX(rowid), 0) FROM overlay_pushes"
+            ).fetchone()
+        return int(row[0]) if row else 0
 
     def list_overlay_pushes_after_cursor(self, cursor: int, limit: int = 200) -> list[dict[str, Any]]:
         """Replay pushes after a global cursor in gap-free creation order."""
@@ -1829,6 +1920,26 @@ class SQLiteStore:
                     ),
                 )
         return len(entries)
+
+    def list_event_sequences_for_reconciliation(
+        self, *, producer_instance: str | None = None, limit: int = 5000
+    ) -> list[dict[str, Any]]:
+        """Return ordered collector sequence markers for continuity auditing."""
+
+        sql = """
+            SELECT producer_instance, sequence, event_id, trace_id, session_key
+            FROM platform_events
+            WHERE message_type = 'platform.message.created' AND sequence IS NOT NULL
+        """
+        params: list[Any] = []
+        if producer_instance:
+            sql += " AND producer_instance = ?"
+            params.append(producer_instance)
+        sql += " ORDER BY producer_instance, rowid LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._connection.execute(sql, params).fetchall()
+        return [_row_dict(row) or {} for row in rows]
 
     def list_focus_history(self, limit: int = 100) -> list[dict[str, Any]]:
         """Return the most recent focus observations in chronological order."""

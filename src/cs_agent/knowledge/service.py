@@ -61,6 +61,124 @@ def seed_reply_style_knowledge(store: SQLiteStore) -> None:
         store.add_knowledge(unit)
 
 
+def seed_service_sop_knowledge(store: SQLiteStore) -> None:
+    """Install general, non-fabricated service SOPs for common customer intents.
+
+    These are conversation guardrails, not shop-specific policy commitments:
+    every operational promise must be backed by a verified order/logistics fact
+    or an authorized manual decision.  Shops can override them with published
+    knowledge units carrying a higher version or distinct source_key.
+    """
+
+    now = datetime.now(UTC)
+    common = {
+        "tenant_id": "default",
+        "domain": "customer_service",
+        "status": "published",
+        "created_at": now,
+    }
+    units = [
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_logistics_delay_v1",
+            kind="procedure",
+            title="物流催单与时效说明",
+            trigger="催单 发货时间 物流时效 什么时候发货 什么时候到 中转停滞 没收到",
+            content="先核实会话中真实的订单与物流快照（发货状态、承运商、运单节点），仅引用已确认的节点；若快照缺失或已过期，说明需要核实后再回复，不承诺具体送达日期或已安排加急。",
+            notes="通用 SOP：不得把历史对话中的旧时效当成当前承诺；需要加急、拦截或补发时转人工核实。",
+            constraints=["不得承诺未确认的发货或送达时间", "不得声称已联系快递或已加急", "物流快照超过 TTL 时提示人工复核"],
+            risk_flags=["requires_verified_slot", "action_evidence_required"],
+            source_key="builtin:sop-logistics-delay-v1",
+            **common,
+        ),
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_return_refund_v1",
+            kind="procedure",
+            title="退货退款与换货处理流程",
+            trigger="退货 退款 换货 退换货 不想要了 拒收 售后退",
+            content="先确认客户诉求是退货、退款还是换货，并核对订单状态与售后规则适用范围；未核实的运费承担、退款到账时间和上门取件安排不得承诺，需由人工按店铺授权规则确认后回复。",
+            notes="通用 SOP：涉及金额、运费、取件与到账时效时必须走人工授权或已发布店铺规则。",
+            constraints=["不得承诺未授权的退款金额或运费承担", "不得声称已发起退货或已退款", "不得索要订单号，系统内部关联"],
+            risk_flags=["requires_verified_slot", "action_evidence_required"],
+            source_key="builtin:sop-return-refund-v1",
+            **common,
+        ),
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_invoice_v1",
+            kind="procedure",
+            title="发票开具咨询",
+            trigger="发票 开票 专票 普票 税号 报销凭证 电子发票",
+            content="说明发票类型、抬头与税号需按店铺实际开票规则核对，告知客户以订单页面可申请的入口或人工核实结果为准；不要承诺具体开具日期、不要索取未在平台留存的敏感信息。",
+            notes="通用 SOP：税号、抬头和开票时效因主体与店铺而异，必须由店铺已发布规则或人工确认。",
+            constraints=["不得承诺具体开票日期", "不得在对话中收集未经授权的身份证或完整税号", "不得声称已开具发票"],
+            risk_flags=["requires_verified_slot", "action_evidence_required"],
+            source_key="builtin:sop-invoice-v1",
+            **common,
+        ),
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_gift_v1",
+            kind="procedure",
+            title="赠品漏发与补发核实",
+            trigger="赠品 赠送 没送 少送 小样 礼品 赠品没收到",
+            content="先核对活动规则与订单明细中是否包含该赠品及发放条件，再按已确认结果说明；未核实前不承诺补发，也不把活动赠品与商品漏发混为一谈。",
+            notes="通用 SOP：赠品是否随单、是否满足门槛、是否分批发货均需事实支撑。",
+            constraints=["不得承诺未核实的补发", "不得把赠品等同于主商品漏发", "未执行补发不得说已安排"],
+            risk_flags=["action_evidence_required"],
+            source_key="builtin:sop-gift-v1",
+            **common,
+        ),
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_installation_v1",
+            kind="procedure",
+            title="安装与组装指导",
+            trigger="安装 组装 装不上 上门安装 安装师傅 说明书 固定螺丝",
+            content="先确认客户是缺少步骤、缺少配件还是预约上门服务；可按已发布说明书内容提供通用步骤提示，涉及上门师傅排期、收费与改装安全时必须以人工确认为准，不提供超出说明的安全承诺。",
+            notes="通用 SOP：涉及电路、承重、燃气等安装风险时建议停止自行操作并转人工。",
+            constraints=["不得承诺免费上门或具体上门时间", "不得指导客户进行存在安全隐患的改装", "缺少配件时先走少件核实流程"],
+            risk_flags=["action_evidence_required"],
+            source_key="builtin:sop-installation-v1",
+            **common,
+        ),
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_missing_parts_v1",
+            kind="procedure",
+            title="配件少发与漏发核实",
+            trigger="少件 缺件 配件 五金 螺丝 漏发 少发 说明书",
+            content="请客户说明缺少的配件名称和数量，并核对订单清单及发货记录；核实后再按授权方案处理补发，未核实前不得认定责任或承诺补发时效。",
+            notes="通用 SOP：与赠品、物流未签收场景区分处理。",
+            constraints=["不得未核实即承诺补发", "不得要求客户额外提供订单号", "补发未执行不得称已安排"],
+            risk_flags=["action_evidence_required"],
+            source_key="builtin:sop-missing-parts-v1",
+            **common,
+        ),
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_color_size_v1",
+            kind="policy",
+            title="色差与尺寸规格咨询",
+            trigger="色差 颜色不一样 尺寸 尺码 规格 型号 面料 材质",
+            content="先核对商品页标注的规格、尺寸表与材质说明；如涉及明显色差或尺寸不符，需结合客户图片与订单事实判断，不把未核实的显示差异直接定性为质量问题，也不代替客户选择尺码。",
+            notes="通用 SOP：屏幕显示、拍摄光线与批次差异不能作为绝对承诺依据。",
+            constraints=["不得承诺未核实的‘与图片完全一致’", "不得在未看图时判断商品是否存在质量缺陷", "尺码建议只引用商品页规格"],
+            risk_flags=[],
+            source_key="builtin:sop-color-size-v1",
+            **common,
+        ),
+        KnowledgeUnit(
+            knowledge_id="kn_builtin_sop_compensation_v1",
+            kind="policy",
+            title="补偿金额授权边界",
+            trigger="补偿 赔付 金额 优惠券 赔偿 补偿方案",
+            content="补偿只能在店铺已发布授权范围或人工填写的真实金额内表达；草稿中保留授权占位时必须标记需人工确认，不得把拟申请金额说成已补偿或已到账。",
+            notes="通用 SOP：与做工瑕疵回复模板配套使用，防止多版本生成时擅自改金额。",
+            constraints=["所有金额必须由授权事实替换", "不得声称已打款或已发放优惠券", "不同版本草稿的事实和金额必须一致"],
+            risk_flags=["requires_verified_slot", "action_evidence_required"],
+            source_key="builtin:sop-compensation-v1",
+            **common,
+        ),
+    ]
+    for unit in units:
+        store.add_knowledge(unit)
+
+
 class KnowledgeService:
     """Manage imported knowledge and simple conversational ChangeSets."""
 

@@ -15,7 +15,7 @@ from cs_agent.api.routers import agent, decision, ingestion, knowledge, llm, ops
 from cs_agent.core.config import load_settings
 from cs_agent.core.logging import configure_logging
 from cs_agent.decision.scheduler import DecisionScheduler
-from cs_agent.knowledge.service import seed_reply_style_knowledge
+from cs_agent.knowledge.service import seed_reply_style_knowledge, seed_service_sop_knowledge
 from cs_agent.overlay.hub import OverlayHub
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -47,6 +47,7 @@ runtime.decision_scheduler = DecisionScheduler(
     decision_timeout_ms=int(os.getenv("CS_AGENT_DECISION_TIMEOUT_MS", "20000")),
 )
 seed_reply_style_knowledge(runtime.store)
+seed_service_sop_knowledge(runtime.store)
 app = FastAPI(title="CS Agent", version="0.1.0")
 app.state.store = runtime.store
 app.state.overlay_hub = runtime.overlay_hub

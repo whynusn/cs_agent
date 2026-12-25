@@ -16,14 +16,16 @@ from cs_agent.knowledge.retrieval import detect_topic
 from cs_agent.schemas import DecisionHistoryItem, KnowledgeUnit
 
 _FACT_KINDS = ("order", "logistics")
-_MAX_HISTORY_ITEMS = 12
-_MAX_HISTORY_CHARS = 1000
+_MAX_HISTORY_ITEMS = 5000  # prompt-level safety bound; the 600-item compression threshold is upstream
+_MAX_HISTORY_CHARS = 20000
 _MAX_FACT_TEXT = 500
 _MAX_FACT_ITEMS = 20
 _MAX_ORDER_IDS = 10
 _MAX_EVIDENCE_TEXT = 2000
 _MAX_EVIDENCE_LIST_ITEMS = 10
-_DEFAULT_CONTEXT_MAX_CHARS = 24000
+_DEFAULT_CONTEXT_MAX_CHARS = 48000
+_DEFAULT_RAW_HISTORY_MAX_CHARS = 32000
+_DEFAULT_RAW_HISTORY_MAX_ITEMS = 600
 _TERMINAL_ORDER_STATUSES = frozenset({
     "交易成功", "已完成", "已关闭", "交易关闭", "退款成功", "已退款", "退货退款成功",
     "成功", "关闭", "完成", "trade_success", "finished", "completed", "closed",
@@ -341,6 +343,28 @@ def context_budget_chars() -> int:
     except ValueError:
         return _DEFAULT_CONTEXT_MAX_CHARS
     return max(0, value)
+
+
+def raw_history_max_chars() -> int:
+    """Maximum raw-history characters injected without any compression."""
+
+    raw = os.getenv("CS_AGENT_RAW_HISTORY_MAX_CHARS", str(_DEFAULT_RAW_HISTORY_MAX_CHARS)).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_RAW_HISTORY_MAX_CHARS
+    return max(1, value)
+
+
+def raw_history_max_items() -> int:
+    """Maximum raw-history message count before older turns are compressed."""
+
+    raw = os.getenv("CS_AGENT_RAW_HISTORY_MAX_ITEMS", str(_DEFAULT_RAW_HISTORY_MAX_ITEMS)).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_RAW_HISTORY_MAX_ITEMS
+    return max(1, value)
 
 
 def _json_size(value: Any) -> int:
