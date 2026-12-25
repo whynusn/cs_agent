@@ -13,7 +13,7 @@ Qianniu PC client
   → csagent-collector.exe (UIA/file/UDP triggers + bounded memory scan)
   → POST events → csagent-agent.exe (local SQLite store + focus + native overlay)
   → T4 uplink: relay outbox → POST /v1/platform/events/batch
-  → decision server (FastAPI + LangGraph): sessions, scheduler, decisions
+  → decision server (FastAPI + hybrid runtime): sessions, scheduler, decisions
   → T5 drafts: /v1/overlay/ws pushes → agent local cache → overlay card
   → T7 focus report: POST /v1/agent/focus-history (batched, async)
 ```
@@ -26,7 +26,7 @@ The service keeps these capabilities:
 - event processing state, dead-letter isolation, and replay;
 - Excel knowledge-source import with source row preservation and proposal/approval workflow;
 - approved-knowledge-only lexical retrieval;
-- LangGraph decision runtime with context, retrieval, risk, evidence-selection, draft-generation, and finalization nodes;
+- Hybrid decision runtime (deterministic SOP state machine + controlled tools + LLM copy generation + output guardrails);
 - recent conversation history injection into grounded model prompts;
 - deterministic decision assembly with `report` / `present` operator signals;
 - quiet-window decision batching and overlay push fan-out;
@@ -38,31 +38,25 @@ The service keeps these capabilities:
 
 ## Agent runtime
 
-The default decision runtime is LangGraph:
+The product ships a single unified hybrid decision runtime (no runtime switch):
 
 ```text
 load_context
-  → retrieve_knowledge
-  → assess_risk
-  → select_evidence
-  → plan_tools ──(no tool selected)──→ emit_partial
-  │ └──(tools selected)→ execute_tools ─→ emit_partial
-  → generate_draft
-  → finalize
+  → negotiation_sop (deterministic compensation ladder & return-unlock state machine)
+  → retrieve_knowledge (always-on global rules + contextual rules/templates by intent)
+  → collect_tools (bounded native tool_calls or strict JSON-action fallback)
+  → generate_copy (dedicated copywriting prompt, streaming, multi-variant)
+  → output_guardrails (blacklist replacement, early-return lock, internal-leak filter)
 ```
 
-It reads canonical session history, injects the latest 12 turns into model context, retrieves only published knowledge, emits deterministic operator actions before model generation, and preserves local fallback when the model endpoint fails.
-
-Select the runtime with:
-
-```bash
-CS_AGENT_AGENT_RUNTIME=langgraph  # default
-CS_AGENT_AGENT_RUNTIME=legacy     # previous single-pass implementation
-```
+It reads canonical session history with overflow-only rolling summaries, retrieves only
+published knowledge scoped to shop/products, keeps `reference_only` SOP meta-docs out of
+runtime prompts, and falls back to clean published customer templates (never internal
+rules) when the model endpoint fails.
 
 ### Agent tools
 
-The graph has a tool planning/execution stage. A tool receives a read-only
+The pipeline has a bounded controlled tool-collection stage. A tool receives a read-only
 `ToolContext` (message, conversation, orders, products, attachments, retrieved
 knowledge, uploaded image data URLs, and the SQLite store) and returns a
 structured `ToolResult`. Tool output is injected into the grounded model prompt

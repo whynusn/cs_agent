@@ -1,9 +1,8 @@
-"""Extensible tool layer for the LangGraph customer-service agent.
+"""Extensible, argument-aware tool layer for the hybrid customer-service agent.
 
-Tools are deliberately isolated from graph orchestration. A tool receives a
-read-oriented :class:`ToolContext`, returns structured data, and never mutates
-conversation state directly. This keeps future product/image/cost tools easy to
-plug in without changing the decision graph.
+Tools are read-oriented: they receive :class:`ToolContext` plus validated model
+``args`` (when supplied), return structured :class:`ToolResult` objects, and
+never mutate conversation state directly.
 """
 
 from __future__ import annotations
@@ -80,12 +79,66 @@ class ToolResult:
         }
 
 
+def validate_tool_args(schema: dict[str, Any] | None, args: dict[str, Any]) -> list[str]:
+    """Lightweight JSON Schema validator (object properties, types, required, enum).
+
+    Returns a list of human-readable validation error strings (empty = valid).
+    """
+
+    if not isinstance(schema, dict):
+        return []
+    if not isinstance(args, dict):
+        return ["arguments must be a JSON object"]
+    errors: list[str] = []
+    required = schema.get("required")
+    if isinstance(required, list):
+        for key in required:
+            if key not in args or args[key] is None:
+                errors.append(f"missing required argument: {key}")
+    properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    if schema.get("additionalProperties") is False:
+        for key in args:
+            if key not in properties:
+                errors.append(f"unknown argument: {key}")
+    for key, value in args.items():
+        spec = properties.get(key)
+        if not isinstance(spec, dict):
+            continue
+        expected_type = spec.get("type")
+        if expected_type == "string" and not isinstance(value, str):
+            errors.append(f"{key} must be a string")
+        elif expected_type == "integer" and (not isinstance(value, int) or isinstance(value, bool)):
+            errors.append(f"{key} must be an integer")
+        elif expected_type == "number" and (not isinstance(value, (int, float)) or isinstance(value, bool)):
+            errors.append(f"{key} must be a number")
+        elif expected_type == "boolean" and not isinstance(value, bool):
+            errors.append(f"{key} must be a boolean")
+        elif expected_type == "array" and not isinstance(value, list):
+            errors.append(f"{key} must be an array")
+        if isinstance(spec.get("enum"), list) and value not in spec["enum"]:
+            errors.append(f"{key} must be one of {spec['enum']}")
+        if isinstance(value, str) and isinstance(spec.get("maxLength"), int) and len(value) > spec["maxLength"]:
+            errors.append(f"{key} exceeds maxLength {spec['maxLength']}")
+    return errors
+
+
+def _accepts_args(func: Callable[..., Any]) -> bool:
+    try:
+        params = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params) or sum(
+        1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ) >= 2
+
+
 class AgentTool(ABC):
     """Base class for deterministic or remote agent tools."""
 
     name: str = "unnamed_tool"
     description: str = ""
     timeout_seconds: float = 5.0
+    parameters: dict[str, Any] = {"type": "object", "properties": {}}
 
     def should_run(self, context: ToolContext) -> bool:
         """Return whether this tool is relevant to the current decision."""
@@ -93,23 +146,40 @@ class AgentTool(ABC):
         return True
 
     @abstractmethod
-    async def run(self, context: ToolContext) -> ToolResult:
-        """Execute the tool and return a structured result."""
+    async def run(self, context: ToolContext, args: dict[str, Any] | None = None) -> ToolResult:
+        """Execute the tool with optional validated arguments."""
 
         raise NotImplementedError
 
     def describe(self) -> dict[str, Any]:
         """Return metadata suitable for diagnostics and console display."""
 
-        return {"name": self.name, "description": self.description, "timeout_seconds": self.timeout_seconds}
+        return {
+            "name": self.name,
+            "description": self.description,
+            "timeout_seconds": self.timeout_seconds,
+            "parameters": self.parameters,
+        }
+
+    def openai_spec(self) -> dict[str, Any]:
+        """OpenAI/Ollama native function-calling tool schema."""
+
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
 
 
-ToolFunc = Callable[[ToolContext], "ToolResult | dict[str, Any] | None | Awaitable[ToolResult | dict[str, Any] | None]"]
+ToolFunc = Callable[..., "ToolResult | dict[str, Any] | None | Awaitable[ToolResult | dict[str, Any] | None]"]
 ToolPredicate = Callable[[ToolContext], bool]
 
 
 class FunctionTool(AgentTool):
-    """Adapt a sync or async Python function to the agent tool interface."""
+    """Adapt a sync or async Python function (with or without args) to a tool."""
 
     def __init__(
         self,
@@ -119,22 +189,21 @@ class FunctionTool(AgentTool):
         func: ToolFunc,
         should_run: ToolPredicate | None = None,
         timeout_seconds: float = 5.0,
+        parameters: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
         self.description = description
         self.func = func
         self._should_run = should_run
         self.timeout_seconds = timeout_seconds
+        self.parameters = parameters or {"type": "object", "properties": {}}
+        self._func_takes_args = _accepts_args(func)
 
     def should_run(self, context: ToolContext) -> bool:
-        """Use the optional predicate supplied at registration time."""
-
         return True if self._should_run is None else bool(self._should_run(context))
 
-    async def run(self, context: ToolContext) -> ToolResult:
-        """Call the wrapped function and normalize its return value."""
-
-        value = self.func(context)
+    async def run(self, context: ToolContext, args: dict[str, Any] | None = None) -> ToolResult:
+        value = self.func(context, args or {}) if self._func_takes_args else self.func(context)
         if inspect.isawaitable(value):
             value = await value
         if isinstance(value, ToolResult):
@@ -146,8 +215,31 @@ class FunctionTool(AgentTool):
         return ToolResult(tool=self.name, status="ok", data=value)
 
 
+def _render_template(value: Any, context: ToolContext, args: dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        def repl(match: re.Match[str]) -> str:
+            path = match.group(1).strip()
+            if path.startswith("args."):
+                target: Any = args.get(path[5:])
+            elif path == "message":
+                target = context.message
+            elif path == "order_ids":
+                target = context.order_ids
+            elif path == "product_ids":
+                target = context.product_ids
+            else:
+                return match.group(0)
+            return "" if target is None else (target if isinstance(target, str) else json.dumps(target, ensure_ascii=False))
+        return re.sub(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}", repl, value)
+    if isinstance(value, list):
+        return [_render_template(item, context, args) for item in value]
+    if isinstance(value, dict):
+        return {key: _render_template(item, context, args) for key, item in value.items()}
+    return value
+
+
 class HttpAgentTool(AgentTool):
-    """Adapter for a JSON HTTP tool endpoint that will be supplied later."""
+    """Adapter for a JSON HTTP tool endpoint configured by environment."""
 
     def __init__(
         self,
@@ -159,7 +251,9 @@ class HttpAgentTool(AgentTool):
         headers: dict[str, str] | None = None,
         timeout_seconds: float = 5.0,
         should_run: ToolPredicate | None = None,
-        payload_builder: Callable[[ToolContext], dict[str, Any]] | None = None,
+        payload_builder: Callable[..., dict[str, Any]] | None = None,
+        parameters: dict[str, Any] | None = None,
+        payload_template: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
         self.description = description
@@ -169,17 +263,21 @@ class HttpAgentTool(AgentTool):
         self.timeout_seconds = timeout_seconds
         self._should_run = should_run
         self._payload_builder = payload_builder
+        self.parameters = parameters or {"type": "object", "properties": {}}
+        self.payload_template = payload_template
+        self._builder_takes_args = _accepts_args(payload_builder) if payload_builder else False
 
     def should_run(self, context: ToolContext) -> bool:
-        """Use the optional relevance predicate supplied at registration time."""
-
         return True if self._should_run is None else bool(self._should_run(context))
 
-    def build_payload(self, context: ToolContext) -> dict[str, Any]:
-        """Build the JSON body sent to the remote tool."""
-
+    def build_payload(self, context: ToolContext, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        resolved_args = args or {}
         if self._payload_builder:
+            if self._builder_takes_args:
+                return self._payload_builder(context, resolved_args)
             return self._payload_builder(context)
+        if self.payload_template is not None:
+            return _render_template(self.payload_template, context, resolved_args)
         return {
             "tool": self.name,
             "message": context.message,
@@ -190,12 +288,11 @@ class HttpAgentTool(AgentTool):
             "product_ids": context.product_ids,
             "attachment_ids": context.attachment_ids,
             "image_count": len(context.image_data_urls),
+            "args": resolved_args,
         }
 
-    async def run(self, context: ToolContext) -> ToolResult:
-        """Call the configured JSON endpoint and normalize its JSON response."""
-
-        payload = self.build_payload(context)
+    async def run(self, context: ToolContext, args: dict[str, Any] | None = None) -> ToolResult:
+        payload = self.build_payload(context, args)
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             response = await client.request(self.method, self.endpoint, json=payload, headers=self.headers)
             response.raise_for_status()
@@ -205,8 +302,36 @@ class HttpAgentTool(AgentTool):
         return ToolResult(tool=self.name, status="ok", data=body)
 
 
+async def _run_tool_guarded(tool: AgentTool, context: ToolContext, args: dict[str, Any]) -> ToolResult:
+    started = time.perf_counter()
+    errors = validate_tool_args(tool.parameters, args)
+    if errors:
+        return ToolResult(
+            tool=tool.name,
+            status="error",
+            message="工具参数校验失败：" + "；".join(errors[:5]),
+            duration_ms=0,
+        )
+    try:
+        coroutine = tool.run(context, args) if _accepts_args(tool.run) else tool.run(context)  # type: ignore[call-arg]
+        result = await asyncio.wait_for(coroutine, timeout=tool.timeout_seconds)
+    except TimeoutError:
+        result = ToolResult(tool=tool.name, status="error", message=f"工具执行超时（{tool.timeout_seconds:g}s）")
+    except Exception as exc:  # noqa: BLE001 - one bad tool must never break decision
+        result = ToolResult(tool=tool.name, status="error", message=f"工具执行失败：{type(exc).__name__}")
+        log_event(
+            LOGGER,
+            logging.WARNING,
+            "agent.tool.failed",
+            tool=tool.name,
+            error_type=type(exc).__name__,
+        )
+    result.duration_ms = int((time.perf_counter() - started) * 1000)
+    return result
+
+
 class AgentToolRegistry:
-    """Small synchronous registry used by the LangGraph tool nodes."""
+    """Registry used by the hybrid runtime's controlled tool-collection phase."""
 
     def __init__(self, tools: Iterable[AgentTool] | None = None) -> None:
         self._tools: dict[str, AgentTool] = {}
@@ -214,31 +339,27 @@ class AgentToolRegistry:
             self.register(tool)
 
     def register(self, tool: AgentTool, *, replace: bool = True) -> AgentTool:
-        """Register a tool; duplicate names are rejected unless replacement is allowed."""
-
         if tool.name in self._tools and not replace:
             raise ValueError(f"agent tool already registered: {tool.name}")
         self._tools[tool.name] = tool
         return tool
 
     def unregister(self, name: str) -> bool:
-        """Remove a registered tool by name."""
-
         return self._tools.pop(name, None) is not None
 
     def get(self, name: str) -> AgentTool | None:
-        """Return one registered tool by name."""
-
         return self._tools.get(name)
 
     def describe_tools(self) -> list[dict[str, Any]]:
-        """Return metadata for all registered tools in registration order."""
-
         return [tool.describe() for tool in self._tools.values()]
 
-    def select(self, context: ToolContext, names: list[str] | None = None) -> list[AgentTool]:
-        """Select relevant tools, preserving registration order or explicit order."""
+    def openai_tools(self, context: ToolContext | None = None) -> list[dict[str, Any]]:
+        """Native tool definitions for tools relevant to the current context."""
 
+        tools = self.select(context) if context is not None else list(self._tools.values())
+        return [tool.openai_spec() for tool in tools]
+
+    def select(self, context: ToolContext, names: list[str] | None = None) -> list[AgentTool]:
         selected: list[AgentTool] = []
         if names is not None:
             wanted = list(dict.fromkeys(names))
@@ -259,39 +380,38 @@ class AgentToolRegistry:
                 )
         return selected
 
+    async def execute_one(
+        self, context: ToolContext, name: str, args: dict[str, Any] | None = None
+    ) -> ToolResult:
+        """Execute a single named tool with timeout, validation and error isolation."""
+
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolResult(tool=name, status="error", message=f"未注册的工具：{name}")
+        result = await _run_tool_guarded(tool, context, args or {})
+        log_event(
+            LOGGER,
+            logging.INFO if result.status == "ok" else logging.WARNING,
+            "agent.tool.completed",
+            tool=name,
+            status=result.status,
+            duration_ms=result.duration_ms,
+        )
+        return result
+
     async def execute(
         self,
         context: ToolContext,
         *,
         names: list[str] | None = None,
+        args_by_name: dict[str, dict[str, Any]] | None = None,
     ) -> list[ToolResult]:
         """Execute selected tools sequentially and isolate every failure."""
 
         results: list[ToolResult] = []
         for tool in self.select(context, names):
-            started = time.perf_counter()
-            try:
-                result = await asyncio.wait_for(tool.run(context), timeout=tool.timeout_seconds)
-            except TimeoutError:
-                result = ToolResult(
-                    tool=tool.name,
-                    status="error",
-                    message=f"工具执行超时（{tool.timeout_seconds:g}s）",
-                )
-            except Exception as exc:  # noqa: BLE001 - one bad tool must not break the graph
-                result = ToolResult(
-                    tool=tool.name,
-                    status="error",
-                    message=f"工具执行失败：{type(exc).__name__}",
-                )
-                log_event(
-                    LOGGER,
-                    logging.WARNING,
-                    "agent.tool.failed",
-                    tool=tool.name,
-                    error_type=type(exc).__name__,
-                )
-            result.duration_ms = int((time.perf_counter() - started) * 1000)
+            args = (args_by_name or {}).get(tool.name, {})
+            result = await _run_tool_guarded(tool, context, args)
             results.append(result)
             log_event(
                 LOGGER,
@@ -304,22 +424,28 @@ class AgentToolRegistry:
         return results
 
 
-def _selected_order_facts(context: ToolContext) -> list[dict[str, Any]]:
-    if not context.order_ids:
+def _selected_order_facts(context: ToolContext, args: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    order_ids = list(context.order_ids)
+    if args and isinstance(args.get("order_ids"), list):
+        requested = {str(item).strip() for item in args["order_ids"] if str(item).strip()}
+        # Only allow narrowing within already-associated session orders.
+        order_ids = [order_id for order_id in order_ids if order_id in requested]
+    if not order_ids:
         return []
-    return selected_facts(context.conversation, context.order_ids)
+    return selected_facts(context.conversation, order_ids)
 
 
-def _order_fact_lookup(context: ToolContext) -> dict[str, Any] | None:
-    facts = _selected_order_facts(context)
+def _order_fact_lookup(context: ToolContext, args: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    facts = _selected_order_facts(context, args)
     if not facts:
         return None
     timestamps = context.conversation.get("fact_timestamps")
     timestamps = timestamps if isinstance(timestamps, dict) else {}
+    matched_order_ids = list(dict.fromkeys(str(fact.get("order_id") or "") for fact in facts if fact.get("order_id")))
     observed_at = max(
         (
             str(timestamps.get(f"{kind}:{order_id}") or "")
-            for order_id in context.order_ids
+            for order_id in (matched_order_ids or context.order_ids)
             for kind in ("order", "logistics")
         ),
         default="",
@@ -328,7 +454,7 @@ def _order_fact_lookup(context: ToolContext) -> dict[str, Any] | None:
         "source": "session_snapshot",
         "observed_at": observed_at,
         "association_status": str(context.conversation.get("association_status") or ""),
-        "order_ids": list(context.order_ids),
+        "order_ids": matched_order_ids or list(context.order_ids),
         "facts": facts,
     }
 
@@ -343,10 +469,17 @@ def _builtin_tools() -> list[AgentTool]:
     return [
         FunctionTool(
             name="order_fact_lookup",
-            description="读取当前会话中已缓存的订单/物流事实快照（只读，非平台实时查询）",
+            description="读取当前会话中已缓存的订单/物流事实快照（只读，非平台实时查询）；可选传入 order_ids 只查特定订单。",
             func=_order_fact_lookup,
             should_run=_order_fact_should_run,
             timeout_seconds=2.0,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "order_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+                },
+                "additionalProperties": False,
+            },
         )
     ]
 
@@ -361,6 +494,14 @@ def _when_predicate(when: str) -> ToolPredicate | None:
     if when == "always":
         return None
     raise ValueError("unsupported when predicate")
+
+
+def _valid_parameters_schema(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or raw.get("type") != "object":
+        return None
+    if not isinstance(raw.get("properties"), dict):
+        return None
+    return raw
 
 
 def load_configured_http_tools(raw: str | None = None) -> list[HttpAgentTool]:
@@ -393,38 +534,20 @@ def load_configured_http_tools(raw: str | None = None) -> list[HttpAgentTool]:
             or parsed.username is not None
             or parsed.password is not None
         ):
-            log_event(
-                LOGGER,
-                logging.WARNING,
-                "agent.tool.config_skipped",
-                tool=name[:64] or None,
-            )
+            log_event(LOGGER, logging.WARNING, "agent.tool.config_skipped", tool=name[:64] or None)
             continue
         method = str(entry.get("method") or "POST").upper()
         when = str(entry.get("when") or "always").strip().lower()
         try:
             should_run = _when_predicate(when)
         except ValueError:
-            log_event(
-                LOGGER,
-                logging.WARNING,
-                "agent.tool.config_skipped",
-                tool=name,
-                reason="when",
-            )
+            log_event(LOGGER, logging.WARNING, "agent.tool.config_skipped", tool=name, reason="when")
             continue
         if method not in {"GET", "POST", "PUT", "PATCH"}:
-            log_event(
-                LOGGER,
-                logging.WARNING,
-                "agent.tool.config_skipped",
-                tool=name,
-                reason="method",
-            )
+            log_event(LOGGER, logging.WARNING, "agent.tool.config_skipped", tool=name, reason="method")
             continue
-        raw_timeout = entry.get("timeout_seconds", 5.0)
         try:
-            timeout = float(raw_timeout)
+            timeout = float(entry.get("timeout_seconds", 5.0))
         except (TypeError, ValueError):
             timeout = 5.0
         timeout = max(0.2, min(timeout, 30.0))
@@ -434,6 +557,9 @@ def load_configured_http_tools(raw: str | None = None) -> list[HttpAgentTool]:
             for key, value in list(headers_value.items())[:20]:
                 if isinstance(key, str) and isinstance(value, str) and key.strip():
                     headers[key.strip()] = value
+        parameters = _valid_parameters_schema(entry.get("parameters"))
+        template_value = entry.get("payload_template")
+        payload_template = template_value if isinstance(template_value, dict) else None
         tools.append(
             HttpAgentTool(
                 name=name,
@@ -443,6 +569,8 @@ def load_configured_http_tools(raw: str | None = None) -> list[HttpAgentTool]:
                 headers=headers,
                 timeout_seconds=timeout,
                 should_run=should_run,
+                parameters=parameters,
+                payload_template=payload_template,
             )
         )
         names.add(name)

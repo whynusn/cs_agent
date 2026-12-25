@@ -16,7 +16,7 @@ from cs_agent.decision.drafting import (
     _safe_remote_attachment_url,
 )
 from cs_agent.decision.fact_source import fact_freshness_cautions
-from cs_agent.decision.graph import LangGraphDecisionService
+from cs_agent.decision.hybrid import HybridDecisionService
 from cs_agent.llm.gateway import LLMGateway
 from cs_agent.llm.legacy import decision_prompt
 from cs_agent.main import app
@@ -104,7 +104,7 @@ def test_unreachable_image_still_runs_llm_and_surfaces_warning(tmp_path, monkeyp
     async def fake_complete(self, *, system, user, capability="decision", purpose="decision"):
         return "很抱歉，我们先核实情况后再为您处理。"
 
-    monkeypatch.setattr("cs_agent.decision.graph._load_attachment_images", _no_images)
+    monkeypatch.setattr("cs_agent.decision.hybrid._load_attachment_images", _no_images)
     monkeypatch.setattr(LLMGateway, "complete_with_legacy_fallback", fake_complete)
     request = DecisionRequest(
         platform="manual",
@@ -118,7 +118,7 @@ def test_unreachable_image_still_runs_llm_and_surfaces_warning(tmp_path, monkeyp
             uri="https://cdn.example.com/private.jpg",
         )],
     )
-    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    result = asyncio.run(HybridDecisionService(store).decide(request))
     assert result.generation_status == "llm_grounded"
     assert any(signal.code == "IMAGE_UNAVAILABLE" for signal in result.operator_signals)
     assert any("图片未能加载" in item for item in result.missing_facts)

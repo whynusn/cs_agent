@@ -52,6 +52,51 @@ pub struct OverlayAction {
 
 const MAX_CONFIRMATIONS: usize = 4;
 const MAX_CONFIRMATION_CHARS: usize = 72;
+
+/// Return true when a draft still carries unresolved placeholder tokens
+/// (XX元 / XX市 / template braces) that must be replaced before sending.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn draft_has_placeholders(draft: &str) -> bool {
+    draft.contains("XX") || draft.contains('{') || draft.contains('}')
+}
+
+/// Whether copying this draft requires a two-step operator confirmation.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn draft_requires_copy_confirmation(
+    draft: &str,
+    confirmations: &[String],
+    card_requires_ack: bool,
+) -> bool {
+    card_requires_ack || !confirmations.is_empty() || draft_has_placeholders(draft)
+}
+
+/// Wrap-around stepping for the multi-item confirmation switcher.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn cycle_confirmation_index(current: usize, total: usize, delta: isize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let len = total as isize;
+    let cur = (current.min(total - 1)) as isize;
+    ((cur + delta).rem_euclid(len)) as usize
+}
+
+/// Two-click copy gate: never copy risky/slot drafts on the first click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum CopyGate {
+    CopyNow,
+    RequireConfirm,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn copy_gate(needs_confirmation: bool, already_armed: bool) -> CopyGate {
+    if !needs_confirmation || already_armed {
+        CopyGate::CopyNow
+    } else {
+        CopyGate::RequireConfirm
+    }
+}
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_CUSTOMER_CARDS: usize = 24;
 
@@ -379,7 +424,10 @@ pub fn seed_preview_state(state: &mut OverlayState) {
             "您好，赠品漏发我们优先为您补寄，方便发一下礼盒和清单照片吗？".into(),
         ],
         draft_index: 0,
-        confirmation_items: vec!["请核对已授权补偿金额后再发送".into()],
+        confirmation_items: vec![
+            "话术含补偿金额 XX元 槽位，请填入已授权真实金额".into(),
+            "草稿涉及补发动作表述，请确认已实际办理后再发送".into(),
+        ],
         evidence_count: 3,
         risk_count: 1,
         customers: cards,
@@ -551,6 +599,29 @@ mod tests {
         );
         assert_eq!(state.preview_session_key, None);
         assert_eq!(state.version_label(), "1/2");
-        assert!(!state.confirmation_items.is_empty());
+        assert!(state.confirmation_items.len() >= 2);
+    }
+
+    #[test]
+    fn placeholder_and_ack_copy_gate_requires_second_click() {
+        assert!(draft_has_placeholders("补偿 XX元 给您"));
+        assert!(draft_has_placeholders("发到 {city}"));
+        assert!(!draft_has_placeholders("亲亲 我们核实后马上回复您"));
+        let confirmations = vec!["请核对补偿金额".to_string()];
+        assert!(draft_requires_copy_confirmation(
+            "干净的草稿",
+            &confirmations,
+            false
+        ));
+        assert!(draft_requires_copy_confirmation("干净的草稿", &[], true));
+        assert!(draft_requires_copy_confirmation("含 XX市 槽位", &[], false));
+        assert!(!draft_requires_copy_confirmation("干净的草稿", &[], false));
+
+        assert_eq!(copy_gate(true, false), CopyGate::RequireConfirm);
+        assert_eq!(copy_gate(true, true), CopyGate::CopyNow);
+        assert_eq!(copy_gate(false, false), CopyGate::CopyNow);
+        assert_eq!(cycle_confirmation_index(0, 3, -1), 2);
+        assert_eq!(cycle_confirmation_index(2, 3, 1), 0);
+        assert_eq!(cycle_confirmation_index(0, 0, 1), 0);
     }
 }

@@ -89,6 +89,26 @@ class SQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_knowledge_tenant_status
                     ON knowledge_units (tenant_id, status);
 
+                CREATE TABLE IF NOT EXISTS knowledge_history (
+                    knowledge_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    PRIMARY KEY (knowledge_id, version)
+                );
+                CREATE INDEX IF NOT EXISTS idx_knowledge_history_tenant
+                    ON knowledge_history (tenant_id, knowledge_id);
+
+                CREATE TABLE IF NOT EXISTS knowledge_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    unit_count INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS runtime_settings (
                     setting_key TEXT PRIMARY KEY,
                     setting_value TEXT NOT NULL
@@ -442,8 +462,25 @@ class SQLiteStore:
     def _semantic_key(tenant_id: str, raw: str) -> str:
         return hashlib.sha256(f"semantic\n{tenant_id}\n{raw}".encode()).hexdigest()
 
+    @staticmethod
+    def _knowledge_content_fingerprint(unit: KnowledgeUnit) -> str:
+        """Semantic fingerprint excluding status/version/timestamps for idempotency."""
+
+        raw = unit.model_dump(
+            mode="json", exclude={"version", "created_at", "status", "source_key", "knowledge_id"}
+        )
+        return hashlib.sha256(
+            json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
     def add_knowledge(self, unit: KnowledgeUnit) -> KnowledgeUnit:
-        """Insert or replace one knowledge unit."""
+        """Insert or version a knowledge unit.
+
+        Identical content (ignoring status/timestamps) never bumps ``version`` or
+        rewrites the row. Status-only changes update ``status`` while keeping the
+        content version. Content changes archive prior versions in
+        ``knowledge_history`` and increment the version by exactly one.
+        """
 
         if not unit.source_key:
             parts = [unit.kind, unit.title, unit.trigger, unit.content, unit.notes]
@@ -453,20 +490,38 @@ class SQLiteStore:
                 parts.append("products:" + ",".join(unit.product_ids))
             raw = "\n".join(parts)
             unit = unit.model_copy(update={"source_key": self._semantic_key(unit.tenant_id, raw)})
+        fingerprint = self._knowledge_content_fingerprint(unit)
         with self._lock, self._connection:
-            existing_id = None
+            previous: KnowledgeUnit | None = None
             if unit.source_key:
                 row = self._connection.execute(
                     "SELECT knowledge_id, payload FROM knowledge_units WHERE tenant_id = ? AND source_key = ?",
                     (unit.tenant_id, unit.source_key),
                 ).fetchone()
                 if row:
-                    existing_id = row["knowledge_id"]
                     try:
-                        previous = KnowledgeUnit.model_validate_json(row["payload"])
-                        unit = unit.model_copy(update={"knowledge_id": existing_id, "version": previous.version + 1})
+                        candidate = KnowledgeUnit.model_validate_json(row["payload"])
+                        if self._knowledge_content_fingerprint(candidate) == fingerprint:
+                            previous = candidate
+                            version = candidate.version
+                        else:
+                            previous = candidate
+                            version = candidate.version + 1
+                        unit = unit.model_copy(
+                            update={
+                                "knowledge_id": candidate.knowledge_id,
+                                "version": version,
+                                "created_at": candidate.created_at if version == candidate.version else unit.created_at,
+                            }
+                        )
                     except ValueError:
-                        unit = unit.model_copy(update={"knowledge_id": existing_id})
+                        unit = unit.model_copy(update={"knowledge_id": row["knowledge_id"]})
+            if previous is not None and unit.version == previous.version and self._knowledge_content_fingerprint(previous) == fingerprint:
+                if previous.status == unit.status and previous.model_dump(mode="json") == unit.model_dump(mode="json"):
+                    return previous
+                # Status transition only (e.g. draft -> published): keep version.
+                unit = unit.model_copy(update={"version": previous.version})
+            payload_json = unit.model_dump_json()
             self._connection.execute(
                 """
                 INSERT OR REPLACE INTO knowledge_units
@@ -481,10 +536,70 @@ class SQLiteStore:
                     unit.status,
                     unit.created_at.isoformat(),
                     unit.source_key,
-                    unit.model_dump_json(),
+                    payload_json,
                 ),
             )
+            self._connection.execute(
+                """
+                INSERT OR REPLACE INTO knowledge_history
+                    (knowledge_id, version, tenant_id, status, payload, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (unit.knowledge_id, unit.version, unit.tenant_id, unit.status, payload_json, _utc_now().isoformat()),
+            )
         return unit
+
+    def get_knowledge_history(self, knowledge_id: str) -> list[KnowledgeUnit]:
+        """Return all recorded versions of one knowledge unit, oldest first."""
+
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT payload FROM knowledge_history WHERE knowledge_id = ? ORDER BY version ASC",
+                (knowledge_id,),
+            ).fetchall()
+        items: list[KnowledgeUnit] = []
+        for row in rows:
+            try:
+                items.append(KnowledgeUnit.model_validate_json(row["payload"]))
+            except ValueError:
+                continue
+        return items
+
+    def knowledge_snapshot_id(self, tenant_id: str = "default") -> str:
+        """Return a content-addressed snapshot id for published tenant knowledge."""
+
+        with self._lock, self._connection:
+            rows = self._connection.execute(
+                "SELECT knowledge_id, payload FROM knowledge_units WHERE tenant_id = ? AND status = 'published' ORDER BY knowledge_id",
+                (tenant_id,),
+            ).fetchall()
+            digest = hashlib.sha256()
+            ids: list[str] = []
+            for row in rows:
+                payload = json.loads(row["payload"])
+                digest.update(f"{row['knowledge_id']}:{payload.get('version', 1)}\n".encode())
+                ids.append(str(row["knowledge_id"]))
+            snapshot_id = f"snap_{digest.hexdigest()[:20]}"
+            self._connection.execute(
+                "INSERT OR IGNORE INTO knowledge_snapshots (snapshot_id, tenant_id, unit_count, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+                (snapshot_id, tenant_id, len(ids), json.dumps(ids), _utc_now().isoformat()),
+            )
+        return snapshot_id
+
+    def get_session_payload(self, session_id: str) -> dict[str, Any]:
+        """Read session payload without acquiring a write transaction."""
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT payload FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        if row is None or not row["payload"]:
+            return {}
+        try:
+            parsed = json.loads(row["payload"])
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
 
     def list_knowledge(
         self,
@@ -653,6 +768,16 @@ class SQLiteStore:
         with self._lock:
             row = self._connection.execute(
                 "SELECT payload FROM knowledge_units WHERE knowledge_id = ?", (knowledge_id,)
+            ).fetchone()
+        return KnowledgeUnit.model_validate_json(row["payload"]) if row else None
+
+    def find_knowledge_by_source_key(self, tenant_id: str, source_key: str) -> KnowledgeUnit | None:
+        """Get a knowledge unit by tenant and stable source key."""
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT payload FROM knowledge_units WHERE tenant_id = ? AND source_key = ?",
+                (tenant_id, source_key),
             ).fetchone()
         return KnowledgeUnit.model_validate_json(row["payload"]) if row else None
 

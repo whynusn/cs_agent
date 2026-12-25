@@ -2,8 +2,7 @@ import asyncio
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from cs_agent.decision.graph import LangGraphDecisionService, create_decision_service
-from cs_agent.decision.legacy import DecisionService
+from cs_agent.decision.hybrid import HybridDecisionService, create_decision_service
 from cs_agent.llm.gateway import LLMGateway
 from cs_agent.llm.legacy import LLMService
 from cs_agent.schemas import DecisionRequest, KnowledgeUnit
@@ -74,14 +73,14 @@ def test_multi_endpoint_runs_without_legacy_switch_and_records_actual_model(tmp_
 
     monkeypatch.setattr(LLMGateway, "_call", fake_call)
 
-    result = asyncio.run(LangGraphDecisionService(store).decide(_request(marker)))
+    result = asyncio.run(HybridDecisionService(store).decide(_request(marker)))
     assert result.generation_status == "llm_grounded"
     assert result.model_name == "qwen-multi-model"
     assert result.reply_draft == "您好，这是多端点模型生成的草稿"
     assert calls == ["qwen-multi-model"]
 
 
-def test_legacy_runtime_also_uses_multi_endpoints_without_legacy_switch(tmp_path, monkeypatch):
+def test_hybrid_runtime_uses_multi_endpoints_without_legacy_switch(tmp_path, monkeypatch):
     store = SQLiteStore(tmp_path / "legacy-runtime.sqlite3")
     marker = f"兼容运行时触发词-{uuid4().hex}"
     store.add_knowledge(_knowledge(marker))
@@ -92,7 +91,7 @@ def test_legacy_runtime_also_uses_multi_endpoints_without_legacy_switch(tmp_path
 
     monkeypatch.setattr(LLMGateway, "_call", fake_call)
 
-    result = asyncio.run(DecisionService(store).decide(_request(marker)))
+    result = asyncio.run(HybridDecisionService(store).decide(_request(marker)))
     assert result.generation_status == "llm_grounded"
     assert result.model_name == "glm-multi-model"
     assert result.reply_draft == "legacy 运行时的多端点草稿"
@@ -113,7 +112,7 @@ def test_circuit_state_survives_new_decision_service_instances(tmp_path, monkeyp
 
     monkeypatch.setattr(LLMGateway, "_call", failing_call)
 
-    first = LangGraphDecisionService(store)
+    first = HybridDecisionService(store)
     for _ in range(3):
         result = asyncio.run(first.decide(_request(marker)))
         assert result.generation_status == "local_grounded"

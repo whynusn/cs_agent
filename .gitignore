@@ -31,3 +31,5 @@ ui-reference/
 
 # ZCode workspace metadata
 .zcode/
+.workbuddy-ai/
+.workbuddy/

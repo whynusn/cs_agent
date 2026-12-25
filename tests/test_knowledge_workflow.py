@@ -1,11 +1,29 @@
+"""Knowledge proposal workflow tests (isolated per-test SQLite store)."""
+
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Iterator
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
-from cs_agent.decision.legacy import DecisionService
-from cs_agent.main import app, runtime
+from cs_agent.api.deps import get_store
+from cs_agent.decision.hybrid import HybridDecisionService
+from cs_agent.main import app
 from cs_agent.schemas import DecisionRequest
+from cs_agent.storage.sqlite import SQLiteStore
+
+
+@pytest.fixture
+def isolated_store(tmp_path, monkeypatch) -> Iterator[SQLiteStore]:
+    store = SQLiteStore(tmp_path / f"workflow-{uuid4().hex}.sqlite3")
+    monkeypatch.setitem(app.dependency_overrides, get_store, lambda: store)
+    try:
+        yield store
+    finally:
+        app.dependency_overrides.pop(get_store, None)
 
 
 def _client() -> TestClient:
@@ -30,7 +48,7 @@ def _create_payload() -> dict:
     }
 
 
-def test_proposal_preserves_shop_and_product_scope():
+def test_proposal_preserves_shop_and_product_scope(isolated_store: SQLiteStore):
     client = _client()
     marker = uuid4().hex[:8]
     payload = _create_payload()
@@ -53,7 +71,7 @@ def test_proposal_preserves_shop_and_product_scope():
     assert item["product_ids"] == ["sku-1"]
 
 
-def test_create_approve_and_reject_proposals():
+def test_create_approve_and_reject_proposals(isolated_store: SQLiteStore):
     client = _client()
     created = client.post("/v1/knowledge/proposals", json=_create_payload())
     assert created.status_code == 200
@@ -80,7 +98,7 @@ def test_create_approve_and_reject_proposals():
     assert statuses[rejected_id] == "rejected"
 
 
-def test_approved_proposal_enters_published_knowledge():
+def test_approved_proposal_enters_published_knowledge(isolated_store: SQLiteStore):
     client = _client()
     payload = _create_payload()
     payload["title"] = "发布流程测试知识"
@@ -93,7 +111,7 @@ def test_approved_proposal_enters_published_knowledge():
     assert any(item["title"] == "发布流程测试知识" for item in items)
 
 
-def test_imported_knowledge_requires_approval_before_decision_use():
+def test_imported_knowledge_requires_approval_before_decision_use(isolated_store: SQLiteStore):
     client = _client()
     marker = f"仅审批后可用 {uuid4().hex}"
     created = client.post(
@@ -121,7 +139,7 @@ def test_imported_knowledge_requires_approval_before_decision_use():
     assert any(item["title"] == marker for item in approved_items)
 
 
-def test_proposal_approval_is_idempotent_guard():
+def test_proposal_approval_is_idempotent_guard(isolated_store: SQLiteStore):
     client = _client()
     payload = _create_payload()
     payload["title"] = "重复审批守卫"
@@ -132,7 +150,7 @@ def test_proposal_approval_is_idempotent_guard():
     assert repeat.status_code == 409
 
 
-def test_decision_retrieval_uses_only_approved_knowledge():
+def test_decision_retrieval_uses_only_approved_knowledge(isolated_store: SQLiteStore):
     marker = uuid4().hex
     proposal = client_post_proposal(
         title=f"未审批知识 {marker}",
@@ -144,11 +162,12 @@ def test_decision_retrieval_uses_only_approved_knowledge():
         platform="manual", shop_id="workflow-test", conversation_id=f"conv-{marker}",
         message=marker, order_ids=["order-1"],
     )
-    before = asyncio.run(DecisionService(runtime.store).decide(request))
+    service = HybridDecisionService(isolated_store)
+    before = asyncio.run(service.decide(request))
     assert knowledge_id not in before.evidence_ids
 
     assert _client().post(f"/v1/knowledge/proposals/{proposal['proposal_id']}/approve").status_code == 200
-    after = asyncio.run(DecisionService(runtime.store).decide(request))
+    after = asyncio.run(service.decide(request))
     assert knowledge_id in after.evidence_ids
 
 

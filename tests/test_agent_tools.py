@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from cs_agent.decision.graph import LangGraphDecisionService
+from cs_agent.decision.hybrid import HybridDecisionService
 from cs_agent.decision.tools import (
     AgentToolRegistry,
     FunctionTool,
@@ -84,7 +84,7 @@ def test_registry_executes_selected_tools_and_isolates_failures(tmp_path):
     assert "RuntimeError" in (results[1].message or "")
 
 
-def test_langgraph_graph_executes_registered_tool_and_returns_trace(tmp_path):
+def test_hybrid_pipeline_executes_registered_tool_and_returns_trace(tmp_path):
     store = SQLiteStore(tmp_path / "tools.sqlite3")
     marker = f"工具触发-{uuid4().hex}"
     store.add_knowledge(_knowledge(marker))
@@ -99,7 +99,7 @@ def test_langgraph_graph_executes_registered_tool_and_returns_trace(tmp_path):
     registry = AgentToolRegistry(
         [FunctionTool(name="product_cost_query", description="查询商品成本", func=product_cost)]
     )
-    service = LangGraphDecisionService(store, tool_registry=registry)
+    service = HybridDecisionService(store, tool_registry=registry)
     result = asyncio.run(service.decide(_request(marker)))
 
     assert len(result.tool_results) == 1
@@ -109,11 +109,11 @@ def test_langgraph_graph_executes_registered_tool_and_returns_trace(tmp_path):
     assert result.reply_draft
 
 
-def test_langgraph_graph_skips_execute_node_when_no_tool_matches(tmp_path):
+def test_hybrid_pipeline_skips_execute_node_when_no_tool_matches(tmp_path):
     store = SQLiteStore(tmp_path / "no-tools.sqlite3")
     marker = f"无工具-{uuid4().hex}"
     store.add_knowledge(_knowledge(marker))
-    service = LangGraphDecisionService(store, tool_registry=AgentToolRegistry())
+    service = HybridDecisionService(store, tool_registry=AgentToolRegistry())
     result = asyncio.run(service.decide(_request(marker)))
     assert result.tool_results == []
     assert result.reply_draft
@@ -154,7 +154,7 @@ def test_default_registry_contains_and_executes_order_fact_lookup(tmp_path):
     )
     store.connection.commit()
 
-    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    result = asyncio.run(HybridDecisionService(store).decide(request))
     assert len(result.tool_results) == 1
     tool_result = result.tool_results[0]
     assert tool_result["tool"] == "order_fact_lookup"

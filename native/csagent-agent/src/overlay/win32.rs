@@ -63,7 +63,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::motion::{Easing, Motion, DURATION_FASTER_MS, DURATION_NORMAL_MS, FRAME_INTERVAL_MS};
-use super::{CustomerCard, OverlayAction, OverlayState};
+use super::{
+    copy_gate, cycle_confirmation_index, draft_requires_copy_confirmation, CopyGate, CustomerCard,
+    OverlayAction, OverlayState,
+};
 
 const TIMER_NOTICE: usize = 1;
 const TIMER_ANIM: usize = 2;
@@ -74,6 +77,8 @@ const ID_CLOSE_BUTTON: isize = 2003;
 const ID_NEXT_DRAFT_BUTTON: isize = 2004;
 const ID_EXPAND_BUTTON: isize = 2005;
 const ID_PREV_DRAFT_BUTTON: isize = 2006;
+const ID_PREV_CONFIRM_BUTTON: isize = 2007;
+const ID_NEXT_CONFIRM_BUTTON: isize = 2008;
 const ID_ROW_BASE: isize = 2100;
 const ID_DRAFT_EDIT: usize = 1001;
 
@@ -213,6 +218,18 @@ fn copy_rect() -> LRect {
     LRect::new(288.0, 230.0, 96.0, 32.0)
 }
 
+fn prev_confirm_rect() -> LRect {
+    LRect::new(304.0, 201.0, 26.0, 22.0)
+}
+
+fn confirm_index_rect() -> LRect {
+    LRect::new(330.0, 201.0, 28.0, 22.0)
+}
+
+fn next_confirm_rect() -> LRect {
+    LRect::new(358.0, 201.0, 26.0, 22.0)
+}
+
 fn row_rect(index: usize) -> LRect {
     LRect::new(
         8.0,
@@ -232,6 +249,8 @@ struct App {
     last_draft: String,
     last_status: String,
     last_confirmations: Vec<String>,
+    confirmation_index: usize,
+    copy_armed_key: Option<(Option<String>, String)>,
     display_avatar: String,
     version_label: String,
     has_versions: bool,
@@ -314,6 +333,8 @@ fn run_native(state: Arc<Mutex<OverlayState>>, preview: bool) -> Result<()> {
             last_draft: String::new(),
             last_status: String::new(),
             last_confirmations: Vec::new(),
+            confirmation_index: 0,
+            copy_armed_key: None,
             display_avatar: "客".to_string(),
             version_label: String::new(),
             has_versions: false,
@@ -596,6 +617,8 @@ unsafe extern "system" fn window_proc(
                 || command == ID_DISMISS_BUTTON
                 || command == ID_NEXT_DRAFT_BUTTON
                 || command == ID_PREV_DRAFT_BUTTON
+                || command == ID_PREV_CONFIRM_BUTTON
+                || command == ID_NEXT_CONFIRM_BUTTON
                 || command == ID_EXPAND_BUTTON
             {
                 handle_action(app, hwnd, command);
@@ -826,7 +849,11 @@ unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
     }
     if snapshot.confirmations != app.last_confirmations {
         app.last_confirmations = snapshot.confirmations;
+        app.confirmation_index = 0;
         changed = true;
+    }
+    if app.confirmation_index >= app.last_confirmations.len() {
+        app.confirmation_index = 0;
     }
     if snapshot.avatar != app.display_avatar {
         app.display_avatar = snapshot.avatar;
@@ -1046,19 +1073,37 @@ fn draw_layout(d: &mut D2dRenderer, app: &App) {
     }
 
     // 4. Human-in-the-loop confirmation slot (fixed slot so buttons never jump).
-    if let Some(first) = app.last_confirmations.first() {
+    if !app.last_confirmations.is_empty() {
+        let idx = app.confirmation_index.min(app.last_confirmations.len() - 1);
+        let total = app.last_confirmations.len();
         d.circle(23.0, 212.0, 6.5, palette::CAUTION);
         d.icon_line(23.0, 208.8, 23.0, 212.5, 1.8, palette::CAUTION_GLYPH);
         d.circle(23.0, 215.2, 1.1, palette::CAUTION_GLYPH);
+        let text_w = if total > 1 { 264.0 } else { 348.0 };
         d.text(
             "caption",
-            first,
+            &app.last_confirmations[idx],
             36.0,
             201.0,
-            348.0,
+            text_w,
             22.0,
             palette::TEXT_PRIMARY,
         );
+        if total > 1 {
+            draw_icon_button(d, app, ID_PREV_CONFIRM_BUTTON);
+            let label = format!("{}/{}", idx + 1, total);
+            let rect = confirm_index_rect();
+            d.text(
+                "numeric",
+                &label,
+                rect.l,
+                rect.t,
+                rect.w,
+                rect.h,
+                palette::TEXT_SECONDARY,
+            );
+            draw_icon_button(d, app, ID_NEXT_CONFIRM_BUTTON);
+        }
     }
 
     // 5. Command row: version stepper on the left, secondary + primary actions on the right.
@@ -1300,6 +1345,35 @@ fn draw_text_button(d: &mut D2dRenderer, app: &App, id: isize) {
             return;
         }
 
+        if is_copy_armed(app) {
+            let fill = if pressed {
+                mix_rgba(palette::CAUTION, palette::TEXT_PRIMARY, 0.15)
+            } else if hover_t > 0.0 {
+                mix_rgba(palette::CAUTION, palette::CONTROL_HOVER, 0.35 * hover_t)
+            } else {
+                palette::CAUTION
+            };
+            d.rrect(
+                rect.l,
+                rect.t,
+                rect.w,
+                rect.h,
+                CONTROL_RADIUS,
+                Some(fill),
+                None,
+            );
+            d.text(
+                "button",
+                "确认复制",
+                rect.l,
+                rect.t,
+                rect.w,
+                rect.h,
+                palette::CAUTION_GLYPH,
+            );
+            return;
+        }
+
         let fill = if pressed {
             palette::ACCENT_PRESSED
         } else if hover_t > 0.0 {
@@ -1369,6 +1443,14 @@ fn draw_icon_button(d: &mut D2dRenderer, app: &App, id: isize) {
         ),
         ID_NEXT_DRAFT_BUTTON if app.has_versions => (
             next_draft_rect(),
+            icon_button_fill(app, id, palette::CONTROL_FILL),
+        ),
+        ID_PREV_CONFIRM_BUTTON if app.last_confirmations.len() > 1 => (
+            prev_confirm_rect(),
+            icon_button_fill(app, id, palette::CONTROL_FILL),
+        ),
+        ID_NEXT_CONFIRM_BUTTON if app.last_confirmations.len() > 1 => (
+            next_confirm_rect(),
             icon_button_fill(app, id, palette::CONTROL_FILL),
         ),
         _ => return,
@@ -1445,16 +1527,37 @@ fn draw_icon_button(d: &mut D2dRenderer, app: &App, id: isize) {
                 d.icon_line(cx, cy + 2.2, cx + 4.4, cy - 2.2, 1.5, glyph);
             }
         }
-        ID_PREV_DRAFT_BUTTON => {
+        ID_PREV_DRAFT_BUTTON | ID_PREV_CONFIRM_BUTTON => {
             d.icon_line(cx + 2.0, cy - 4.4, cx - 2.4, cy, 1.5, glyph);
             d.icon_line(cx - 2.4, cy, cx + 2.0, cy + 4.4, 1.5, glyph);
         }
-        ID_NEXT_DRAFT_BUTTON => {
+        ID_NEXT_DRAFT_BUTTON | ID_NEXT_CONFIRM_BUTTON => {
             d.icon_line(cx - 2.0, cy - 4.4, cx + 2.4, cy, 1.5, glyph);
             d.icon_line(cx + 2.4, cy, cx - 2.0, cy + 4.4, 1.5, glyph);
         }
         _ => {}
     }
+}
+
+fn active_card_requires_ack(app: &App) -> bool {
+    app.preview_key
+        .as_deref()
+        .and_then(|key| app.customers.iter().find(|card| card.session_key == key))
+        .is_some_and(|card| card.requires_ack)
+}
+
+fn copy_confirmation_needed(app: &App, draft: &str) -> bool {
+    draft_requires_copy_confirmation(
+        draft,
+        &app.last_confirmations,
+        active_card_requires_ack(app),
+    )
+}
+
+fn is_copy_armed(app: &App) -> bool {
+    let current_draft = unsafe { get_control_text(app.draft) };
+    let key = (app.active_push_id.clone(), current_draft.clone());
+    app.copy_armed_key.as_ref() == Some(&key) && copy_confirmation_needed(app, &current_draft)
 }
 
 fn icon_button_fill(app: &App, id: isize, idle: Rgba) -> Option<Rgba> {
@@ -1480,6 +1583,8 @@ fn button_rect(id: isize, app: &App) -> Option<LRect> {
         ID_EXPAND_BUTTON => Some(expand_rect()),
         ID_PREV_DRAFT_BUTTON if app.has_versions => Some(prev_draft_rect()),
         ID_NEXT_DRAFT_BUTTON if app.has_versions => Some(next_draft_rect()),
+        ID_PREV_CONFIRM_BUTTON if app.last_confirmations.len() > 1 => Some(prev_confirm_rect()),
+        ID_NEXT_CONFIRM_BUTTON if app.last_confirmations.len() > 1 => Some(next_confirm_rect()),
         id if id >= ID_ROW_BASE && id < ID_ROW_BASE + CUSTOMER_ROWS as isize => {
             if !app.expanded {
                 return None;
@@ -1502,6 +1607,8 @@ fn button_at(point: POINT, app: &App) -> Option<isize> {
         ID_EXPAND_BUTTON,
         ID_PREV_DRAFT_BUTTON,
         ID_NEXT_DRAFT_BUTTON,
+        ID_PREV_CONFIRM_BUTTON,
+        ID_NEXT_CONFIRM_BUTTON,
     ] {
         if button_rect(id, app).is_some_and(|rect| rect.contains(point)) {
             return Some(id);
@@ -1525,6 +1632,23 @@ unsafe fn handle_action(app: &mut App, hwnd: HWND, id: isize) {
             if draft.trim().is_empty() {
                 return;
             }
+            let key = (app.active_push_id.clone(), draft.clone());
+            let needs_ack = copy_confirmation_needed(app, &draft);
+            let already_armed = app.copy_armed_key.as_ref() == Some(&key);
+            if matches!(
+                copy_gate(needs_ack, already_armed),
+                CopyGate::RequireConfirm
+            ) {
+                // First click on a risky / placeholder draft arms confirmation
+                // only; clipboard and backend copy action are untouched.
+                app.copy_armed_key = Some(key);
+                app.notice_text = None;
+                app.notice_until = None;
+                start_anim(app, hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return;
+            }
+            app.copy_armed_key = None;
             let copied = copy_to_clipboard(hwnd, &draft);
             if copied {
                 app.notice_text = Some("已复制".to_string());
@@ -1586,6 +1710,15 @@ unsafe fn handle_action(app: &mut App, hwnd: HWND, id: isize) {
                 app.last_draft = text;
                 refresh_state(app, hwnd);
             }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ID_PREV_CONFIRM_BUTTON | ID_NEXT_CONFIRM_BUTTON => {
+            let delta = if id == ID_NEXT_CONFIRM_BUTTON { 1 } else { -1 };
+            app.confirmation_index = cycle_confirmation_index(
+                app.confirmation_index,
+                app.last_confirmations.len(),
+                delta,
+            );
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         ID_EXPAND_BUTTON => {
