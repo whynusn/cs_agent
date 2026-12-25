@@ -1677,6 +1677,15 @@ class SQLiteStore:
             items.append(item)
         return items
 
+    def max_push_cursor(self) -> int:
+        """Return the newest global overlay push cursor, or 0 when empty."""
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COALESCE(MAX(rowid), 0) FROM overlay_pushes"
+            ).fetchone()
+        return int(row[0]) if row else 0
+
     def list_overlay_pushes_after_cursor(self, cursor: int, limit: int = 200) -> list[dict[str, Any]]:
         """Replay pushes after a global cursor in gap-free creation order."""
 

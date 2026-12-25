@@ -6,6 +6,7 @@
 //! copy/dismiss actions observed by the native window are sent back as
 //! `action` messages; delivery failures reconnect with an escalating backoff.
 
+use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,9 @@ use super::RelayContext;
 
 type WsStream = WebSocket<MaybeTlsStream<TcpStream>>;
 
-const READ_TIMEOUT_SECS: u64 = 35;
+/// Short non-blocking read poll so focus changes and overlay actions are
+/// drained promptly even when the server sends no frames for a long time.
+const READ_POLL_MS: u64 = 200;
 const PING_INTERVAL_SECS: u64 = 25;
 const LONG_LIVED_CONNECTION: Duration = Duration::from_secs(60);
 const MAX_BACKOFF_MS: u64 = 30_000;
@@ -57,7 +60,7 @@ fn connect_and_serve(context: &RelayContext) -> Result<Duration, String> {
     let (mut websocket, _response) =
         tungstenite::connect(&url).map_err(|error| error.to_string())?;
     if let MaybeTlsStream::Plain(tcp) = websocket.get_ref() {
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(READ_TIMEOUT_SECS)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(READ_POLL_MS)));
     }
     send_cache_state(context, &mut websocket)?;
     let started = Instant::now();
@@ -77,13 +80,19 @@ fn serve(context: &RelayContext, websocket: &mut WsStream) -> Result<(), String>
                 .map_err(|error| error.to_string())?;
             last_ping = Instant::now();
         }
-        match websocket.read().map_err(|error| error.to_string())? {
-            Message::Text(text) => handle_text(context, websocket, &text)?,
-            Message::Ping(data) => websocket
+        match websocket.read() {
+            Ok(Message::Text(text)) => handle_text(context, websocket, &text)?,
+            Ok(Message::Ping(data)) => websocket
                 .send(Message::Pong(data))
                 .map_err(|error| error.to_string())?,
-            Message::Close(_) => return Err("server closed the drafts stream".to_string()),
-            Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
+            Ok(Message::Close(_)) => return Err("server closed the drafts stream".to_string()),
+            Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_)) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                // No frame within the poll window: continue draining local changes.
+            }
+            Err(error) => return Err(error.to_string()),
         }
     }
 }
@@ -97,7 +106,7 @@ fn send_text(websocket: &mut WsStream, payload: Value) -> Result<(), String> {
 fn send_cache_state(context: &RelayContext, websocket: &mut WsStream) -> Result<(), String> {
     let sessions = context
         .store
-        .list_sessions(200)
+        .list_sessions(500)
         .map_err(|error| error.to_string())?;
     let entries = sessions
         .iter()
@@ -142,18 +151,22 @@ fn drain_focus_change(
     if &current == last_focus_key {
         return Ok(());
     }
-    let state = match (&current, &*last_focus_key) {
-        (Some(_), Some(_)) => "session_switch",
-        (Some(_), None) => "focus_gained",
-        (None, Some(_)) => "focus_cleared",
-        (None, None) => "focus_refresh",
-    };
+    let state = focus_change_state(&current, last_focus_key);
     send_text(
         websocket,
         json!({"type": "focus", "session_key": current, "state": state}),
     )?;
     *last_focus_key = current;
     Ok(())
+}
+
+fn focus_change_state(current: &Option<String>, last: &Option<String>) -> &'static str {
+    match (current, last) {
+        (Some(_), Some(_)) => "session_switch",
+        (Some(_), None) => "focus_gained",
+        (None, Some(_)) => "focus_cleared",
+        (None, None) => "focus_refresh",
+    }
 }
 
 /// Handle one server frame.  Decision pushes are detected tolerantly: either
@@ -164,6 +177,20 @@ fn handle_text(context: &RelayContext, websocket: &mut WsStream, text: &str) -> 
         Err(_) => return Ok(()),
     };
     let message_type = value.get("type").and_then(Value::as_str);
+    if message_type == Some("sync_complete") {
+        // If the server still has pushes beyond our local cursor, request a
+        // cursor-driven replay instead of relying on the limited cache_state.
+        if let Some(max_cursor) = value.get("max_cursor").and_then(Value::as_u64) {
+            let local_cursor = context.store.last_push_cursor();
+            if max_cursor > local_cursor {
+                send_text(
+                    websocket,
+                    json!({"type": "sync", "last_cursor": local_cursor}),
+                )?;
+            }
+        }
+        return Ok(());
+    }
     if message_type == Some("focus") {
         let state = value.get("state").and_then(Value::as_str).unwrap_or("");
         let requested = if state == "focus_cleared" {
@@ -209,4 +236,19 @@ fn handle_text(context: &RelayContext, websocket: &mut WsStream, text: &str) -> 
         send_text(websocket, json!({"type": "ack", "push_id": push_id}))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::focus_change_state;
+
+    #[test]
+    fn focus_change_state_maps_all_transitions() {
+        let a = Some("v1/qianniu/1".to_string());
+        let b = Some("v1/qianniu/2".to_string());
+        assert_eq!(focus_change_state(&a, &None), "focus_gained");
+        assert_eq!(focus_change_state(&b, &a), "session_switch");
+        assert_eq!(focus_change_state(&None, &a), "focus_cleared");
+        assert_eq!(focus_change_state(&None, &None), "focus_refresh");
+    }
 }

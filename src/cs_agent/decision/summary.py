@@ -1,10 +1,10 @@
 """Overflow-only rolling history summary cached in the customer session payload.
 
 The raw conversation window is intentionally generous: within the configured
-character budget (100,000 by default) the original messages are injected as-is
-with no compression.  Only turns pushed out of that raw window are compressed
-into a bounded rolling summary, and the watermark is a single ``event_id`` so
-long histories never lose track of their position.
+character (32,000) and message-count (600) thresholds the original messages are
+injected as-is with no compression.  Only turns pushed out of that window are
+compressed into a bounded rolling summary, and the watermark is a single
+``event_id`` so long histories never lose track of their position.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from cs_agent.core.logging import log_event
-from cs_agent.decision.context import raw_history_max_chars
+from cs_agent.decision.context import raw_history_max_chars, raw_history_max_items
 from cs_agent.llm.gateway import LLMGateway
 from cs_agent.storage.sqlite import SQLiteStore
 
@@ -39,7 +39,7 @@ _IN_FLIGHT: set[str] = set()
 
 
 def _summary_trigger_chars() -> int:
-    """Raw window size above which older turns start being summarized."""
+    """Raw character window above which older turns start being summarized."""
 
     raw = os.getenv("CS_AGENT_SUMMARY_TRIGGER_CHARS", "").strip()
     if raw:
@@ -48,6 +48,18 @@ def _summary_trigger_chars() -> int:
         except ValueError:
             pass
     return raw_history_max_chars()
+
+
+def _summary_trigger_items() -> int:
+    """Raw message-count threshold above which older turns are summarized."""
+
+    raw = os.getenv("CS_AGENT_SUMMARY_TRIGGER_ITEMS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return raw_history_max_items()
 
 
 def get_history_summary(store: SQLiteStore, session_id: str) -> str | None:
@@ -107,14 +119,19 @@ def deterministic_summary(messages: list[dict[str, Any]]) -> str:
 def _overflow_messages(
     messages: list[dict[str, Any]],
     raw_window_chars: int,
+    raw_window_items: int,
 ) -> list[dict[str, Any]]:
-    """Return the prefix of ``messages`` that no longer fits the raw window."""
+    """Return the prefix that exceeds either the character or item window.
 
+    Both thresholds trigger compression rather than truncation: the returned
+    prefix is handed to the rolling summary and the tail remains as raw text.
+    """
+
+    cutoff = max(0, len(messages) - raw_window_items)
     kept_chars = 0
-    cutoff = 0
-    for index in range(len(messages) - 1, -1, -1):
+    for index in range(len(messages) - 1, cutoff - 1, -1):
         size = _message_chars(messages[index])
-        if kept_chars + size > raw_window_chars:
+        if kept_chars + size > raw_window_chars and index > cutoff:
             cutoff = index + 1
             break
         kept_chars += size
@@ -159,7 +176,8 @@ async def maybe_update_history_summary(
     if not pending:
         return cached
     window_chars = _summary_trigger_chars()
-    to_summarize = _overflow_messages(pending, window_chars)
+    window_items = _summary_trigger_items()
+    to_summarize = _overflow_messages(pending, window_chars, window_items)
     if force and not to_summarize:
         to_summarize = pending
     if not to_summarize:
@@ -205,6 +223,7 @@ async def maybe_update_history_summary(
                     "summarized_event_id": str(to_summarize[-1].get("event_id") or ""),
                     "summarized_count": previous_count + len(to_summarize),
                     "trigger_chars": window_chars,
+                    "trigger_items": window_items,
                     "updated_at": datetime.now(UTC).isoformat(),
                 }
             },

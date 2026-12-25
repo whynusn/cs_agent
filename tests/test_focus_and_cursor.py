@@ -285,4 +285,71 @@ def test_ws_replay_uses_global_cursor_and_cache_state_covers_all_sessions():
             synced.append(frame)
         assert frame["requested_sessions"] == 56
         assert frame["sent_pushes"] == 60  # 5 newest for the first session + 55 single-push sessions
+        assert frame["max_cursor"] == max_cursor
         assert len(synced) == 60
+
+
+def test_ws_replay_and_cache_state_catch_up_beyond_single_batch():
+    client = TestClient(app)
+    store = runtime.store
+    session_id = f"cursor-bulk-{uuid4().hex}"
+    session_key = f"v1/qianniu/{session_id}"
+    store.create_session(
+        session_id=session_id,
+        session_key=session_key,
+        platform="qianniu",
+        shop_id="shop-cursor",
+        account_id="agent-cursor",
+        conversation_id=session_id,
+        state="active",
+        payload={},
+    )
+    pushes = [
+        store.save_overlay_push(
+            session_id=session_id,
+            session_key=session_key,
+            decision_id=None,
+            payload={"type": "decision", "decision": {"reply_draft": f"批量-{index}"}},
+            expires_at=None,
+        )
+        for index in range(230)
+    ]
+    max_cursor = store.max_push_cursor()
+
+    # Cursor replays are paged rather than capped at the first 200 rows.
+    with client.websocket_connect(f"/v1/overlay/ws?last_cursor={pushes[0]['cursor']}") as websocket:
+        frames = [websocket.receive_json() for _ in range(229)]
+        assert [item["push_id"] for item in frames] == [
+            item["push_id"] for item in pushes[1:]
+        ]
+
+    # Explicit `sync` catches up the remaining tail too.
+    with client.websocket_connect(f"/v1/overlay/ws?last_cursor={max_cursor}") as websocket:
+        websocket.send_json({"type": "sync", "last_cursor": pushes[0]["cursor"]})
+        frames = []
+        while True:
+            frame = websocket.receive_json()
+            if frame.get("type") == "sync_complete":
+                break
+            frames.append(frame)
+        assert len(frames) == 229
+        assert frame["max_cursor"] == max_cursor
+
+    # cache_state with last_sequence returns every missing push for that session.
+    with client.websocket_connect(f"/v1/overlay/ws?last_cursor={max_cursor}") as websocket:
+        websocket.send_json(
+            {
+                "type": "cache_state",
+                "sessions": [{"session_key": session_key, "last_sequence": 225}],
+            }
+        )
+        frames = []
+        while True:
+            frame = websocket.receive_json()
+            if frame.get("type") == "sync_complete":
+                break
+            frames.append(frame)
+        assert len(frames) == 5
+        assert [item["push_id"] for item in frames] == [
+            item["push_id"] for item in pushes[225:]
+        ]

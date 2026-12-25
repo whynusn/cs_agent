@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from cs_agent.core.logging import log_event
-from cs_agent.decision.context import raw_history_max_chars, resolve_relevant_order_ids
+from cs_agent.decision.context import (
+    raw_history_max_chars,
+    raw_history_max_items,
+    resolve_relevant_order_ids,
+)
 from cs_agent.decision.drafting import _MAX_ATTACHMENT_IMAGES
 from cs_agent.decision.graph import DecisionRuntime, create_decision_service
 from cs_agent.decision.summary import get_history_summary, maybe_update_history_summary
@@ -181,7 +185,9 @@ class DecisionScheduler:
         if existing:
             return existing[0]
         messages = self.store.list_session_messages_for_context(
-            session_id, max_chars=raw_history_max_chars()
+            session_id,
+            max_chars=raw_history_max_chars(),
+            max_items=raw_history_max_items(),
         )
         customer_messages = [item for item in messages if item.get("actor_type") == "customer"]
         latest = customer_messages[-1] if customer_messages else (messages[-1] if messages else None)

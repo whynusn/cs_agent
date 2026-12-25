@@ -7,7 +7,12 @@ import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from cs_agent.decision.context import fit_prompt_context
+from cs_agent.decision.context import (
+    fit_prompt_context,
+    raw_history_max_chars,
+    raw_history_max_items,
+    sanitize_history,
+)
 from cs_agent.decision.scheduler import DecisionScheduler
 from cs_agent.decision.summary import get_history_summary, maybe_update_history_summary
 from cs_agent.llm.gateway import LLMGateway
@@ -104,6 +109,10 @@ def test_decision_prompt_injects_history_summary_and_fit_protects_it():
 def test_default_raw_window_keeps_original_messages_without_compression(tmp_path, monkeypatch):
     monkeypatch.delenv("CS_AGENT_RAW_HISTORY_MAX_CHARS", raising=False)
     monkeypatch.delenv("CS_AGENT_SUMMARY_TRIGGER_CHARS", raising=False)
+    monkeypatch.delenv("CS_AGENT_RAW_HISTORY_MAX_ITEMS", raising=False)
+    monkeypatch.delenv("CS_AGENT_SUMMARY_TRIGGER_ITEMS", raising=False)
+    assert raw_history_max_chars() == 32000
+    assert raw_history_max_items() == 600
     store = SQLiteStore(tmp_path / "raw-window.sqlite3")
     conversation_id = f"conv-raw-{uuid4().hex}"
     text = "我想问蓝色M码什么时候发货，" + "尺码偏小吗？" * 40
@@ -199,3 +208,31 @@ def test_summary_falls_back_deterministically_when_llm_fails(tmp_path, monkeypat
     assert "商品与规格：" in text
     assert "已承诺金额或方案：" in text
     assert get_history_summary(store, session_id) == text
+
+
+def test_item_threshold_compresses_instead_of_truncating_prompt_history(tmp_path, monkeypatch):
+    """600-style item limits trigger summarization, never silent history loss."""
+
+    monkeypatch.setenv("CS_AGENT_RAW_HISTORY_MAX_CHARS", "100000")
+    monkeypatch.setenv("CS_AGENT_SUMMARY_TRIGGER_CHARS", "100000")
+    monkeypatch.setenv("CS_AGENT_RAW_HISTORY_MAX_ITEMS", "8")
+    monkeypatch.setenv("CS_AGENT_SUMMARY_TRIGGER_ITEMS", "8")
+    store = SQLiteStore(tmp_path / "item-threshold.sqlite3")
+    conversation_id = f"conv-items-{uuid4().hex}"
+    for index in range(20):  # short messages: well under 100000 chars
+        store.ingestion.ingest_standard(_event(conversation_id, f"短消息-{index}", index))
+    session_id = _session_id(store, conversation_id)
+
+    summary = asyncio.run(maybe_update_history_summary(store, session_id))
+    assert summary and "客户诉求" in summary
+    entry = store.merge_session_payload(session_id, {})["history_summary"]
+    assert entry["trigger_items"] == 8
+    assert entry["summarized_count"] == 12
+
+    raw = store.list_session_messages_for_context(
+        session_id,
+        max_chars=raw_history_max_chars(),
+        max_items=raw_history_max_items(),
+    )
+    assert len(raw) == 8
+    assert len(sanitize_history([{"actor_type": "customer", "text": "短"} for _ in range(650)])) == 650

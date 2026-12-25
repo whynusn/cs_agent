@@ -81,6 +81,9 @@ pub struct OverlayState {
     pub confirmation_items: Vec<String>,
     /// Compact evidence/risk/version footer for operator triage.
     pub detail_line: String,
+    /// Counts backing the footer so draft version switches keep it in sync.
+    pub evidence_count: usize,
+    pub risk_count: usize,
     /// Temporary feedback expiry, such as copy confirmation.
     pub notice_until: Option<Instant>,
     /// Presentation diagnostics: when a focus/push asked for a repaint.
@@ -108,8 +111,25 @@ impl OverlayState {
         if self.reply_drafts.len() > 1 {
             self.draft_index = (self.draft_index + 1) % self.reply_drafts.len();
             self.draft = self.reply_drafts[self.draft_index].clone();
+            self.refresh_detail_line();
         }
         &self.draft
+    }
+
+    /// Recompute the evidence/risk/version footer from the current draft index.
+    pub fn refresh_detail_line(&mut self) {
+        let total = self
+            .reply_drafts
+            .len()
+            .max(usize::from(!self.draft.is_empty()))
+            .max(1);
+        self.detail_line = format!(
+            "证据 {} · 风险 {} · 草稿 {}/{}",
+            self.evidence_count,
+            self.risk_count,
+            self.draft_index + 1,
+            total
+        );
     }
 }
 
@@ -175,14 +195,9 @@ pub fn apply_push(
         decision.and_then(|decision| decision.get("evidence_ids")),
         6,
     );
-    let drafts_count = reply_drafts.len().max(if draft.is_empty() { 0 } else { 1 });
-    let detail_line = format!(
-        "证据 {} · 风险 {} · 草稿 {}/{}",
-        evidence_ids.len(),
-        risk_flags.len(),
-        1,
-        drafts_count.max(1)
-    );
+    state.evidence_count = evidence_ids.len();
+    state.risk_count = risk_flags.len();
+    state.draft_index = 0;
 
     state.notice_until = None;
     state.refresh_requested_at = Some(SystemTime::now());
@@ -195,9 +210,8 @@ pub fn apply_push(
         .cloned()
         .unwrap_or_else(|| draft.to_string());
     state.reply_drafts = reply_drafts;
-    state.draft_index = 0;
     state.confirmation_items = confirmations;
-    state.detail_line = detail_line;
+    state.refresh_detail_line();
     state.status = if !risk_flags.is_empty() || !state.confirmation_items.is_empty() {
         "需人工确认".to_string()
     } else if !state.draft.is_empty() {
@@ -299,7 +313,8 @@ mod tests {
         assert!(state.detail_line.contains("草稿 1/2"));
 
         assert_eq!(state.next_draft(), "版本二");
-        assert!(state.detail_line.contains("草稿 1/2"));
+        assert!(state.detail_line.contains("草稿 2/2"));
         assert_eq!(state.next_draft(), "版本一");
+        assert!(state.detail_line.contains("草稿 1/2"));
     }
 }
