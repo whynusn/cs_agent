@@ -18,7 +18,10 @@ import httpx
 
 from cs_agent.schemas import Attachment, DecisionRequest, KnowledgeUnit
 
-_REPLY_KINDS = {"template", "rule", "policy", "fact"}
+# Only customer-facing templates may ever become a customer draft directly.
+# Internal rules/policies/facts instruct the model; pasting them leaked internal
+# instructions like "不争辩不硬杠" to buyers in the no-LLM fallback path.
+_REPLY_KINDS = {"template"}
 _MAX_ATTACHMENT_IMAGES = 4
 _MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 _MAX_REMOTE_IMAGE_BYTES = 8 * 1024 * 1024
@@ -33,59 +36,61 @@ _IMAGE_SUFFIX_TYPES = {
 }
 
 
+_INTERNAL_LINE_MARKERS = (
+    "需人工确认", "待人工确认", "处理要点", "内部备注", "内部提示", "操作说明",
+    "客服操作", "【内部", "[内部", "备注：", "注意：",
+)
+
+
 def _clean_reply(text: str | None) -> str | None:
-    """Keep only customer-facing text from a model or imported template."""
+    """Keep customer-facing text without chopping normal sentences containing '说明：'."""
 
     if not text:
         return None
     value = text.replace("```text", "").replace("```", "").strip()
     value = re.sub(r"^\s*(?:\*\*)?(?:回复草稿|客户回复|建议回复)(?:\*\*)?\s*[:：]?\s*", "", value, flags=re.I)
-    for marker in ("---", "需人工确认", "待人工确认", "处理要点", "内部备注", "说明：", "说明:"):
-        if marker in value:
-            value = value.split(marker, 1)[0].rstrip()
+    # Cut only a trailing separator block, never a normal sentence with "说明：".
+    separator_match = re.search(r"\n\s*---+\s*\n", value)
+    if separator_match:
+        value = value[:separator_match.start()]
     lines = []
     for line in value.splitlines():
-        line = line.strip().lstrip("> ").replace("**", "")
-        if not line or re.match(r"^(?:回复草稿|处理要点|人工确认)\s*[:：]?\s*$", line):
+        stripped = line.strip().lstrip("> ").replace("**", "")
+        if not stripped:
             continue
-        lines.append(line)
+        if re.match(r"^(?:回复草稿|客户回复|建议回复|处理要点|人工确认)\s*[:：]\s*$", stripped):
+            continue
+        if any(stripped.startswith(marker) for marker in _INTERNAL_LINE_MARKERS):
+            # Skip the author's trailing note block (from first marker onwards).
+            break
+        lines.append(stripped)
     value = " ".join(lines).strip()
-    # Customer-facing drafts must never expose authoring placeholders from a
-    # reviewed template. Keep the approved slot wording until an operator
-    # replaces XX with the authorized amount.
-    value = value.replace("{问题确认或责任说明}", "出厂的时候确实没有做好")
-    value = value.replace("{仅在事实已确认时填写影响或处理结论}", "您放心，这个不影响使用的")
-    value = value.replace("{已授权金额}", "XX")
-    # Remove internal ticket-style acknowledgements that sound unnatural to a
-    # buyer and replace them with the reviewed customer-facing responsibility
-    # wording.
-    value = re.sub(
-        r"(?:面子工程、)?做工不精细(?:这个问题)?我们认[，。]?",
-        "出厂的时候确实没有做好，这是我们的问题。",
-        value,
-    )
-    value = re.sub(
-        r"您说的做工不精细(?:这块)?我们收到了[，。]?",
-        "出厂的时候确实没有做好，这是我们的问题。",
-        value,
-    )
-    value = value.replace("做工不精细这个问题我们认", "出厂的时候确实没有做好，这是我们的问题")
+    value = re.sub(r"\{\s*已授权金额\s*\}", "XX", value)
+    value = re.sub(r"\{\{?\s*(?:compensation_amount|amount)\s*\}?\}", "XX元", value, flags=re.I)
     return value or None
 
 
 def _split_replies(text: str | None, count: int) -> list[str]:
-    """Parse marked model output while tolerating a provider returning one draft."""
+    """Parse marked model output; deduplicate and avoid blind duplicate padding."""
     cleaned = (text or "").strip()
     if not cleaned:
         return []
     parts = re.split(r"\s*\[版本\s*\d+\]\s*", cleaned)
-    parts = [_clean_reply(part) for part in parts if _clean_reply(part)]
-    if not parts:
+    cleaned_parts: list[str] = []
+    for part in parts:
+        item = _clean_reply(part)
+        if item and item not in cleaned_parts:
+            cleaned_parts.append(item)
+    if not cleaned_parts:
         one = _clean_reply(cleaned)
-        parts = [one] if one else []
+        cleaned_parts = [one] if one else []
     if count <= 1:
-        return parts[:1]
-    return (parts + [parts[-1]] * count)[:count] if parts else []
+        return cleaned_parts[:1]
+    if len(cleaned_parts) < count and cleaned_parts:
+        for variant in _local_reply_variants(cleaned_parts[0], count):
+            if variant not in cleaned_parts and len(cleaned_parts) < count:
+                cleaned_parts.append(variant)
+    return cleaned_parts[:count] if cleaned_parts else []
 
 
 def _local_reply_variants(reply: str, count: int) -> list[str]:
@@ -461,7 +466,7 @@ def _reply_cautions(
     cautions: list[str] = []
     if has_attachment:
         cautions.append("先查看图片或附件；无法判断严重程度时转人工。")
-    elif topic == "商品破损" and any(token in reply_draft for token in ("图片", "照片")):
+    elif topic == "商品破损" and reply_draft and any(token in reply_draft for token in ("图片", "照片")):
         cautions.append("先获取并查看清晰图片，确认严重程度后再发送。")
     if topic == "物流时效" and any("requires_verified_slot" in unit.risk_flags for unit in candidates):
         cautions.append("只能填写和引用真实物流节点、地点和预计时效。")

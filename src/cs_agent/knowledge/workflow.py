@@ -9,6 +9,25 @@ from uuid import uuid4
 from cs_agent.schemas import KnowledgeUnit
 from cs_agent.storage.sqlite import SQLiteStore
 
+# Fields that an update proposal may override, including explicit clearing ("", []).
+_UPDATE_FIELDS = (
+    "kind",
+    "title",
+    "trigger",
+    "content",
+    "notes",
+    "conditions",
+    "constraints",
+    "variables",
+    "risk_flags",
+    "application_mode",
+    "template_mode",
+    "intent",
+    "layer",
+    "priority",
+    "params",
+)
+
 
 class KnowledgeWorkflowError(ValueError):
     """A proposal operation is invalid or conflicts with current state."""
@@ -26,19 +45,22 @@ class KnowledgeWorkflowService:
         self.store = store
 
     def create_proposal(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Create a proposal for a new, updated, or archived knowledge item."""
+        """Create a proposal for a new, updated, or archived knowledge item.
+
+        Update semantics: a key omitted from ``request`` (or explicitly ``None``)
+        keeps ``base``'s value; ``""`` or ``[]`` explicitly clears that field.
+        """
 
         operation = request.get("operation")
         if operation not in {"create", "update", "archive"}:
             raise KnowledgeWorkflowError("VALIDATION_ERROR", "operation is invalid")
-        title = str(request.get("title") or "").strip()
-        content = str(request.get("content") or "").strip()
-        if not title:
-            raise KnowledgeWorkflowError("VALIDATION_ERROR", "title is required")
-        if operation != "archive" and not content:
-            raise KnowledgeWorkflowError("VALIDATION_ERROR", "content is required")
+        raw_title = request.get("title")
+        title = str(raw_title).strip() if raw_title is not None else ""
+        raw_content = request.get("content")
+        content = str(raw_content).strip() if raw_content is not None else ""
 
         base = None
+        tenant_id = str(request.get("tenant_id") or "default")
         if operation in {"update", "archive"}:
             base_id = str(request.get("base_knowledge_id") or "").strip()
             if not base_id:
@@ -46,50 +68,62 @@ class KnowledgeWorkflowService:
             base = self.store.get_knowledge(base_id)
             if base is None:
                 raise KnowledgeWorkflowError("NOT_FOUND", "base knowledge not found")
+            tenant_id = base.tenant_id
+            if operation == "update" and not title:
+                title = base.title
             expected_version = request.get("expected_version")
             if expected_version is not None and int(expected_version) != base.version:
                 raise KnowledgeWorkflowError("VERSION_CONFLICT", "knowledge version has changed")
+        elif not title:
+            raise KnowledgeWorkflowError("VALIDATION_ERROR", "title is required")
+        if operation == "create" and not content:
+            raise KnowledgeWorkflowError("VALIDATION_ERROR", "content is required")
 
         if operation == "create":
-            proposed = KnowledgeUnit(
-                knowledge_id=f"kn_{uuid4().hex[:16]}",
-                tenant_id="default",
-                shop_ids=_scope_ids(request.get("shop_ids")),
-                product_ids=_scope_ids(request.get("product_ids")),
-                kind=request.get("kind", "unknown"),
-                title=title,
-                trigger=str(request.get("trigger") or ""),
-                content=content,
-                notes=str(request.get("notes") or ""),
-                conditions=list(request.get("conditions") or []),
-                constraints=list(request.get("constraints") or []),
-                variables=list(request.get("variables") or []),
-                risk_flags=list(request.get("risk_flags") or []),
-                status="draft",
-                source=None,
-                version=1,
-                created_at=datetime.now(UTC),
-            )
+            values: dict[str, Any] = {
+                "knowledge_id": f"kn_{uuid4().hex[:16]}",
+                "tenant_id": tenant_id,
+                "shop_ids": _scope_ids(request.get("shop_ids")),
+                "product_ids": _scope_ids(request.get("product_ids")),
+                "kind": request.get("kind") or "unknown",
+                "title": title,
+                "trigger": str(request.get("trigger") or ""),
+                "content": content,
+                "notes": str(request.get("notes") or ""),
+                "conditions": list(request.get("conditions") or []),
+                "constraints": list(request.get("constraints") or []),
+                "variables": list(request.get("variables") or []),
+                "risk_flags": list(request.get("risk_flags") or []),
+                "status": "draft",
+                "source": None,
+                "version": 1,
+                "created_at": datetime.now(UTC),
+            }
+            for key in ("application_mode", "template_mode", "intent", "layer", "priority", "params"):
+                if request.get(key) is not None:
+                    values[key] = request[key]
+            proposed = KnowledgeUnit(**values)
         else:
             assert base is not None
-            update = {
-                "kind": request.get("kind", base.kind),
-                "title": title,
-                "trigger": str(request.get("trigger") or base.trigger),
-                "content": content or base.content,
-                "notes": str(request.get("notes") or base.notes),
-                "shop_ids": _scope_ids(request.get("shop_ids")) or base.shop_ids,
-                "product_ids": _scope_ids(request.get("product_ids")) or base.product_ids,
-                "conditions": list(request.get("conditions") or base.conditions),
-                "constraints": list(request.get("constraints") or base.constraints),
-                "variables": list(request.get("variables") or base.variables),
-                "risk_flags": list(request.get("risk_flags") or base.risk_flags),
-            }
-            proposed = base.model_copy(update={**update, "status": "draft" if operation == "update" else "archived"})
+            update: dict[str, Any] = {}
+            for key in _UPDATE_FIELDS:
+                value = request.get(key)
+                if value is not None:
+                    update[key] = value
+            for scope_key in ("shop_ids", "product_ids"):
+                value = request.get(scope_key)
+                if value is not None:
+                    update[scope_key] = _scope_ids(value)
+            update["title"] = title
+            if operation == "update" and "content" not in update:
+                update["content"] = base.content
+            proposed = base.model_copy(
+                update={**update, "status": "draft" if operation == "update" else "archived"}
+            )
 
         proposal = {
             "proposal_id": f"knp_{uuid4().hex}",
-            "tenant_id": "default",
+            "tenant_id": tenant_id,
             "operation": operation,
             "status": "proposed",
             "base_knowledge_id": base.knowledge_id if base else None,
@@ -115,7 +149,11 @@ class KnowledgeWorkflowService:
         return [self._public(item) for item in self.store.list_knowledge_proposals(status, limit)]
 
     def approve(self, proposal_id: str, decided_by: str = "operator") -> dict[str, Any]:
-        """Approve a proposal and publish the resulting knowledge version."""
+        """Approve a proposal and publish the resulting knowledge version.
+
+        ``store.add_knowledge`` owns version numbering (content changes bump by
+        one, unchanged content keeps version); never pre-increment here.
+        """
 
         proposal = self.store.get_knowledge_proposal(proposal_id)
         if proposal is None:
@@ -123,18 +161,21 @@ class KnowledgeWorkflowService:
         if proposal["status"] != "proposed":
             raise KnowledgeWorkflowError("CONFLICT", "proposal has already been decided")
         proposed = KnowledgeUnit.model_validate_json(proposal["proposed_payload"])
+        expected_version = proposal.get("expected_version")
         if proposal["operation"] == "create":
-            proposed = proposed.model_copy(update={"status": "published", "version": 1})
+            proposed = proposed.model_copy(update={"status": "published"})
         elif proposal["operation"] == "update":
             base = self.store.get_knowledge(str(proposal["base_knowledge_id"]))
             if base is None:
                 raise KnowledgeWorkflowError("NOT_FOUND", "base knowledge not found")
-            proposed = proposed.model_copy(update={"status": "published", "version": base.version + 1})
+            if expected_version is not None and int(expected_version) != base.version:
+                raise KnowledgeWorkflowError("VERSION_CONFLICT", "knowledge version has changed")
+            proposed = proposed.model_copy(update={"status": "published", "source_key": base.source_key})
         else:
             base = self.store.get_knowledge(str(proposal["base_knowledge_id"]))
             if base is None:
                 raise KnowledgeWorkflowError("NOT_FOUND", "base knowledge not found")
-            proposed = base.model_copy(update={"status": "archived", "version": base.version + 1})
+            proposed = base.model_copy(update={"status": "archived"})
         saved = self.store.add_knowledge(proposed)
         proposal = self.store.update_knowledge_proposal_status(
             proposal_id, "approved", decided_by=decided_by, applied_knowledge_id=saved.knowledge_id
@@ -149,15 +190,14 @@ class KnowledgeWorkflowService:
         return self._public(proposal or {}, applied_knowledge_id=saved.knowledge_id)
 
     def approve_imported(self, knowledge_id: str, decided_by: str = "operator") -> KnowledgeUnit:
-        """Approve an already imported draft without changing its content."""
+        """Approve an already imported draft without changing its content version."""
 
         unit = self.store.get_knowledge(knowledge_id)
         if unit is None:
             raise KnowledgeWorkflowError("NOT_FOUND", "knowledge not found")
         if unit.status == "published":
             return unit
-        next_version = unit.version if unit.status == "draft" else unit.version + 1
-        published = unit.model_copy(update={"status": "published", "version": next_version})
+        published = unit.model_copy(update={"status": "published"})
         saved = self.store.add_knowledge(published)
         self.store.add_audit(
             actor=decided_by,

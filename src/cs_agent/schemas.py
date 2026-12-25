@@ -53,6 +53,21 @@ class KnowledgeUnit(BaseModel):
     source_key: str | None = None
     version: int = 1
     created_at: datetime
+    # Runtime application semantics (all backward-compatible with stored JSON).
+    # always_on: injected unconditionally on every turn (global rules/style/bans).
+    # contextual: selected by intent/scenario retrieval (local rules/templates).
+    # reference_only: authoring/operating meta-notes, never injected at runtime.
+    application_mode: Literal["always_on", "contextual", "reference_only"] = "contextual"
+    # How a template may be used: verbatim (copy exact text), slot_fill (only fill
+    # approved placeholders), paraphrase (may adapt wording, keep facts), none.
+    template_mode: Literal["verbatim", "slot_fill", "paraphrase", "none"] = "none"
+    # Canonical business intent id used by the SOP state machine (e.g. damage_minor).
+    intent: str = ""
+    # Authority layer: platform_guardrail > shop_policy > shop_scenario/style > builtin_fallback.
+    layer: str = "shop_rule"
+    priority: int = 50
+    # Structured parameters (ladder, amount_bands, step, forbidden_phrases, slot_map...).
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class KnowledgeImportResponse(BaseModel):
@@ -63,6 +78,26 @@ class KnowledgeImportResponse(BaseModel):
     kind_counts: dict[str, int]
     clarification_count: int
     knowledge_ids: list[str]
+    skipped_count: int = 0
+    updated_count: int = 0
+    published_count: int = 0
+    proposal_ids: list[str] = Field(default_factory=list)
+
+
+class KnowledgeApproveBatchRequest(BaseModel):
+    """Batch-publish reviewed draft knowledge units."""
+
+    knowledge_ids: list[str] = Field(default_factory=list)
+    source_file: str | None = None
+    include_all_matching_drafts: bool = False
+
+
+class KnowledgeApproveBatchResponse(BaseModel):
+    """Result of batch draft approval."""
+
+    approved_count: int
+    approved_ids: list[str] = Field(default_factory=list)
+    skipped_ids: list[str] = Field(default_factory=list)
 
 
 class KnowledgeListResponse(BaseModel):
@@ -236,13 +271,11 @@ class KnowledgeProposalRequest(BaseModel):
     """Create or update a knowledge item through reviewable proposal."""
 
     operation: Literal["create", "update", "archive"]
-    kind: Literal[
-        "fact", "policy", "rule", "procedure", "state_machine", "template",
-        "style_guide", "prohibition", "parameter", "example_case", "glossary", "unknown",
-    ] = "unknown"
-    title: str = Field(min_length=1)
+    tenant_id: str = "default"
+    kind: KnowledgeKind = "unknown"
+    title: str = ""
     trigger: str = ""
-    content: str = Field(min_length=1)
+    content: str = ""
     notes: str = ""
     shop_ids: list[str] = Field(default_factory=list)
     product_ids: list[str] = Field(default_factory=list)
@@ -256,6 +289,12 @@ class KnowledgeProposalRequest(BaseModel):
     reason: str = ""
     evidence_event_ids: list[str] = Field(default_factory=list)
     payload: dict[str, Any] = Field(default_factory=dict)
+    application_mode: Literal["always_on", "contextual", "reference_only"] | None = None
+    template_mode: Literal["verbatim", "slot_fill", "paraphrase", "none"] | None = None
+    intent: str | None = None
+    layer: str | None = None
+    priority: int | None = None
+    params: dict[str, Any] | None = None
 
 
 class KnowledgeProposalResponse(BaseModel):

@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
 from cs_agent.api.deps import get_store
-from cs_agent.decision.graph import LangGraphDecisionService, create_decision_service
+from cs_agent.decision.hybrid import HybridDecisionService, create_decision_service
 from cs_agent.decision.tools import default_tool_registry
 from cs_agent.schemas import DecisionRequest, DecisionResponse
 from cs_agent.storage.sqlite import SQLiteStore
@@ -21,7 +20,7 @@ router = APIRouter()
 
 @router.get("/v1/agent/tools")
 async def list_agent_tools() -> dict[str, object]:
-    """List tools available to the LangGraph decision runtime."""
+    """List tools available to the hybrid decision runtime."""
 
     items = default_tool_registry().describe_tools()
     return {"items": items, "total": len(items)}
@@ -29,11 +28,11 @@ async def list_agent_tools() -> dict[str, object]:
 
 @router.get("/v1/agent/graph")
 async def describe_agent_graph() -> dict[str, object]:
-    """Return the current agent graph and registered tools for diagnostics."""
+    """Return the hybrid pipeline structure and registered tools for diagnostics."""
 
     return {
-        "runtime": os.getenv("CS_AGENT_AGENT_RUNTIME", "langgraph"),
-        "graph": LangGraphDecisionService.graph_definition(),
+        "runtime": "hybrid",
+        "graph": HybridDecisionService.graph_definition(),
         "tools": default_tool_registry().describe_tools(),
     }
 

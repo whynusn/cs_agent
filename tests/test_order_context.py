@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from cs_agent.decision.context import has_order_intent, resolve_relevant_order_ids, selected_facts
-from cs_agent.decision.graph import LangGraphDecisionService
+from cs_agent.decision.hybrid import HybridDecisionService
 from cs_agent.main import app, runtime
 from cs_agent.schemas import DecisionRequest, PlatformEvent
 from cs_agent.storage.sqlite import SQLiteStore
@@ -60,7 +60,7 @@ def test_multi_order_conversation_does_not_emit_order_link_warning(tmp_path):
             payload={"fact": conversation["facts_by_order"]["ORDER-NEW-2002"]["order"]},
         )
     )
-    service = LangGraphDecisionService(store)
+    service = HybridDecisionService(store)
     request = DecisionRequest(
         platform="qianniu",
         shop_id="shop-1",

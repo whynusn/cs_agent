@@ -27,6 +27,8 @@ def seed_reply_style_knowledge(store: SQLiteStore) -> None:
             variables=["XX元"],
             constraints=["补偿金额必须替换为真实授权金额", "图片或文字只描述做工/表面不精细且未显示结构损坏时，可按轻微外观问题使用‘不影响使用’", "先区分聊天截图和商品细节图；聊天截图中没有商品细节时，可请客户补充商品细节照片", "不要索要客户再次发送聊天截图", "不要扩写成书面化解释"],
             risk_flags=["requires_verified_slot"], status="published", source_key="builtin:workmanship-reply-v1", created_at=now,
+            application_mode="contextual", template_mode="slot_fill", intent="damage_minor",
+            layer="builtin_fallback", priority=25,
         ),
         KnowledgeUnit(
             knowledge_id="kn_builtin_reply_empathy_v1", tenant_id="default", domain="customer_service",
@@ -36,6 +38,7 @@ def seed_reply_style_knowledge(store: SQLiteStore) -> None:
             notes="来源：人工复盘截图。目标是让回复有人情味，但不虚构事实。",
             constraints=["不得使用冷冰冰的内部术语", "不得出现‘这个问题我们认’‘我们收到了’‘面子工程’等内部口吻", "不得把未核实的责任或结果说成已确认"],
             risk_flags=[], status="published", source_key="builtin:reply-empathy-v1", created_at=now,
+            application_mode="always_on", intent="general", layer="builtin_fallback", priority=40,
         ),
         KnowledgeUnit(
             knowledge_id="kn_builtin_reply_structure_v1", tenant_id="default", domain="customer_service",
@@ -46,6 +49,8 @@ def seed_reply_style_knowledge(store: SQLiteStore) -> None:
             variables=["问题确认或责任说明", "已授权金额"],
             constraints=["补偿金额必须替换为真实授权金额", "未确认是否影响使用时不得承诺不影响使用", "未执行的动作只能说申请或核实后处理"],
             risk_flags=["requires_verified_slot", "action_evidence_required"], status="published", source_key="builtin:reply-structure-v1", created_at=now,
+            application_mode="contextual", template_mode="slot_fill", intent="compensation_negotiation",
+            layer="builtin_fallback", priority=20,
         ),
         KnowledgeUnit(
             knowledge_id="kn_builtin_reply_prohibitions_v1", tenant_id="default", domain="customer_service",
@@ -54,7 +59,8 @@ def seed_reply_style_knowledge(store: SQLiteStore) -> None:
             content="禁止只说‘这个不影响使用’‘给您处理一下’等缺少事实、责任和下一步的空泛表达；禁止为了显得客气而承诺已补偿、已安排或确定不影响使用。每个回复版本可以改变语气，但事实、变量和风险边界必须一致。",
             notes="用于多版本生成的共同约束。",
             constraints=["不同版本只改变表达，不改变事实", "不要输出内部处理说明"],
-            risk_flags=["high_risk_claim"], status="published", source_key="builtin:reply-prohibitions-v1", created_at=now,
+            risk_flags=[], status="published", source_key="builtin:reply-prohibitions-v1", created_at=now,
+            application_mode="always_on", intent="general", layer="platform_guardrail", priority=95,
         ),
     ]
     for unit in units:
@@ -76,6 +82,9 @@ def seed_service_sop_knowledge(store: SQLiteStore) -> None:
         "domain": "customer_service",
         "status": "published",
         "created_at": now,
+        "application_mode": "contextual",
+        "layer": "builtin_fallback",
+        "priority": 30,
     }
     units = [
         KnowledgeUnit(
@@ -201,7 +210,7 @@ class KnowledgeService:
             unit = self.store.get_knowledge(knowledge_id)
             if unit is None:
                 return KnowledgeChangeResponse(operation="publish", status="not_found", message="找不到要发布的知识。")
-            published = unit.model_copy(update={"status": "published", "version": unit.version + 1})
+            published = unit.model_copy(update={"status": "published"})
             self.store.add_knowledge(published)
             return KnowledgeChangeResponse(
                 operation="publish",

@@ -154,7 +154,7 @@ def test_scheduler_summarizes_only_overflow_with_event_id_watermark(tmp_path, mo
         await scheduler.run_now(session_id)
         cached = await _wait_for_summary(store, session_id)
         assert len(service.requests) == 1
-        assert service.requests[0].history_summary is None  # cached summary was not ready yet
+        assert service.requests[0].history_summary is not None  # immediate deterministic overflow summary
         assert cached and "客户诉求" in cached
         entry = store.merge_session_payload(session_id, {})["history_summary"]
         assert 0 < entry["summarized_count"] < 120
@@ -168,7 +168,7 @@ def test_scheduler_summarizes_only_overflow_with_event_id_watermark(tmp_path, mo
 
         store.bump_session_revision(session_id)
         await scheduler.run_now(session_id)
-        assert service.requests[1].history_summary == cached
+        assert service.requests[1].history_summary is not None and cached in service.requests[1].history_summary
 
     asyncio.run(scenario())
 

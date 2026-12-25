@@ -40,6 +40,108 @@ class LLMEndpointError(RuntimeError):
         self.message = message
 
 
+def _to_ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI-style multimodal/tool messages into Ollama native format."""
+
+    out: list[dict[str, Any]] = []
+    for raw in messages:
+        item = dict(raw)
+        content = item.get("content")
+        if isinstance(content, list):
+            texts: list[str] = []
+            images: list[str] = []
+            for part in content:
+                if isinstance(part, str):
+                    texts.append(part)
+                    continue
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    texts.append(str(part.get("text") or ""))
+                elif part.get("type") == "image_url":
+                    url = str((part.get("image_url") or {}).get("url") or "")
+                    if url.startswith("data:") and ";base64," in url:
+                        images.append(url.split(";base64,", 1)[1])
+            item["content"] = "\n".join(text for text in texts if text)
+            if images:
+                item["images"] = images
+        if item.get("role") == "assistant" and item.get("tool_calls"):
+            cleaned_calls = []
+            for tc in item["tool_calls"]:
+                fn = (tc or {}).get("function") or {}
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                cleaned_calls.append({"function": {"name": fn.get("name", ""), "arguments": args}})
+            item["tool_calls"] = cleaned_calls
+            if item.get("content") is None:
+                item["content"] = ""
+        out.append(item)
+    return out
+
+
+def _extract_message_from_body(body: dict[str, Any], *, is_ollama: bool) -> dict[str, Any]:
+    """Normalize OpenAI/Ollama chat responses into one assistant message dict."""
+
+    if is_ollama:
+        msg = body.get("message") or {}
+        raw_calls = msg.get("tool_calls") or []
+        normalized_calls = []
+        for index, tc in enumerate(raw_calls):
+            fn = (tc or {}).get("function") or {}
+            args = fn.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {}
+            normalized_calls.append({
+                "id": str((tc or {}).get("id") or f"call_{index}"),
+                "type": "function",
+                "function": {"name": str(fn.get("name") or ""), "arguments": args},
+            })
+        content = str(msg.get("content") or "")
+    else:
+        choices = body.get("choices") or []
+        msg = (choices[0] if choices else {}).get("message") or {}
+        raw_calls = msg.get("tool_calls") or []
+        normalized_calls = []
+        for index, tc in enumerate(raw_calls):
+            fn = (tc or {}).get("function") or {}
+            args = fn.get("arguments", "{}")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {}
+            elif not isinstance(args, dict):
+                args = {}
+            normalized_calls.append({
+                "id": str((tc or {}).get("id") or f"call_{index}"),
+                "type": "function",
+                "function": {"name": str(fn.get("name") or ""), "arguments": args},
+            })
+        content = str(msg.get("content") or "")
+    # Canonical assistant message with OpenAI wire-format tool_calls (arguments JSON string).
+    wire_calls = [
+        {
+            "id": tc["id"],
+            "type": "function",
+            "function": {"name": tc["function"]["name"], "arguments": json.dumps(tc["function"]["arguments"], ensure_ascii=False)},
+        }
+        for tc in normalized_calls
+    ]
+    return {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": normalized_calls,
+        "wire_message": ({"role": "assistant", "content": content or "", "tool_calls": wire_calls} if wire_calls else {"role": "assistant", "content": content}),
+    }
+
+
 class LLMService:
     """Persist and call OpenAI-compatible or Ollama endpoints on demand."""
 
@@ -113,30 +215,40 @@ class LLMService:
             return {"ok": False, "message": f"模型端点连接失败：{type(exc).__name__}"}
 
     async def complete(self, *, system: str, user: str | list[dict[str, Any]]) -> str:
+        result = await self.complete_message(
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            tools=None,
+        )
+        content = str(result.get("content") or "").strip()
+        if not content and not result.get("tool_calls"):
+            raise RuntimeError("llm_empty_response")
+        return content
+
+    async def complete_message(
+        self, *, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Call the configured endpoint with full message history and optional native tools."""
+
         config = self.config()
         if not config.enabled or config.provider == "none":
             raise RuntimeError("llm_disabled")
         if not config.base_url or not config.model:
             raise RuntimeError("llm_endpoint_incomplete")
-        if config.provider == "ollama":
-            url = config.base_url.rstrip("/") + "/api/chat"
-            payload: dict[str, Any] = {
-                "model": config.model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                "stream": False,
-            }
-            headers: dict[str, str] = {}
-            if config.api_key:
-                headers["Authorization"] = f"Bearer {config.api_key}"
+        is_ollama = config.provider == "ollama"
+        url = config.base_url.rstrip("/") + ("/api/chat" if is_ollama else "/chat/completions")
+        wire_messages = _to_ollama_messages(messages) if is_ollama else messages
+        payload: dict[str, Any] = {
+            "model": config.model,
+            "messages": wire_messages,
+            "stream": False,
+        }
+        if is_ollama:
+            payload["options"] = {"temperature": 0.1}
         else:
-            url = config.base_url.rstrip("/") + "/chat/completions"
-            payload = {
-                "model": config.model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                "temperature": 0.1,
-                "stream": False,
-            }
-            headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
+            payload["temperature"] = 0.1
+        if tools:
+            payload["tools"] = tools
+        headers: dict[str, str] = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
         async with httpx.AsyncClient(timeout=config.timeout_seconds) as client:
             try:
                 response = await client.post(url, json=payload, headers=headers)
@@ -148,27 +260,24 @@ class LLMService:
             except httpx.RequestError as exc:
                 raise LLMEndpointError(0, "模型端点无法连接，请检查地址和服务状态。") from exc
             body = response.json()
-        if config.provider == "ollama":
-            content = ((body.get("message") or {}).get("content") or "").strip()
-        else:
-            content = ((((body.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
-        if not content:
-            raise RuntimeError("llm_empty_response")
-        return content
+        return _extract_message_from_body(body, is_ollama=is_ollama)
 
     async def stream_complete(self, *, system: str, user: str | list[dict[str, Any]]) -> AsyncIterator[str]:
-        """Yield text deltas from an OpenAI-compatible or Ollama SSE stream."""
+        """Yield text deltas from OpenAI SSE or Ollama NDJSON streams."""
 
         config = self.config()
         if not config.enabled or config.provider == "none":
             raise RuntimeError("llm_disabled")
         if not config.base_url or not config.model:
             raise RuntimeError("llm_endpoint_incomplete")
-        if config.provider == "ollama":
+        is_ollama = config.provider == "ollama"
+        if is_ollama:
             url = config.base_url.rstrip("/") + "/api/chat"
             payload: dict[str, Any] = {
                 "model": config.model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "messages": _to_ollama_messages(
+                    [{"role": "system", "content": system}, {"role": "user", "content": user}]
+                ),
                 "stream": True,
             }
             headers: dict[str, str] = {}
@@ -186,16 +295,22 @@ class LLMService:
                 async with client.stream("POST", url, json=payload, headers=headers) as response:
                     response.raise_for_status()
                     async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
+                        stripped = line.strip()
+                        if not stripped:
                             continue
-                        data = line[5:].strip()
+                        if is_ollama:
+                            data = stripped
+                        else:
+                            if not stripped.startswith("data:"):
+                                continue
+                            data = stripped[5:].strip()
                         if not data or data == "[DONE]":
                             continue
                         try:
                             body = json.loads(data)
                         except json.JSONDecodeError:
                             continue
-                        if config.provider == "ollama":
+                        if is_ollama:
                             delta = ((body.get("message") or {}).get("content") or "")
                         else:
                             choices = body.get("choices") or []

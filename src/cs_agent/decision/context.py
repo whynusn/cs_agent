@@ -305,8 +305,21 @@ def knowledge_evidence(units: list[KnowledgeUnit]) -> list[dict[str, Any]]:
                 "risk_flags": _bounded_string_list(
                     unit.risk_flags, items=_MAX_EVIDENCE_LIST_ITEMS, chars=200
                 ),
+                "application_mode": unit.application_mode,
+                "template_mode": unit.template_mode,
+                "intent": unit.intent,
             }
         )
+        if unit.params.get("slot_map"):
+            evidence[-1]["slot_map"] = [
+                {
+                    "token": str(slot.get("token", ""))[:20],
+                    "occurrence": slot.get("occurrence", 1),
+                    "meaning": str(slot.get("meaning", ""))[:120],
+                }
+                for slot in unit.params["slot_map"][:6]
+                if isinstance(slot, dict)
+            ]
     return evidence
 
 

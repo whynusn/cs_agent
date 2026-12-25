@@ -5,11 +5,7 @@ from uuid import uuid4
 
 from cs_agent.decision.context import selected_facts
 from cs_agent.decision.drafting import _load_attachment_images, _safe_remote_attachment_url
-from cs_agent.decision.graph import (
-    LangGraphDecisionService,
-    create_decision_service,
-)
-from cs_agent.decision.legacy import DecisionService
+from cs_agent.decision.hybrid import HybridDecisionService, create_decision_service
 from cs_agent.llm.gateway import LLMGateway
 from cs_agent.llm.legacy import decision_prompt
 from cs_agent.schemas import Attachment, DecisionRequest, KnowledgeUnit
@@ -50,16 +46,16 @@ def _request(message: str, *, order_ids: list[str] | None = None) -> DecisionReq
     )
 
 
-def test_langgraph_runtime_uses_only_published_knowledge(tmp_path):
+def test_hybrid_runtime_uses_only_published_knowledge(tmp_path):
     store = SQLiteStore(tmp_path / "agent.sqlite3")
     marker = f"唯一触发词-{uuid4().hex}"
     draft_proposal = _knowledge(marker)
     draft_proposal.status = "draft"
     store.add_knowledge(draft_proposal)
-    published = _knowledge(f"已发布-{uuid4().hex}")
+    published = _knowledge(f"已发布模板-{marker}")
     store.add_knowledge(published)
 
-    service = LangGraphDecisionService(store)
+    service = HybridDecisionService(store)
     result = asyncio.run(service.decide(_request(marker, order_ids=["order-1"])))
 
     assert published.knowledge_id in result.evidence_ids
@@ -69,7 +65,7 @@ def test_langgraph_runtime_uses_only_published_knowledge(tmp_path):
     assert len(result.recommended_action) <= 5
 
 
-def test_langgraph_runtime_emits_graph_stages_and_partial(tmp_path):
+def test_hybrid_runtime_emits_graph_stages_and_partial(tmp_path):
     store = SQLiteStore(tmp_path / "stages.sqlite3")
     marker = f"阶段测试-{uuid4().hex}"
     store.add_knowledge(_knowledge(marker))
@@ -82,7 +78,7 @@ def test_langgraph_runtime_emits_graph_stages_and_partial(tmp_path):
     async def on_partial(data: dict[str, object]) -> None:
         partials.append(data)
 
-    service = LangGraphDecisionService(store)
+    service = HybridDecisionService(store)
     result = asyncio.run(
         service.decide(
             _request(marker, order_ids=["order-1"]),
@@ -96,29 +92,20 @@ def test_langgraph_runtime_emits_graph_stages_and_partial(tmp_path):
     assert partials and partials[0]["recommended_action"]
 
 
-def test_langgraph_graph_definition_is_linear_and_complete():
-    definition = LangGraphDecisionService.graph_definition()
+def test_hybrid_pipeline_definition_is_complete():
+    definition = HybridDecisionService.graph_definition()
     names = [item["name"] for item in definition["nodes"]]
     assert names == [
         "load_context",
+        "negotiation_sop",
         "retrieve_knowledge",
-        "assess_risk",
-        "select_evidence",
-        "plan_tools",
-        "execute_tools",
-        "emit_partial",
-        "generate_draft",
-        "finalize",
+        "collect_tools",
+        "generate_copy",
+        "output_guardrails",
     ]
-    assert definition["edges"][0] == ["load_context", "retrieve_knowledge"]
-    assert definition["edges"][-1] == ["finalize", "__end__"]
-    conditional = definition["conditional_edges"]
-    assert {
-        "source": "plan_tools",
-        "true": "execute_tools",
-        "false": "emit_partial",
-        "condition": "planned_tools 非空",
-    } in conditional
+    assert definition["entry"] == "load_context"
+    assert definition["edges"][0] == ["load_context", "negotiation_sop"]
+    assert definition["edges"][-1] == ["output_guardrails", "__end__"]
 
 
 def test_decision_prompt_injects_recent_history_and_tool_results():
@@ -261,14 +248,14 @@ def test_retrieval_filters_knowledge_by_shop_and_product_scope(tmp_path):
         order_ids=["order-1"],
         product_ids=["sku-1"],
     )
-    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    result = asyncio.run(HybridDecisionService(store).decide(request))
     assert general.knowledge_id in result.evidence_ids
     assert matching_product.knowledge_id in result.evidence_ids
     assert other_shop.knowledge_id not in result.evidence_ids
     assert other_product.knowledge_id not in result.evidence_ids
 
     unscoped_request = request.model_copy(update={"product_ids": []})
-    unscoped_result = asyncio.run(LangGraphDecisionService(store).decide(unscoped_request))
+    unscoped_result = asyncio.run(HybridDecisionService(store).decide(unscoped_request))
     assert general.knowledge_id in unscoped_result.evidence_ids
     assert matching_product.knowledge_id not in unscoped_result.evidence_ids
 
@@ -287,11 +274,11 @@ def test_retrieval_uses_request_tenant(tmp_path):
         message=marker,
         order_ids=["order-1"],
     )
-    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    result = asyncio.run(HybridDecisionService(store).decide(request))
     assert other.knowledge_id not in result.evidence_ids
 
     other_request = request.model_copy(update={"tenant_id": "other-tenant"})
-    other_result = asyncio.run(LangGraphDecisionService(store).decide(other_request))
+    other_result = asyncio.run(HybridDecisionService(store).decide(other_request))
     assert other.knowledge_id in other_result.evidence_ids
 
 
@@ -387,7 +374,7 @@ def test_action_hints_use_order_and_logistics_facts(tmp_path):
         message="物流到哪了",
         order_ids=["order-1"],
     )
-    for service in (LangGraphDecisionService(store), DecisionService(store)):
+    for service in (HybridDecisionService(store),):
         result = asyncio.run(service.decide(request))
         assert result.recommended_action == "同步物流"
         steps = "\n".join(result.action_steps)
@@ -487,7 +474,7 @@ def test_follow_up_retrieval_uses_recent_customer_history(tmp_path):
         order_ids=["order-1"],
         history=[{"actor_type": "customer", "text": "床收到时有划痕"}],
     )
-    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    result = asyncio.run(HybridDecisionService(store).decide(request))
     assert knowledge.knowledge_id in result.evidence_ids
 
 
@@ -519,7 +506,7 @@ def test_fact_mismatch_is_reported_as_missing_fact(tmp_path):
         message=marker,
         order_ids=["order-1"],
     )
-    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    result = asyncio.run(HybridDecisionService(store).decide(request))
     assert "当前订单事实缺失" in result.missing_facts
     assert result.decision == "ask"
 
@@ -560,16 +547,18 @@ def test_stale_conversation_attachment_does_not_block_llm_on_text_turn(tmp_path,
         message=marker,
         order_ids=["order-1"],
     )
-    result = asyncio.run(LangGraphDecisionService(store).decide(request))
+    result = asyncio.run(HybridDecisionService(store).decide(request))
     assert result.generation_status == "llm_grounded"
     assert result.reply_draft == "模型生成的草稿"
     assert not any(signal.code == "ATTACHMENT_REVIEW_REQUIRED" for signal in result.operator_signals)
 
 
-def test_factory_selects_langgraph_by_default_and_supports_legacy(tmp_path, monkeypatch):
+def test_factory_always_returns_hybrid_and_ignores_runtime_env(tmp_path, monkeypatch):
     store = SQLiteStore(tmp_path / "factory.sqlite3")
     monkeypatch.delenv("CS_AGENT_AGENT_RUNTIME", raising=False)
-    assert isinstance(create_decision_service(store), LangGraphDecisionService)
+    assert isinstance(create_decision_service(store), HybridDecisionService)
 
     monkeypatch.setenv("CS_AGENT_AGENT_RUNTIME", "legacy")
-    assert isinstance(create_decision_service(store), DecisionService)
+    assert isinstance(create_decision_service(store), HybridDecisionService)
+    monkeypatch.setenv("CS_AGENT_AGENT_RUNTIME", "react")
+    assert isinstance(create_decision_service(store), HybridDecisionService)

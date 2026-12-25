@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -15,15 +16,31 @@ from cs_agent.decision.context import (
     resolve_relevant_order_ids,
 )
 from cs_agent.decision.drafting import _MAX_ATTACHMENT_IMAGES
-from cs_agent.decision.graph import DecisionRuntime, create_decision_service
-from cs_agent.decision.summary import get_history_summary, maybe_update_history_summary
+from cs_agent.decision.hybrid import DecisionRuntime, create_decision_service
+from cs_agent.decision.summary import build_turn_history_summary, maybe_update_history_summary
 from cs_agent.llm.gateway import LLMGateway
 from cs_agent.overlay.hub import OverlayHub
 from cs_agent.overlay.pushes import create_and_publish_push
-from cs_agent.schemas import Attachment, DecisionHistoryItem, DecisionRequest
+from cs_agent.schemas import (
+    Attachment,
+    DecisionHistoryItem,
+    DecisionRequest,
+    DecisionResponse,
+    OperatorSignal,
+)
 from cs_agent.storage.sqlite import SQLiteStore
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _auto_reply_count() -> int:
+    raw = os.getenv("CS_AGENT_AUTO_REPLY_COUNT", "").strip()
+    if raw:
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            pass
+    return 2
 
 
 @dataclass(slots=True)
@@ -231,8 +248,9 @@ class DecisionScheduler:
         ]
         message_text = str((latest or {}).get("text") or "请根据会话上下文生成客服处理建议。")
         relevant_order_ids = resolve_relevant_order_ids(conversation, message_text)
+        tenant_id = str(conversation.get("tenant_id") or "default")
         request = DecisionRequest(
-            tenant_id="default",
+            tenant_id=tenant_id,
             platform=str(session["platform"]),
             shop_id=str(session["shop_id"]),
             account_id=account_id,
@@ -243,9 +261,9 @@ class DecisionScheduler:
             product_ids=[str(item) for item in conversation.get("product_ids", [])],
             attachment_ids=attachments,
             attachments=latest_attachments,
-            reply_count=1,
+            reply_count=_auto_reply_count(),
             context_revision=revision,
-            history_summary=get_history_summary(self.store, session_id),
+            history_summary=build_turn_history_summary(self.store, session_id),
             trace_id=str((latest or {}).get("trace_id") or "") or None,
             history=[
                 DecisionHistoryItem(
@@ -271,7 +289,33 @@ class DecisionScheduler:
                 session_id=session_id,
                 timeout_ms=self.decision_timeout_ms,
             )
-            return None
+            # Never drop a timed-out decision silently: persist a safe local
+            # clarification draft and push it with an explicit ack signal.
+            fallback_reply = "亲亲 您反馈的情况我们收到了，我正在帮您核对订单与处理进度，核实清楚后马上回复您，请稍等一下哈🙏"
+            timeout_result = DecisionResponse(
+                decision="ask",
+                reply_draft=fallback_reply,
+                reply_drafts=[fallback_reply],
+                recommended_action="人工核对进度",
+                action_steps=["模型响应超时，已生成本地安全兜底草稿", "人工核实最新订单/物流状态后再发送"],
+                reply_cautions=["本轮模型决策超时，草稿为本地安全兜底话术，发送前请人工核对最新情况。"],
+                evidence_ids=[],
+                missing_facts=["模型决策超时，未完成实时检索"],
+                risk_flags=["llm_timeout"],
+                operator_signals=[
+                    OperatorSignal(
+                        kind="present",
+                        code="LLM_TIMEOUT",
+                        severity="warning",
+                        message=f"模型决策超过 {self.decision_timeout_ms}ms 未返回，已保存本地兜底草稿，请人工确认后发送。",
+                        requires_ack=True,
+                    )
+                ],
+                knowledge_snapshot=self.store.knowledge_snapshot_id(tenant_id),
+                context_revision=revision,
+                generation_status="local_timeout_fallback",
+            )
+            result = timeout_result
         payload = result.model_dump()
         payload["context_revision"] = revision
         payload["trace_id"] = request.trace_id
