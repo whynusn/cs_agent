@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod motion;
+
 #[cfg(windows)]
 mod win32;
 
@@ -49,6 +52,19 @@ pub struct OverlayAction {
 
 const MAX_CONFIRMATIONS: usize = 4;
 const MAX_CONFIRMATION_CHARS: usize = 72;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_CUSTOMER_CARDS: usize = 24;
+
+/// One customer entry in the expandable multi-customer overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomerCard {
+    pub session_key: String,
+    pub customer_text: String,
+    pub draft: String,
+    pub status: String,
+    pub requires_ack: bool,
+    pub updated_at: String,
+}
 
 fn _string_list(value: Option<&serde_json::Value>, limit: usize) -> Vec<String> {
     let Some(array) = value.and_then(serde_json::Value::as_array) else {
@@ -90,6 +106,10 @@ pub struct OverlayState {
     pub refresh_requested_at: Option<SystemTime>,
     /// Presentation diagnostics: when the native window handled the repaint.
     pub refresh_handled_at: Option<SystemTime>,
+    /// Multi-customer overview cards, newest activity first.
+    pub customers: Vec<CustomerCard>,
+    /// Currently selected session key for preview inside the expanded view.
+    pub preview_session_key: Option<String>,
     /// Push currently displayed, used to attribute copy/dismiss actions.
     pub current_push_id: Option<String>,
     /// Action observed by the native window, drained by the relay.
@@ -227,11 +247,117 @@ pub fn apply_push(
     request_refresh();
 }
 
+/// Merge one customer card into the overview, keeping newest activity first.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn upsert_customer_card(state: &mut OverlayState, card: CustomerCard) {
+    if card.session_key.trim().is_empty() {
+        return;
+    }
+    if let Some(existing) = state
+        .customers
+        .iter_mut()
+        .find(|item| item.session_key == card.session_key)
+    {
+        *existing = card;
+    } else {
+        state.customers.push(card);
+    }
+    state
+        .customers
+        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    state.customers.truncate(MAX_CUSTOMER_CARDS);
+}
+
+/// Populate a deterministic multi-customer state for CI screenshot preview.
+///
+/// This never touches the local database or the server; it only feeds the
+/// native window painter so layout, typography and animation can be verified
+/// in GitHub Actions.
+pub fn seed_preview_state(state: &mut OverlayState) {
+    let cards = vec![
+        CustomerCard {
+            session_key: "preview/session-1".into(),
+            customer_text: "昨天拍的护肤品还没发货，能帮我催一下吗？".into(),
+            draft: "亲，已为您核实订单，仓库正在加急处理，预计今天 18:00 前发出。".into(),
+            status: "待回复".into(),
+            requires_ack: false,
+            updated_at: "2026-12-24T10:32:11Z".into(),
+        },
+        CustomerCard {
+            session_key: "preview/session-2".into(),
+            customer_text: "收到的礼盒少了一个赠品，这个怎么补？".into(),
+            draft: "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。".into(),
+            status: "需人工确认".into(),
+            requires_ack: true,
+            updated_at: "2026-12-24T10:31:42Z".into(),
+        },
+        CustomerCard {
+            session_key: "preview/session-3".into(),
+            customer_text: "想问下这款精华敏感肌可以用吗？".into(),
+            draft: "这款精华配方温和，建议先在耳后做局部测试后再全脸使用哦。".into(),
+            status: "待回复".into(),
+            requires_ack: false,
+            updated_at: "2026-12-24T10:29:18Z".into(),
+        },
+        CustomerCard {
+            session_key: "preview/session-4".into(),
+            customer_text: "快递显示签收了但我没拿到，麻烦查一下。".into(),
+            draft: "".into(),
+            status: "等待建议".into(),
+            requires_ack: false,
+            updated_at: "2026-12-24T10:27:05Z".into(),
+        },
+        CustomerCard {
+            session_key: "preview/session-5".into(),
+            customer_text: "优惠券叠加规则是什么，满减还能一起用吗？".into(),
+            draft: "满减与店铺券可叠加，具体以结算页展示的实付金额为准。".into(),
+            status: "待回复".into(),
+            requires_ack: false,
+            updated_at: "2026-12-24T10:25:50Z".into(),
+        },
+        CustomerCard {
+            session_key: "preview/session-6".into(),
+            customer_text: "发票抬头填错了，能重开吗？".into(),
+            draft: "可以重开，请在订单页提交正确抬头，我们审核后 1-2 个工作日寄出。".into(),
+            status: "待回复".into(),
+            requires_ack: false,
+            updated_at: "2026-12-24T10:22:14Z".into(),
+        },
+    ];
+
+    *state = OverlayState {
+        status: "需人工确认".into(),
+        customer_text: "收到的礼盒少了一个赠品，这个怎么补？".into(),
+        draft: "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。".into(),
+        reply_drafts: vec![
+            "非常抱歉给您带来不便，请提供赠品照片，我们核实后为您补发。".into(),
+            "您好，赠品漏发我们优先为您补寄，方便发一下礼盒和清单照片吗？".into(),
+        ],
+        draft_index: 0,
+        confirmation_items: vec![
+            "请核对已授权补偿金额后再发送".into(),
+            "建议先查看买家上传的礼盒照片".into(),
+        ],
+        evidence_count: 3,
+        risk_count: 1,
+        customers: cards.clone(),
+        preview_session_key: Some(cards[0].session_key.clone()),
+        current_push_id: Some("preview-push".into()),
+        ..OverlayState::default()
+    };
+    state.refresh_detail_line();
+}
+
 /// Run the overlay until the user closes it.
-pub fn run(state: Arc<Mutex<OverlayState>>) -> Result<(), String> {
+pub fn run(state: Arc<Mutex<OverlayState>>, preview: bool) -> Result<(), String> {
+    if preview {
+        if let Ok(mut guard) = state.lock() {
+            seed_preview_state(&mut guard);
+        }
+    }
     #[cfg(windows)]
     {
-        win32::run(state)
+        win32::run(state, preview)
     }
     #[cfg(not(windows))]
     {
@@ -316,5 +442,56 @@ mod tests {
         assert!(state.detail_line.contains("草稿 2/2"));
         assert_eq!(state.next_draft(), "版本一");
         assert!(state.detail_line.contains("草稿 1/2"));
+    }
+
+    #[test]
+    fn upsert_customer_card_keeps_newest_activity_first() {
+        let mut state = OverlayState::default();
+        upsert_customer_card(
+            &mut state,
+            CustomerCard {
+                session_key: "a".into(),
+                customer_text: "A".into(),
+                updated_at: "2026-12-24T10:00:00Z".into(),
+                ..CustomerCard::default()
+            },
+        );
+        upsert_customer_card(
+            &mut state,
+            CustomerCard {
+                session_key: "b".into(),
+                customer_text: "B".into(),
+                updated_at: "2026-12-24T10:01:00Z".into(),
+                ..CustomerCard::default()
+            },
+        );
+        assert_eq!(state.customers.len(), 2);
+        assert_eq!(state.customers[0].session_key, "b");
+
+        upsert_customer_card(
+            &mut state,
+            CustomerCard {
+                session_key: "a".into(),
+                customer_text: "A 更新".into(),
+                updated_at: "2026-12-24T10:02:00Z".into(),
+                ..CustomerCard::default()
+            },
+        );
+        assert_eq!(state.customers.len(), 2);
+        assert_eq!(state.customers[0].session_key, "a");
+        assert_eq!(state.customers[0].customer_text, "A 更新");
+    }
+
+    #[test]
+    fn seed_preview_state_fills_multi_customer_view() {
+        let mut state = OverlayState::default();
+        seed_preview_state(&mut state);
+        assert!(state.customers.len() >= 5);
+        assert_eq!(
+            state.preview_session_key,
+            Some(state.customers[0].session_key.clone())
+        );
+        assert!(state.detail_line.contains("草稿 1/2"));
+        assert!(!state.confirmation_items.is_empty());
     }
 }

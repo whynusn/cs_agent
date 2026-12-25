@@ -19,6 +19,19 @@ use config::AgentConfig;
 use store::Store;
 
 fn main() {
+    let preview = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--preview-overlay");
+    if preview {
+        if let Err(error) =
+            overlay::run(Arc::new(Mutex::new(overlay::OverlayState::default())), true)
+        {
+            eprintln!("csagent-agent: overlay preview failed: {error}");
+            std::process::exit(3);
+        }
+        return;
+    }
+
     let config = AgentConfig::from_env();
     let store = match Store::open(&config.database_path) {
         Ok(store) => Arc::new(store),
@@ -66,7 +79,7 @@ fn main() {
         }
     });
 
-    if let Err(error) = overlay::run(overlay_state) {
+    if let Err(error) = overlay::run(overlay_state, false) {
         eprintln!("csagent-agent: overlay failed: {error}");
         std::process::exit(3);
     }

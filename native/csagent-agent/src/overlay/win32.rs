@@ -4,7 +4,7 @@
 use super::OVERLAY_WINDOW;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -16,9 +16,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
     InvalidateRect, MonitorFromPoint, RoundRect, ScreenToClient, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, DRAW_TEXT_FORMAT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
-    HBRUSH, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_NORMAL,
+    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -43,16 +43,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
-use super::{OverlayAction, OverlayState};
+use super::motion::{
+    mix_rgb, pulse, Easing, Motion, DURATION_FASTER_MS, DURATION_FAST_MS, DURATION_NORMAL_MS,
+    FRAME_INTERVAL_MS,
+};
+use super::{CustomerCard, OverlayAction, OverlayState};
 
 const TIMER_NOTICE: usize = 1;
+const TIMER_ANIM: usize = 2;
 const WM_APP_REFRESH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 const ID_COPY_BUTTON: isize = 2001;
 const ID_DISMISS_BUTTON: isize = 2002;
 const ID_CLOSE_BUTTON: isize = 2003;
 const ID_NEXT_DRAFT_BUTTON: isize = 2004;
+const ID_EXPAND_BUTTON: isize = 2005;
+const ID_ROW_BASE: isize = 2100;
+const CUSTOMER_ROWS: usize = 5;
+const CUSTOMER_ROW_START_Y: i32 = 344;
+const CUSTOMER_ROW_STEP_Y: i32 = 40;
+const CUSTOMER_ROW_HEIGHT: i32 = 36;
 const WINDOW_WIDTH: i32 = 420;
 const WINDOW_HEIGHT: i32 = 318;
+const WINDOW_HEIGHT_EXPANDED: i32 = 586;
 
 static BACKGROUND_BRUSH: AtomicIsize = AtomicIsize::new(0);
 static FIELD_BRUSH: AtomicIsize = AtomicIsize::new(0);
@@ -132,6 +144,14 @@ mod palette {
     pub const SUGGESTION_BG: windows::Win32::Foundation::COLORREF = rgb(59, 34, 18);
     pub const SUGGESTION_BORDER: windows::Win32::Foundation::COLORREF = rgb(249, 115, 22);
     pub const SUGGESTION_TEXT: windows::Win32::Foundation::COLORREF = rgb(253, 186, 116);
+    pub const ROW_HOVER: windows::Win32::Foundation::COLORREF = rgb(37, 45, 58);
+    pub const ROW_SELECTED: windows::Win32::Foundation::COLORREF = rgb(44, 55, 72);
+    pub const HEADER_ACCENT: windows::Win32::Foundation::COLORREF = rgb(251, 146, 60);
+    pub const DIVIDER: windows::Win32::Foundation::COLORREF = rgb(34, 41, 51);
+}
+
+fn color_ref(value: u32) -> COLORREF {
+    COLORREF(value)
 }
 
 struct App {
@@ -147,16 +167,28 @@ struct App {
     last_confirmations: Vec<String>,
     last_detail: String,
     has_draft_versions: bool,
+    customers: Vec<CustomerCard>,
+    expanded: bool,
+    expand_motion: Motion,
+    enter_motion: Motion,
+    hover_motion: Motion,
     hover_button: isize,
     pressed_button: isize,
+    preview_key: Option<String>,
+    preview_started: Instant,
+    animating: bool,
+    last_height: i32,
 }
 
 /// Run the native overlay loop, mapping Win32 errors to strings.
-pub(super) fn run(state: Arc<Mutex<OverlayState>>) -> std::result::Result<(), String> {
-    run_native(state).map_err(|error| error.to_string())
+pub(super) fn run(
+    state: Arc<Mutex<OverlayState>>,
+    preview: bool,
+) -> std::result::Result<(), String> {
+    run_native(state, preview).map_err(|error| error.to_string())
 }
 
-fn run_native(state: Arc<Mutex<OverlayState>>) -> Result<()> {
+fn run_native(state: Arc<Mutex<OverlayState>>, preview: bool) -> Result<()> {
     set_current_thread_priority_highest();
     enable_per_monitor_dpi();
     unsafe {
@@ -186,6 +218,21 @@ fn run_native(state: Arc<Mutex<OverlayState>>) -> Result<()> {
         };
         RegisterClassW(&class);
 
+        let now = Instant::now();
+        let mut expand_motion = Motion::new(if preview { 1.0 } else { 0.0 });
+        expand_motion.set_target(
+            if preview { 1.0 } else { 0.0 },
+            DURATION_NORMAL_MS,
+            Easing::Enter,
+            now,
+        );
+        let mut enter_motion = Motion::new(0.0);
+        enter_motion.set_target(1.0, DURATION_NORMAL_MS, Easing::Enter, now);
+        let initial_height = dp(if preview {
+            WINDOW_HEIGHT_EXPANDED
+        } else {
+            WINDOW_HEIGHT
+        });
         let app = Box::new(App {
             state,
             draft: HWND::default(),
@@ -199,15 +246,28 @@ fn run_native(state: Arc<Mutex<OverlayState>>) -> Result<()> {
             last_confirmations: Vec::new(),
             last_detail: String::new(),
             has_draft_versions: false,
+            customers: Vec::new(),
+            expanded: preview,
+            expand_motion,
+            enter_motion,
+            hover_motion: Motion::new(0.0),
             hover_button: 0,
             pressed_button: 0,
+            preview_key: None,
+            preview_started: now,
+            animating: false,
+            last_height: initial_height,
         });
         let app_pointer = Box::into_raw(app);
 
         let screen_width = GetSystemMetrics(SM_CXSCREEN);
         let screen_height = GetSystemMetrics(SM_CYSCREEN);
         let window_width = dp(WINDOW_WIDTH);
-        let window_height = dp(WINDOW_HEIGHT);
+        let window_height = dp(if preview {
+            WINDOW_HEIGHT_EXPANDED
+        } else {
+            WINDOW_HEIGHT
+        });
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
@@ -253,6 +313,11 @@ fn run_native(state: Arc<Mutex<OverlayState>>) -> Result<()> {
             window_height,
             SWP_NOACTIVATE | SWP_NOZORDER,
         );
+        if preview {
+            if let Ok(path) = std::env::var("CS_AGENT_PREVIEW_READY") {
+                let _ = std::fs::write(path, "ready");
+            }
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -287,7 +352,8 @@ unsafe extern "system" fn window_proc(
         WM_NCHITTEST => {
             let mut point = point_from_lparam(lparam);
             let _ = ScreenToClient(hwnd, &mut point);
-            if button_at(point).is_some() || point_in_rect(point, &edit_field_rect()) {
+            if button_at(point, app.expanded).is_some() || point_in_rect(point, &edit_field_rect())
+            {
                 LRESULT(HTCLIENT as isize)
             } else {
                 LRESULT(HTCAPTION as isize)
@@ -307,6 +373,7 @@ unsafe extern "system" fn window_proc(
         WM_CREATE => {
             create_components(app, hwnd);
             refresh_state(app, hwnd);
+            start_anim(app, hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 as usize == TIMER_NOTICE => {
@@ -314,24 +381,39 @@ unsafe extern "system" fn window_proc(
             refresh_state(app, hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 as usize == TIMER_ANIM => {
+            tick_anim(app, hwnd);
+            LRESULT(0)
+        }
         WM_APP_REFRESH => {
             refresh_state(app, hwnd);
             if let Ok(mut state) = app.state.lock() {
-                state.refresh_handled_at = Some(SystemTime::now());
+                state.refresh_handled_at = Some(std::time::SystemTime::now());
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let hover = button_at(point_from_lparam(lparam)).unwrap_or(0);
+            let hover = button_at(point_from_lparam(lparam), app.expanded).unwrap_or(0);
             if hover != app.hover_button {
                 app.hover_button = hover;
+                app.hover_motion.set_target(
+                    if hover != 0 { 1.0 } else { 0.0 },
+                    DURATION_FASTER_MS,
+                    if hover != 0 {
+                        Easing::Enter
+                    } else {
+                        Easing::Exit
+                    },
+                    Instant::now(),
+                );
+                start_anim(app, hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let point = point_from_lparam(lparam);
-            if let Some(button) = button_at(point) {
+            if let Some(button) = button_at(point, app.expanded) {
                 app.pressed_button = button;
                 SetCapture(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -344,7 +426,7 @@ unsafe extern "system" fn window_proc(
                 app.pressed_button = 0;
                 let _ = ReleaseCapture();
                 let point = point_from_lparam(lparam);
-                if button_at(point) == Some(pressed) {
+                if button_at(point, app.expanded) == Some(pressed) {
                     handle_action(app, hwnd, pressed);
                 }
                 if IsWindow(Some(hwnd)).as_bool() {
@@ -355,7 +437,11 @@ unsafe extern "system" fn window_proc(
         }
         WM_COMMAND => {
             let command = (wparam.0 & 0xffff) as isize;
-            if command == ID_COPY_BUTTON || command == ID_DISMISS_BUTTON {
+            if matches!(
+                command,
+                ID_COPY_BUTTON | ID_DISMISS_BUTTON | ID_NEXT_DRAFT_BUTTON | ID_EXPAND_BUTTON
+            ) || (command >= ID_ROW_BASE && command < ID_ROW_BASE + CUSTOMER_ROWS as isize)
+            {
                 handle_action(app, hwnd, command);
             }
             LRESULT(0)
@@ -408,7 +494,7 @@ unsafe fn create_components(app: &mut App, hwnd: HWND) {
 
 unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
     let mut changed = false;
-    let (customer, draft, status, confirmations, detail, has_versions) = {
+    let (customer, draft, status, confirmations, detail, has_versions, customers, preview_key) = {
         let mut state = app.state.lock().expect("overlay mutex poisoned");
         if let Some(expiry) = state.notice_until {
             if std::time::Instant::now() >= expiry {
@@ -432,6 +518,8 @@ unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
             state.confirmation_items.clone(),
             state.detail_line.clone(),
             state.reply_drafts.len() > 1,
+            state.customers.clone(),
+            state.preview_session_key.clone(),
         )
     };
 
@@ -455,6 +543,11 @@ unsafe fn refresh_state(app: &mut App, hwnd: HWND) -> bool {
     if detail != app.last_detail || has_versions != app.has_draft_versions {
         app.last_detail = detail;
         app.has_draft_versions = has_versions;
+        changed = true;
+    }
+    if customers != app.customers || preview_key != app.preview_key {
+        app.customers = customers;
+        app.preview_key = preview_key;
         changed = true;
     }
 
@@ -485,17 +578,62 @@ unsafe fn schedule_notice_expiry(app: &mut App, hwnd: HWND) {
     }
 }
 
+/// Start the 60fps animation timer only while a transition needs frames.
+unsafe fn start_anim(app: &mut App, hwnd: HWND) {
+    if !app.animating {
+        SetTimer(Some(hwnd), TIMER_ANIM, FRAME_INTERVAL_MS as u32, None);
+        app.animating = true;
+    }
+}
+
+unsafe fn current_height(app: &App) -> i32 {
+    let collapsed = dp(WINDOW_HEIGHT);
+    let expanded = dp(WINDOW_HEIGHT_EXPANDED);
+    collapsed + ((expanded - collapsed) as f32 * app.expand_motion.value()).round() as i32
+}
+
+/// Advance Fluent motion state and keep the overlay anchored bottom-right.
+unsafe fn tick_anim(app: &mut App, hwnd: HWND) {
+    let now = Instant::now();
+    let mut active = app.enter_motion.tick(now);
+    active |= app.expand_motion.tick(now);
+    active |= app.hover_motion.tick(now);
+
+    let height = current_height(app);
+    if height != app.last_height {
+        app.last_height = height;
+        let screen_width = GetSystemMetrics(SM_CXSCREEN);
+        let screen_height = GetSystemMetrics(SM_CYSCREEN);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            screen_width - dp(WINDOW_WIDTH) - dp(28),
+            screen_height - height - dp(40),
+            dp(WINDOW_WIDTH),
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    if !active {
+        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+        app.animating = false;
+    }
+}
+
 unsafe fn paint_window(hwnd: HWND, app: &App) {
     let mut paint = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut paint);
+    let width = dp(WINDOW_WIDTH);
+    let height = current_height(app);
     let client = RECT {
         left: 0,
         top: 0,
-        right: dp(WINDOW_WIDTH),
-        bottom: dp(WINDOW_HEIGHT),
+        right: width,
+        bottom: height,
     };
     let memory_dc = CreateCompatibleDC(Some(hdc));
-    let memory_bitmap = CreateCompatibleBitmap(hdc, dp(WINDOW_WIDTH), dp(WINDOW_HEIGHT));
+    let memory_bitmap = CreateCompatibleBitmap(hdc, width, height);
     let old_bitmap = SelectObject(memory_dc, HGDIOBJ::from(memory_bitmap));
 
     FillRect(memory_dc, &client, background_brush());
@@ -504,18 +642,11 @@ unsafe fn paint_window(hwnd: HWND, app: &App) {
     draw_suggestion_panel(memory_dc, app);
     draw_confirmation_panel(memory_dc, app);
     draw_actions(memory_dc, app);
+    if app.expand_motion.value() > 0.01 {
+        draw_customer_overview(memory_dc, app, height);
+    }
 
-    let _ = BitBlt(
-        hdc,
-        0,
-        0,
-        dp(WINDOW_WIDTH),
-        dp(WINDOW_HEIGHT),
-        Some(memory_dc),
-        0,
-        0,
-        SRCCOPY,
-    );
+    let _ = BitBlt(hdc, 0, 0, width, height, Some(memory_dc), 0, 0, SRCCOPY);
 
     SelectObject(memory_dc, old_bitmap);
     let _ = DeleteObject(HGDIOBJ::from(memory_bitmap));
@@ -544,25 +675,46 @@ unsafe fn draw_header(hdc: HDC, app: &App) {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    let pill_rect = rect(244, 15, 124, 24);
+    let pill_rect = rect(222, 15, 112, 24);
     let status = if app.last_status.is_empty() {
         "等待买家消息"
     } else {
         app.last_status.as_str()
     };
     draw_round_rect(hdc, &pill_rect, palette::SURFACE, Some(palette::BORDER), 12);
-    let dot = rect(258, 23, 8, 8);
-    draw_circle(hdc, &dot, status_color(status));
+    let dot = rect(234, 23, 8, 8);
+    let pulse_color = status_color(status);
+    let dot_color = color_ref(mix_rgb(
+        palette::SURFACE.0,
+        pulse_color.0,
+        0.55 + 0.45 * pulse(app.preview_started, Duration::from_secs(2)),
+    ));
+    draw_circle(hdc, &dot, dot_color);
     draw_text(
         hdc,
         status,
-        rect(272, 15, 90, 24),
+        rect(248, 15, 82, 24),
         app.label_font,
         palette::TEXT,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
+    draw_button(hdc, app, ID_EXPAND_BUTTON);
     draw_button(hdc, app, ID_CLOSE_BUTTON);
+
+    // Wake-up accent sweep driven by the enter animation.
+    let sweep = dp(WINDOW_WIDTH) as f32 * app.enter_motion.value();
+    if sweep > 1.0 {
+        let accent = RECT {
+            left: 0,
+            top: 0,
+            right: sweep as i32,
+            bottom: dp(2),
+        };
+        let brush = CreateSolidBrush(palette::HEADER_ACCENT);
+        FillRect(hdc, &accent, HBRUSH(brush.0 as *mut core::ffi::c_void));
+        let _ = DeleteObject(HGDIOBJ::from(brush));
+    }
 }
 
 unsafe fn draw_buyer_panel(hdc: HDC, app: &App) {
@@ -664,23 +816,214 @@ unsafe fn draw_actions(hdc: HDC, app: &App) {
     }
 }
 
+/// Expandable multi-customer overview with staggered reveal and selection.
+unsafe fn draw_customer_overview(hdc: HDC, app: &App, window_height: i32) {
+    let reveal = app.expand_motion.value();
+    let divider = RECT {
+        left: dp(16),
+        top: dp(312),
+        right: dp(WINDOW_WIDTH - 16),
+        bottom: dp(312) + dp(1),
+    };
+    let divider_brush = CreateSolidBrush(color_ref(mix_rgb(
+        palette::BACKGROUND.0,
+        palette::DIVIDER.0,
+        reveal,
+    )));
+    FillRect(
+        hdc,
+        &divider,
+        HBRUSH(divider_brush.0 as *mut core::ffi::c_void),
+    );
+    let _ = DeleteObject(HGDIOBJ::from(divider_brush));
+
+    let heading = format!("全部顾客 · {} 个会话", app.customers.len());
+    draw_text(
+        hdc,
+        &heading,
+        rect(18, 320, 240, 20),
+        app.label_font,
+        color_ref(mix_rgb(palette::BACKGROUND.0, palette::MUTED.0, reveal)),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    if app.customers.len() > CUSTOMER_ROWS {
+        let more = format!("显示最近 {} 个", CUSTOMER_ROWS);
+        draw_text(
+            hdc,
+            &more,
+            rect(290, 320, 112, 20),
+            app.label_font,
+            color_ref(mix_rgb(palette::BACKGROUND.0, palette::SUBTLE.0, reveal)),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
+    let hover = app.hover_motion.value();
+    for index in 0..CUSTOMER_ROWS {
+        let row = rect(
+            16,
+            CUSTOMER_ROW_START_Y + index as i32 * CUSTOMER_ROW_STEP_Y,
+            388,
+            CUSTOMER_ROW_HEIGHT,
+        );
+        if row.bottom > window_height - dp(8) {
+            continue;
+        }
+        let Some(card) = app.customers.get(index) else {
+            break;
+        };
+        // Stagger each row slightly so expansion cascades instead of popping.
+        let stagger = ((reveal * 1.35 - index as f32 * 0.08).clamp(0.0, 1.0)) * reveal;
+        let selected = app
+            .preview_key
+            .as_deref()
+            .is_some_and(|key| key == card.session_key);
+        let row_hover = app.hover_button == ID_ROW_BASE + index as isize;
+        let target = if selected {
+            palette::ROW_SELECTED
+        } else if row_hover {
+            palette::ROW_HOVER
+        } else {
+            palette::SURFACE
+        };
+        let base = if selected {
+            palette::ROW_SELECTED.0
+        } else {
+            palette::SURFACE.0
+        };
+        let fill = color_ref(mix_rgb(
+            palette::BACKGROUND.0,
+            mix_rgb(base, target.0, hover),
+            stagger,
+        ));
+        let border = color_ref(mix_rgb(
+            palette::BACKGROUND.0,
+            if selected {
+                palette::ACCENT.0
+            } else {
+                palette::BORDER.0
+            },
+            stagger,
+        ));
+        draw_round_rect(hdc, &row, fill, Some(border), 8);
+
+        let dot = RECT {
+            left: dp(26),
+            top: row.top + dp(14),
+            right: dp(32),
+            bottom: row.top + dp(20),
+        };
+        draw_circle(
+            hdc,
+            &dot,
+            color_ref(mix_rgb(
+                palette::BACKGROUND.0,
+                status_color(&card.status).0,
+                stagger,
+            )),
+        );
+        let text_color = color_ref(mix_rgb(palette::BACKGROUND.0, palette::TEXT.0, stagger));
+        let muted_color = color_ref(mix_rgb(palette::BACKGROUND.0, palette::MUTED.0, stagger));
+        let subtle_color = color_ref(mix_rgb(palette::BACKGROUND.0, palette::SUBTLE.0, stagger));
+        draw_text(
+            hdc,
+            &card.customer_text,
+            RECT {
+                left: row.left + dp(18),
+                top: row.top + dp(3),
+                right: row.right - dp(104),
+                bottom: row.top + dp(19),
+            },
+            app.label_font,
+            text_color,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let preview_line = if card.draft.trim().is_empty() {
+            "暂无建议草稿".to_string()
+        } else {
+            format!("建议：{}", card.draft)
+        };
+        draw_text(
+            hdc,
+            &preview_line,
+            RECT {
+                left: row.left + dp(18),
+                top: row.top + dp(19),
+                right: row.right - dp(104),
+                bottom: row.top + dp(34),
+            },
+            app.label_font,
+            muted_color,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        draw_text(
+            hdc,
+            &card.status,
+            RECT {
+                left: row.right - dp(96),
+                top: row.top + dp(9),
+                right: row.right - dp(8),
+                bottom: row.top + dp(27),
+            },
+            app.label_font,
+            if card.requires_ack {
+                color_ref(mix_rgb(
+                    palette::BACKGROUND.0,
+                    palette::SUGGESTION_TEXT.0,
+                    stagger,
+                ))
+            } else {
+                subtle_color
+            },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
+    if let Some(key) = app.preview_key.as_deref() {
+        let card = app.customers.iter().find(|item| item.session_key == key);
+        let strip = rect(16, 548, 388, 28);
+        draw_round_rect(
+            hdc,
+            &strip,
+            palette::SUGGESTION_BG,
+            Some(palette::SUGGESTION_BORDER),
+            8,
+        );
+        let label = match card {
+            Some(card) => format!("只读预览 · {} · 再点同一行返回当前会话", card.status),
+            None => "只读预览 · 再点同一行返回当前会话".to_string(),
+        };
+        draw_text(
+            hdc,
+            &label,
+            RECT {
+                left: strip.left + dp(10),
+                top: strip.top,
+                right: strip.right - dp(10),
+                bottom: strip.bottom,
+            },
+            app.label_font,
+            palette::SUGGESTION_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+}
+
 unsafe fn draw_button(hdc: HDC, app: &App, id: isize) {
     let item_rect = button_rect(id);
     let hovered = app.hover_button == id;
     let pressed = app.pressed_button == id;
 
+    let hover = app.hover_motion.value();
     let (fill, border, text_color) = if id == ID_COPY_BUTTON {
-        if pressed {
-            (
-                palette::ACCENT_PRESSED,
-                palette::ACCENT_PRESSED,
-                palette::TEXT,
-            )
+        let base = if pressed {
+            palette::ACCENT_PRESSED
         } else if hovered {
-            (palette::ACCENT_HOVER, palette::ACCENT_HOVER, palette::TEXT)
+            color_ref(mix_rgb(palette::ACCENT.0, palette::ACCENT_HOVER.0, hover))
         } else {
-            (palette::ACCENT, palette::ACCENT, palette::TEXT)
-        }
+            palette::ACCENT
+        };
+        (base, base, palette::TEXT)
     } else if id == ID_CLOSE_BUTTON {
         if pressed {
             (
@@ -690,7 +1033,11 @@ unsafe fn draw_button(hdc: HDC, app: &App, id: isize) {
             )
         } else if hovered {
             (
-                palette::BUTTON_NEUTRAL_HOVER,
+                color_ref(mix_rgb(
+                    palette::BACKGROUND.0,
+                    palette::BUTTON_NEUTRAL_HOVER.0,
+                    hover,
+                )),
                 palette::BORDER_STRONG,
                 palette::TEXT,
             )
@@ -705,7 +1052,11 @@ unsafe fn draw_button(hdc: HDC, app: &App, id: isize) {
         )
     } else if hovered {
         (
-            palette::BUTTON_NEUTRAL_HOVER,
+            color_ref(mix_rgb(
+                palette::BUTTON_NEUTRAL.0,
+                palette::BUTTON_NEUTRAL_HOVER.0,
+                hover,
+            )),
             palette::BORDER_STRONG,
             palette::TEXT,
         )
@@ -713,12 +1064,23 @@ unsafe fn draw_button(hdc: HDC, app: &App, id: isize) {
         (palette::BUTTON_NEUTRAL, palette::BORDER, palette::TEXT)
     };
 
-    let radius = if id == ID_CLOSE_BUTTON { 8 } else { 10 };
+    let radius = if matches!(id, ID_CLOSE_BUTTON | ID_EXPAND_BUTTON) {
+        8
+    } else {
+        10
+    };
     draw_round_rect(hdc, &item_rect, fill, Some(border), radius);
     let text = match id {
         ID_COPY_BUTTON => "复制",
         ID_CLOSE_BUTTON => "×",
         ID_NEXT_DRAFT_BUTTON => "下一版",
+        ID_EXPAND_BUTTON => {
+            if app.expanded {
+                "▴"
+            } else {
+                "▾"
+            }
+        }
         _ => "忽略",
     };
     draw_text(
@@ -782,8 +1144,41 @@ unsafe fn handle_action(app: &mut App, hwnd: HWND, id: isize) {
                 refresh_state(app, hwnd);
             }
         }
+        ID_EXPAND_BUTTON => {
+            app.expanded = !app.expanded;
+            let now = Instant::now();
+            app.expand_motion.set_target(
+                if app.expanded { 1.0 } else { 0.0 },
+                DURATION_NORMAL_MS,
+                if app.expanded {
+                    Easing::Enter
+                } else {
+                    Easing::Exit
+                },
+                now,
+            );
+            start_anim(app, hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
         ID_CLOSE_BUTTON => {
             let _ = DestroyWindow(hwnd);
+        }
+        id if id >= ID_ROW_BASE && id < ID_ROW_BASE + CUSTOMER_ROWS as isize => {
+            let index = (id - ID_ROW_BASE) as usize;
+            let key = app
+                .customers
+                .get(index)
+                .map(|card| card.session_key.clone());
+            if let Some(key) = key {
+                if let Ok(mut state) = app.state.lock() {
+                    state.preview_session_key =
+                        if state.preview_session_key.as_deref() == Some(key.as_str()) {
+                            None
+                        } else {
+                            Some(key)
+                        };
+                }
+            }
         }
         _ => {}
     }
@@ -795,6 +1190,16 @@ fn button_rect(id: isize) -> RECT {
         ID_DISMISS_BUTTON => rect(140, 272, 116, 30),
         ID_NEXT_DRAFT_BUTTON => rect(272, 272, 116, 30),
         ID_CLOSE_BUTTON => rect(378, 15, 26, 24),
+        ID_EXPAND_BUTTON => rect(340, 15, 32, 24),
+        id if id >= ID_ROW_BASE && id < ID_ROW_BASE + CUSTOMER_ROWS as isize => {
+            let index = (id - ID_ROW_BASE) as i32;
+            rect(
+                16,
+                CUSTOMER_ROW_START_Y + index * CUSTOMER_ROW_STEP_Y,
+                388,
+                CUSTOMER_ROW_HEIGHT,
+            )
+        }
         _ => rect(0, 0, 0, 0),
     }
 }
@@ -807,15 +1212,24 @@ fn edit_control_rect() -> RECT {
     rect(66, 120, 310, 62)
 }
 
-fn button_at(point: POINT) -> Option<isize> {
+fn button_at(point: POINT, expanded: bool) -> Option<isize> {
     for id in [
         ID_COPY_BUTTON,
         ID_DISMISS_BUTTON,
         ID_NEXT_DRAFT_BUTTON,
         ID_CLOSE_BUTTON,
+        ID_EXPAND_BUTTON,
     ] {
         if point_in_rect(point, &button_rect(id)) {
             return Some(id);
+        }
+    }
+    if expanded {
+        for index in 0..CUSTOMER_ROWS {
+            let id = ID_ROW_BASE + index as isize;
+            if point_in_rect(point, &button_rect(id)) {
+                return Some(id);
+            }
         }
     }
     None
