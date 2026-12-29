@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from cs_agent.decision.drafting import (
     _attachment_allowed_ports,
@@ -69,6 +72,29 @@ def test_collector_attachment_upload_binds_event_attachment_id(tmp_path, monkeyp
         files={"file": ("photo.jpg", b"x", "image/jpeg")},
     )
     assert bad.status_code == 400
+
+
+def test_large_attachment_image_is_downscaled_before_prompt(tmp_path, monkeypatch):
+    monkeypatch.setenv("CS_AGENT_ATTACHMENT_DIR", str(tmp_path / "attachments"))
+    root = tmp_path / "attachments"
+    root.mkdir(parents=True)
+    source = Image.new("RGB", (2400, 1600), (120, 140, 160))
+    original = io.BytesIO()
+    source.save(original, format="JPEG", quality=95)
+    original_bytes = original.getvalue()
+    (root / "att_large.jpg").write_bytes(original_bytes)
+
+    urls = asyncio.run(_load_attachment_images(
+        ["att_large"],
+        [Attachment(attachment_id="att_large", content_type="image/jpeg", uri="")],
+    ))
+    assert len(urls) == 1
+    assert urls[0].startswith("data:image/jpeg;base64,")
+    encoded = urls[0].split(",", 1)[1]
+    compressed = base64.b64decode(encoded)
+    decoded = Image.open(io.BytesIO(compressed))
+    assert max(decoded.size) <= 1280
+    assert len(compressed) < len(original_bytes)
 
 
 def test_unreachable_image_still_runs_llm_and_surfaces_warning(tmp_path, monkeypatch):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import os
 import re
@@ -137,6 +138,71 @@ async def ingest_platform_event(
     return result
 
 
+def _ingest_batch_sync(
+    store: SQLiteStore, batch: EventBatchRequest
+) -> tuple[list[str], list[str], list[dict[str, object]], list[tuple[str, str, int | None]]]:
+    """Persist one collector batch atomically and collect follow-up scheduling actions."""
+
+    service = IngestionService(store)
+    accepted: list[str] = []
+    duplicates: list[str] = []
+    rejected: list[dict[str, object]] = []
+    actions: list[tuple[str, str, int | None]] = []
+    with store.transaction():
+        for event in batch.events:
+            event_id = str(event.get("event_id") or "") if isinstance(event, dict) else ""
+            payload = event.get("payload") if isinstance(event, dict) else None
+            payload = payload if isinstance(payload, dict) else {}
+            before = _fact_signature(
+                store,
+                conversation_id=str(payload.get("conversation_id") or ""),
+                platform=str(payload.get("platform") or ""),
+                shop_id=str(payload.get("shop_id") or ""),
+                account_id=str(payload.get("account_id") or payload.get("operator_account") or ""),
+            )
+            try:
+                with store.transaction():
+                    result = service.ingest_standard(event)
+            except EventValidationError as exc:
+                rejected.append({"event_id": event_id, "code": exc.code, "message": exc.message})
+                continue
+            except Exception as exc:  # noqa: BLE001 - batch reports failures per event
+                rejected.append(
+                    {"event_id": event_id, "code": "PROCESSING_ERROR", "message": f"{type(exc).__name__}"}
+                )
+                continue
+            if result.duplicate:
+                duplicates.append(result.event_id or event_id)
+            elif result.accepted:
+                accepted.append(result.event_id or event_id)
+                schedulable = bool(result.session_id) and result.session_state not in {
+                    "provisional",
+                    "ambiguous",
+                }
+                if not schedulable:
+                    continue
+                fact_changed = _should_recompute_for_fact_change(
+                    store,
+                    result.session_id,
+                    before,
+                    _fact_signature(
+                        store,
+                        conversation_id=str(payload.get("conversation_id") or ""),
+                        platform=str(payload.get("platform") or ""),
+                        shop_id=str(payload.get("shop_id") or ""),
+                        account_id=str(payload.get("account_id") or payload.get("operator_account") or ""),
+                    ),
+                )
+                if (
+                    event.get("message_type") == "platform.message.created"
+                    and not is_outbound_customer_service_message(event)
+                ) or fact_changed:
+                    actions.append(("schedule", str(result.session_id), result.context_revision))
+                else:
+                    actions.append(("refresh", str(result.session_id), result.context_revision))
+    return accepted, duplicates, rejected, actions
+
+
 @router.post("/v1/platform/events/batch", response_model=EventBatchResponse)
 async def ingest_platform_event_batch(
     batch: EventBatchRequest, request: Request, store: SQLiteStore = Depends(get_store)
@@ -144,60 +210,12 @@ async def ingest_platform_event_batch(
     """Accept a collector batch and acknowledge each event independently."""
 
     authenticate_collector(request)
-    service = IngestionService(store)
-    accepted: list[str] = []
-    duplicates: list[str] = []
-    rejected: list[dict[str, object]] = []
-    for event in batch.events:
-        event_id = str(event.get("event_id") or "") if isinstance(event, dict) else ""
-        payload = event.get("payload") if isinstance(event, dict) else None
-        payload = payload if isinstance(payload, dict) else {}
-        before = _fact_signature(
-            store,
-            conversation_id=str(payload.get("conversation_id") or ""),
-            platform=str(payload.get("platform") or ""),
-            shop_id=str(payload.get("shop_id") or ""),
-            account_id=str(payload.get("account_id") or payload.get("operator_account") or ""),
-        )
-        try:
-            result = service.ingest_standard(event)
-        except EventValidationError as exc:
-            rejected.append({"event_id": event_id, "code": exc.code, "message": exc.message})
-            continue
-        except Exception as exc:  # noqa: BLE001 - batch reports failures per event
-            rejected.append(
-                {"event_id": event_id, "code": "PROCESSING_ERROR", "message": f"{type(exc).__name__}"}
-            )
-            continue
-        if result.duplicate:
-            duplicates.append(result.event_id or event_id)
-        elif result.accepted:
-            accepted.append(result.event_id or event_id)
-            schedulable = bool(result.session_id) and result.session_state not in {
-                "provisional",
-                "ambiguous",
-            }
-            if not schedulable:
-                continue
-            fact_changed = _should_recompute_for_fact_change(
-                store,
-                result.session_id,
-                before,
-                _fact_signature(
-                    store,
-                    conversation_id=str(payload.get("conversation_id") or ""),
-                    platform=str(payload.get("platform") or ""),
-                    shop_id=str(payload.get("shop_id") or ""),
-                    account_id=str(payload.get("account_id") or payload.get("operator_account") or ""),
-                ),
-            )
-            if (
-                event.get("message_type") == "platform.message.created"
-                and not is_outbound_customer_service_message(event)
-            ) or fact_changed:
-                schedule_decision(request, result.session_id, result.context_revision)
-            else:
-                refresh_pending_decision(request, result.session_id, result.context_revision)
+    accepted, duplicates, rejected, actions = await asyncio.to_thread(_ingest_batch_sync, store, batch)
+    for kind, session_id, revision in actions:
+        if kind == "schedule":
+            schedule_decision(request, session_id, revision)
+        else:
+            refresh_pending_decision(request, session_id, revision)
     return EventBatchResponse(
         batch_id=batch.batch_id or f"batch_{uuid4().hex[:12]}",
         accepted=accepted,

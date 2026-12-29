@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import ipaddress
 import json
 import mimetypes
@@ -24,6 +25,9 @@ from cs_agent.schemas import Attachment, DecisionRequest, KnowledgeUnit
 _REPLY_KINDS = {"template"}
 _MAX_ATTACHMENT_IMAGES = 4
 _MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_MAX_PROMPT_IMAGE_EDGE = 1280
+_MAX_PROMPT_IMAGE_BYTES = 512 * 1024
+_PROMPT_JPEG_QUALITY = 82
 _MAX_REMOTE_IMAGE_BYTES = 8 * 1024 * 1024
 _LOCAL_ATTACHMENT_ID = re.compile(r"att_[0-9A-Za-z_-]{1,64}")
 _IMAGE_SUFFIX_TYPES = {
@@ -120,6 +124,44 @@ def _image_content_type(name: str, declared: str | None = None) -> str:
 
 def _attachment_data_url(data: bytes, content_type: str) -> str:
     return f"data:{content_type};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _prepare_image_bytes(data: bytes, content_type: str) -> tuple[bytes, str]:
+    """Downscale/compress oversized images for model prompts, safely falling back."""
+
+    if len(data) <= _MAX_PROMPT_IMAGE_BYTES:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(data)) as probe:
+                if max(probe.size) <= _MAX_PROMPT_IMAGE_EDGE:
+                    return data, content_type
+        except Exception:  # noqa: BLE001 - invalid or unsupported image passes through
+            return data, content_type
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(data)) as source:
+            oriented = ImageOps.exif_transpose(source)
+            if oriented.mode in {"RGBA", "LA"} or (oriented.mode == "P" and "transparency" in oriented.info):
+                rgba = oriented.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[-1])
+                converted = background
+            else:
+                converted = oriented.convert("RGB")
+            converted.thumbnail(
+                (_MAX_PROMPT_IMAGE_EDGE, _MAX_PROMPT_IMAGE_EDGE),
+                Image.Resampling.LANCZOS,
+            )
+            output = io.BytesIO()
+            converted.save(output, format="JPEG", quality=_PROMPT_JPEG_QUALITY, optimize=True)
+            compressed = output.getvalue()
+            if len(compressed) < len(data):
+                return compressed, "image/jpeg"
+            return data, content_type
+    except Exception:  # noqa: BLE001 - invalid or unsupported image passes through
+        return data, content_type
 
 
 def _local_attachment_path(root: Path, uri: str) -> Path | None:
@@ -319,6 +361,9 @@ async def _load_attachment_images(
                         declared = attachment.content_type if attachment else None
                         content_type = _image_content_type(path.name, declared) or "image/jpeg"
                         data = await asyncio.to_thread(path.read_bytes)
+                        data, content_type = await asyncio.to_thread(
+                            _prepare_image_bytes, data, content_type
+                        )
                         urls.append(_attachment_data_url(data, content_type))
                 except OSError:
                     pass
@@ -338,6 +383,7 @@ async def _load_attachment_images(
                 if attachment.content_type.lower().startswith("image/")
                 else detected_type
             )
+            data, content_type = await asyncio.to_thread(_prepare_image_bytes, data, content_type)
             urls.append(_attachment_data_url(data, content_type))
         elif parsed_uri.scheme in {"", "file"}:
             path = _local_attachment_path(root, attachment.uri)
@@ -351,6 +397,9 @@ async def _load_attachment_images(
                 continue
             content_type = _image_content_type(path.name, attachment.content_type)
             if content_type:
+                data, content_type = await asyncio.to_thread(
+                    _prepare_image_bytes, data, content_type
+                )
                 urls.append(_attachment_data_url(data, content_type))
     return urls
 

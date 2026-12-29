@@ -286,6 +286,53 @@ def test_tool_args_schema_violation_isolated_and_bounded(tmp_path):
     assert isinstance(result.tool_results, list)
 
 
+def test_deterministic_snapshot_tools_skip_llm_tool_planning_turn(tmp_path):
+    store = SQLiteStore(tmp_path / "prefetch.sqlite3")
+    gateway = _FakeGateway()
+    gateway.copy_script = ["亲亲 订单已核实，马上为您处理。"]
+    marker = f"订单查询-{uuid4().hex}"
+    store.add_knowledge(_unit(title=marker, trigger=marker))
+    request = DecisionRequest(
+        platform="manual",
+        shop_id="shop-a",
+        conversation_id=f"conv-{uuid4().hex}",
+        message=marker,
+        order_ids=["order-1"],
+    )
+    conversation = {
+        "conversation_id": request.conversation_id,
+        "platform": request.platform,
+        "shop_id": request.shop_id,
+        "association_status": "confirmed",
+        "order_ids": ["order-1"],
+        "facts_by_order": {
+            "order-1": {"order": {"kind": "order", "order_id": "order-1", "status": "PAID"}}
+        },
+    }
+    store.connection.execute(
+        """
+        INSERT INTO conversations
+            (platform, shop_id, account_id, conversation_id, revision, payload)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            request.platform,
+            request.shop_id,
+            "",
+            request.conversation_id,
+            1,
+            json.dumps(conversation, ensure_ascii=False),
+        ),
+    )
+    store.connection.commit()
+
+    result = asyncio.run(HybridDecisionService(store, llm_gateway=gateway).decide(request))
+    assert result.tool_results and result.tool_results[0]["tool"] == "order_fact_lookup"
+    assert result.tool_results[0]["status"] == "ok"
+    assert gateway.turn_calls == []
+    assert gateway.copy_calls
+
+
 def test_multimodal_image_blocks_preserved_in_tool_and_copy_phases(tmp_path, monkeypatch):
     store = SQLiteStore(tmp_path / "vision.sqlite3")
     gateway = _FakeGateway()

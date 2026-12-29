@@ -1,0 +1,1983 @@
+{
+  "version": 1,
+  "description": "Golden extraction and retrieval/injection set derived from the source Excel workbook and built-in service SOP knowledge.",
+  "source_excel": "docs/reference/样例知识源/家具电商售后AI客服规则表.xlsx",
+  "excel_rows": [
+    {
+      "seq": 1,
+      "title": "产品与身份",
+      "kind": "fact",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "product_identity",
+      "layer": "shop_policy",
+      "priority": 70
+    },
+    {
+      "seq": 2,
+      "title": "话术格式",
+      "kind": "style_guide",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "style",
+      "priority": 90
+    },
+    {
+      "seq": 3,
+      "title": "底线原则",
+      "kind": "policy",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "compensation_negotiation",
+      "layer": "shop_policy",
+      "priority": 85
+    },
+    {
+      "seq": 4,
+      "title": "补偿金额权限",
+      "kind": "parameter",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "compensation_negotiation",
+      "layer": "shop_policy",
+      "priority": 95
+    },
+    {
+      "seq": 5,
+      "title": "黑名单话术",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "platform_guardrail",
+      "priority": 100
+    },
+    {
+      "seq": 6,
+      "title": "物流时效",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "logistics_delay",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 7,
+      "title": "轻度运输破损",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "damage_minor",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 8,
+      "title": "重度运输破损",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "damage_severe",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 9,
+      "title": "材质争议（高危）",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "material_dispute",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 10,
+      "title": "实木天然特性",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "natural_traits",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 11,
+      "title": "运费 / 送装费",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "shipping_fee",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 12,
+      "title": "客户情绪激动",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "emotion_complaint",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 13,
+      "title": "配件 / 五金",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "missing_parts",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 14,
+      "title": "超期订单 / 逾期发货",
+      "kind": "rule",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "logistics_delay",
+      "layer": "shop_scenario",
+      "priority": 65
+    },
+    {
+      "seq": 15,
+      "title": "方案梯度",
+      "kind": "policy",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "compensation_negotiation",
+      "layer": "shop_policy",
+      "priority": 80
+    },
+    {
+      "seq": 16,
+      "title": "物流时效-标准版",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "logistics_delay",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 17,
+      "title": "物流时效-催单版",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "logistics_delay",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 18,
+      "title": "物流时效-中转版",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "logistics_delay",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 19,
+      "title": "轻度破损-修复安抚",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "damage_minor",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 20,
+      "title": "重度破损-双方案",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "damage_severe",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 21,
+      "title": "材质争议-温和让步",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "material_dispute",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 22,
+      "title": "材质争议-底线版",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "material_dispute",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 23,
+      "title": "天然特性-结疤色差",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "natural_traits",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 24,
+      "title": "天然特性-气味",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "natural_traits",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 25,
+      "title": "运费送装-报价",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "shipping_fee",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 26,
+      "title": "运费送装-村镇超区",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "shipping_fee",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 27,
+      "title": "配件五金-补发",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "missing_parts",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 28,
+      "title": "客户情绪-兜底",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "emotion_complaint",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 29,
+      "title": "产品功能-USB充电",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "product_function",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 30,
+      "title": "产品结构-内部木方",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "product_structure",
+      "layer": "shop_template",
+      "priority": 62
+    },
+    {
+      "seq": 31,
+      "title": "① 识别诉求",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 32,
+      "title": "② 匹配规则",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 33,
+      "title": "③ 生成2~3版回复",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 34,
+      "title": "④ 格式校验",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 35,
+      "title": "⑤ 高危判定",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 36,
+      "title": "不私自承诺补偿金额",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "shop_policy",
+      "priority": 92
+    },
+    {
+      "seq": 37,
+      "title": "不承诺平台规则以外服务",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "shop_policy",
+      "priority": 90
+    },
+    {
+      "seq": 38,
+      "title": "不编造物流位置和发货信息",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "platform_guardrail",
+      "priority": 95
+    },
+    {
+      "seq": 39,
+      "title": "不使用易被判虚假宣传的话术",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "platform_guardrail",
+      "priority": 95
+    },
+    {
+      "seq": 40,
+      "title": "不与客户对线吵架",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "shop_policy",
+      "priority": 92
+    },
+    {
+      "seq": 41,
+      "title": "不说“发货前给您确认过实拍的”",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "platform_guardrail",
+      "priority": 99
+    },
+    {
+      "seq": 42,
+      "title": "日常操作",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 43,
+      "title": "遇到新问题",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 44,
+      "title": "持续优化",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 45,
+      "title": "第一步：小额试探",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "compensation_negotiation",
+      "layer": "shop_template",
+      "priority": 60
+    },
+    {
+      "seq": 46,
+      "title": "第二步：加档补偿",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "compensation_negotiation",
+      "layer": "shop_template",
+      "priority": 60
+    },
+    {
+      "seq": 47,
+      "title": "第三步：给到上限",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "compensation_negotiation",
+      "layer": "shop_template",
+      "priority": 60
+    },
+    {
+      "seq": 48,
+      "title": "第四步：兜底退货（最后方案）",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "slot_fill",
+      "intent": "return_refund",
+      "layer": "shop_template",
+      "priority": 55
+    },
+    {
+      "seq": 49,
+      "title": "谈判节奏",
+      "kind": "policy",
+      "application_mode": "contextual",
+      "template_mode": "none",
+      "intent": "return_refund",
+      "layer": "shop_policy",
+      "priority": 64
+    },
+    {
+      "seq": 50,
+      "title": "金额分档参考",
+      "kind": "parameter",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "compensation_negotiation",
+      "layer": "shop_policy",
+      "priority": 85
+    },
+    {
+      "seq": 51,
+      "title": "不提前抛出退货",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "shop_policy",
+      "priority": 93
+    },
+    {
+      "seq": 52,
+      "title": "⑥ 补偿递进顺序",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    },
+    {
+      "seq": 53,
+      "title": "运输磕碰科普",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "paraphrase",
+      "intent": "damage_minor",
+      "layer": "shop_template",
+      "priority": 61
+    },
+    {
+      "seq": 54,
+      "title": "板材工艺科普",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "paraphrase",
+      "intent": "material_dispute",
+      "layer": "shop_template",
+      "priority": 61
+    },
+    {
+      "seq": 55,
+      "title": "实木特性科普",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "paraphrase",
+      "intent": "natural_traits",
+      "layer": "shop_template",
+      "priority": 61
+    },
+    {
+      "seq": 56,
+      "title": "气味科普",
+      "kind": "template",
+      "application_mode": "contextual",
+      "template_mode": "paraphrase",
+      "intent": "natural_traits",
+      "layer": "shop_template",
+      "priority": 61
+    },
+    {
+      "seq": 57,
+      "title": "一有问题就说退货（严禁）",
+      "kind": "prohibition",
+      "application_mode": "always_on",
+      "template_mode": "none",
+      "intent": "general",
+      "layer": "shop_policy",
+      "priority": 93
+    },
+    {
+      "seq": 58,
+      "title": "⑦ 完整处理顺序",
+      "kind": "procedure",
+      "application_mode": "reference_only",
+      "template_mode": "none",
+      "intent": "",
+      "layer": "reference",
+      "priority": 10
+    }
+  ],
+  "structured_extraction": [
+    {
+      "seq": 1,
+      "params": {
+        "business_facts": true
+      },
+      "content_contains": [
+        "主营",
+        "榫卯实木床",
+        "南康"
+      ],
+      "constraints_contains": [
+        "不冒充厂家、不冒充平台"
+      ]
+    },
+    {
+      "seq": 2,
+      "params": {
+        "max_chars": 200,
+        "separator": " ",
+        "emojis": [
+          "🙏",
+          "🥺",
+          "😔",
+          "😊"
+        ]
+      },
+      "constraints_contains": [
+        "单条不超过200字"
+      ]
+    },
+    {
+      "seq": 3,
+      "params": {
+        "forbid_early_return": true,
+        "return_unlock_condition": "compensation_exhausted"
+      }
+    },
+    {
+      "seq": 4,
+      "params": {
+        "ladder": [
+          25,
+          50,
+          100,
+          200,
+          300,
+          500,
+          600
+        ],
+        "amount_placeholder": "XX元",
+        "ai_may_fill_amount": false
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot"
+      ]
+    },
+    {
+      "seq": 5,
+      "params": {
+        "forbidden_phrases": [
+          "发货前给您确认过实拍的"
+        ],
+        "preferred_alternative": "按您当时选的款式给您安排"
+      }
+    },
+    {
+      "seq": 6,
+      "params": {
+        "forbid_precise_location": true,
+        "intent_hint": "物流时效"
+      }
+    },
+    {
+      "seq": 7,
+      "params": {
+        "offer_repair": true,
+        "forbid_return": true,
+        "amount_band": [
+          25,
+          50
+        ]
+      }
+    },
+    {
+      "seq": 8,
+      "params": {
+        "offer_repair": false,
+        "forbid_early_return": true,
+        "amount_band": [
+          200,
+          500
+        ]
+      }
+    },
+    {
+      "seq": 9,
+      "params": {
+        "offer_repair": false,
+        "forbid_early_return": true,
+        "amount_band": [
+          200,
+          500
+        ]
+      }
+    },
+    {
+      "seq": 10,
+      "params": {
+        "forbid_absolute_odor_claim": true,
+        "forbid_early_return": true
+      }
+    },
+    {
+      "seq": 11,
+      "params": {
+        "requires_address_first": true
+      }
+    },
+    {
+      "seq": 12,
+      "params": {
+        "final_offer_only": true,
+        "never_offer_return": true
+      }
+    },
+    {
+      "seq": 13,
+      "params": {
+        "reship_first": true,
+        "forbid_return": true,
+        "amount_band": [
+          30,
+          50
+        ]
+      }
+    },
+    {
+      "seq": 14,
+      "params_contains": {
+        "eta_hint": "排单中",
+        "intent_hint": "物流时效"
+      },
+      "params": {
+        "forbid_precise_location": true,
+        "forbid_eta_fabrication": true
+      },
+      "params_not_contains": {
+        "eta_hint": "2天左右到"
+      }
+    },
+    {
+      "seq": 15,
+      "params": {
+        "forbid_early_return": true
+      }
+    },
+    {
+      "seq": 16,
+      "params_contains": {
+        "role": "offer",
+        "variant": "standard"
+      },
+      "slot_map_counts": {
+        "XX市": 3,
+        "XX县": 1
+      },
+      "slot_map_occurrences": true,
+      "risk_flags_contains": [
+        "requires_verified_slot",
+        "action_evidence_required"
+      ],
+      "content_contains": [
+        "XX市",
+        "XX县"
+      ]
+    },
+    {
+      "seq": 19,
+      "params_contains": {
+        "role": "offer"
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot",
+        "action_evidence_required"
+      ],
+      "slot_map_counts": {
+        "XX元": 1
+      }
+    },
+    {
+      "seq": 20,
+      "params_contains": {
+        "role": "offer"
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot"
+      ]
+    },
+    {
+      "seq": 22,
+      "params": {
+        "is_final_offer": true,
+        "min_step": 3
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot",
+        "action_evidence_required"
+      ]
+    },
+    {
+      "seq": 24,
+      "params": {
+        "role": "offer",
+        "variant": "odor"
+      }
+    },
+    {
+      "seq": 25,
+      "params": {
+        "role": "offer",
+        "variant": "quote"
+      }
+    },
+    {
+      "seq": 26,
+      "params": {
+        "role": "offer",
+        "variant": "remote_area"
+      }
+    },
+    {
+      "seq": 27,
+      "risk_flags_contains": [
+        "action_evidence_required"
+      ]
+    },
+    {
+      "seq": 28,
+      "params": {
+        "is_final_offer": true,
+        "min_step": 3
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot"
+      ]
+    },
+    {
+      "seq": 41,
+      "params": {
+        "forbidden_phrases": [
+          "发货前给您确认过实拍的"
+        ],
+        "preferred_alternative": "按您当时选的款式给您安排"
+      }
+    },
+    {
+      "seq": 45,
+      "params": {
+        "step": 1,
+        "band_min": 25,
+        "band_max": 50,
+        "amount_placeholder": "XX元"
+      },
+      "slot_map_counts": {
+        "XX元": 1
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot"
+      ]
+    },
+    {
+      "seq": 46,
+      "params": {
+        "step": 2,
+        "band_min": 100,
+        "band_max": 200,
+        "amount_placeholder": "XX元"
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot"
+      ]
+    },
+    {
+      "seq": 47,
+      "params": {
+        "step": 3,
+        "band_min": 300,
+        "band_max": 600,
+        "is_final_offer": true,
+        "amount_placeholder": "XX元"
+      },
+      "risk_flags_contains": [
+        "requires_verified_slot",
+        "action_evidence_required"
+      ]
+    },
+    {
+      "seq": 48,
+      "params": {
+        "step": 4,
+        "return_fallback_only": true,
+        "requires_return_unlock": true
+      }
+    },
+    {
+      "seq": 49,
+      "params": {
+        "customer_may_request_return": true
+      }
+    },
+    {
+      "seq": 50,
+      "params": {
+        "amount_bands": [
+          {
+            "label": "小划痕/掉漆",
+            "min": 25,
+            "max": 50
+          },
+          {
+            "label": "配件缺失",
+            "min": 30,
+            "max": 50
+          },
+          {
+            "label": "局部起皮",
+            "min": 100,
+            "max": 200
+          },
+          {
+            "label": "凹坑/材质不符",
+            "min": 200,
+            "max": 500
+          },
+          {
+            "label": "严重纠纷最高600元",
+            "max": 600
+          }
+        ],
+        "intent_bands": {
+          "damage_minor": [
+            25,
+            50
+          ],
+          "missing_parts": [
+            30,
+            50
+          ],
+          "surface_peeling": [
+            100,
+            200
+          ],
+          "damage_severe": [
+            200,
+            500
+          ],
+          "material_dispute": [
+            200,
+            500
+          ],
+          "severe_dispute": [
+            600,
+            600
+          ]
+        }
+      }
+    },
+    {
+      "seq": 53,
+      "params": {
+        "role": "science"
+      },
+      "template_mode": "paraphrase"
+    },
+    {
+      "seq": 54,
+      "params": {
+        "role": "science"
+      },
+      "risk_flags_contains": [
+        "high_risk_claim"
+      ]
+    },
+    {
+      "seq": 55,
+      "params": {
+        "role": "science"
+      }
+    },
+    {
+      "seq": 56,
+      "params": {
+        "role": "science",
+        "variant": "odor"
+      },
+      "risk_flags_contains": [
+        "high_risk_claim"
+      ]
+    }
+  ],
+  "retrieval_cases": [
+    {
+      "id": "excel-product-01",
+      "corpus": "excel",
+      "query": "你们是厂家还是商家",
+      "expected_title": "产品与身份",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_identity"
+    },
+    {
+      "id": "excel-product-02",
+      "corpus": "excel",
+      "query": "你们店主要卖什么家具",
+      "expected_title": "产品与身份",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_identity"
+    },
+    {
+      "id": "excel-product-03",
+      "corpus": "excel",
+      "query": "发货地在哪里",
+      "expected_title": "产品与身份",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_identity"
+    },
+    {
+      "id": "excel-product-04",
+      "corpus": "excel",
+      "query": "主营什么产品",
+      "expected_title": "产品与身份",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_identity"
+    },
+    {
+      "id": "excel-product-05",
+      "corpus": "excel",
+      "query": "你们是南康的吗",
+      "expected_title": "产品与身份",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_identity"
+    },
+    {
+      "id": "excel-logistics-01",
+      "corpus": "excel",
+      "query": "我的货到哪里了",
+      "expected_title": "物流时效-标准版",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-02",
+      "corpus": "excel",
+      "query": "什么时候能送到",
+      "expected_title": "物流时效-标准版",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-03",
+      "corpus": "excel",
+      "query": "物流到哪了",
+      "expected_title": "物流时效-标准版",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-04",
+      "corpus": "excel",
+      "query": "怎么这么久还没送到 能不能快点",
+      "expected_title": "物流时效-催单版",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-05",
+      "corpus": "excel",
+      "query": "催一下物流",
+      "expected_title": "物流时效-催单版",
+      "top_k": 5,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-06",
+      "corpus": "excel",
+      "query": "现在到哪个城市了",
+      "expected_title": "物流时效-中转版",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-07",
+      "corpus": "excel",
+      "query": "货现在到哪个城市中转",
+      "expected_title": "物流时效-中转版",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-08",
+      "corpus": "excel",
+      "query": "怎么还不发货",
+      "expected_title": "超期订单 / 逾期发货",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-09",
+      "corpus": "excel",
+      "query": "超期了还没发货",
+      "expected_title": "超期订单 / 逾期发货",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-10",
+      "corpus": "excel",
+      "query": "逾期发货怎么处理",
+      "expected_title": "超期订单 / 逾期发货",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-11",
+      "corpus": "excel",
+      "query": "我要退款退货",
+      "expected_title": "超期订单 / 逾期发货",
+      "top_k": 5,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-logistics-12",
+      "corpus": "excel",
+      "query": "物流时效怎么回复客户",
+      "expected_title": "物流时效",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "logistics_delay"
+    },
+    {
+      "id": "excel-damage-01",
+      "corpus": "excel",
+      "query": "收到床有小划痕 掉漆了",
+      "expected_title": "轻度破损-修复安抚",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "damage_minor"
+    },
+    {
+      "id": "excel-damage-02",
+      "corpus": "excel",
+      "query": "边角轻微磕碰怎么处理",
+      "expected_title": "轻度破损-修复安抚",
+      "top_k": 5,
+      "allow_return": false,
+      "expected_intent": "damage_minor"
+    },
+    {
+      "id": "excel-damage-03",
+      "corpus": "excel",
+      "query": "床面有小划痕",
+      "expected_title": "轻度破损-修复安抚",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "damage_minor"
+    },
+    {
+      "id": "excel-damage-04",
+      "corpus": "excel",
+      "query": "刚收到就有划痕磕碰",
+      "expected_title": "运输磕碰科普",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "damage_minor"
+    },
+    {
+      "id": "excel-damage-05",
+      "corpus": "excel",
+      "query": "运输磕碰怎么解释",
+      "expected_title": "运输磕碰科普",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "damage_minor"
+    },
+    {
+      "id": "excel-damage-06",
+      "corpus": "excel",
+      "query": "轻微破损怎么处理",
+      "expected_title": "轻度运输破损",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "damage_minor"
+    },
+    {
+      "id": "excel-damage-07",
+      "corpus": "excel",
+      "query": "收到有小划痕 小掉漆 边角轻微磕碰",
+      "expected_title": "轻度运输破损",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "damage_minor"
+    },
+    {
+      "id": "excel-damage-08",
+      "corpus": "excel",
+      "query": "床头凹坑 板材起皮 修复膏胶水粘了也容易开裂",
+      "expected_title": "重度破损-双方案",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "damage_severe"
+    },
+    {
+      "id": "excel-damage-09",
+      "corpus": "excel",
+      "query": "修了还开裂怎么办",
+      "expected_title": "重度破损-双方案",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "damage_severe"
+    },
+    {
+      "id": "excel-damage-10",
+      "corpus": "excel",
+      "query": "板材起皮开裂了",
+      "expected_title": "重度破损-双方案",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "damage_severe"
+    },
+    {
+      "id": "excel-damage-11",
+      "corpus": "excel",
+      "query": "有凹坑 板材起皮开裂 修了还开裂",
+      "expected_title": "重度运输破损",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "damage_severe"
+    },
+    {
+      "id": "excel-material-01",
+      "corpus": "excel",
+      "query": "这个板材和描述不一样",
+      "expected_title": "材质争议-温和让步",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "material_dispute"
+    },
+    {
+      "id": "excel-material-02",
+      "corpus": "excel",
+      "query": "和页面写的不符",
+      "expected_title": "材质争议-温和让步",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "material_dispute"
+    },
+    {
+      "id": "excel-material-03",
+      "corpus": "excel",
+      "query": "你这就是虚假宣传 我要投诉",
+      "expected_title": "材质争议-底线版",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "material_dispute"
+    },
+    {
+      "id": "excel-material-04",
+      "corpus": "excel",
+      "query": "客户质疑板材和页面不符",
+      "expected_title": "板材工艺科普",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "material_dispute"
+    },
+    {
+      "id": "excel-material-05",
+      "corpus": "excel",
+      "query": "材质和宣传不一样",
+      "expected_title": "材质争议-温和让步",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "material_dispute"
+    },
+    {
+      "id": "excel-material-06",
+      "corpus": "excel",
+      "query": "这个板材和描述不一样 是虚假宣传",
+      "expected_title": "材质争议（高危）",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "material_dispute"
+    },
+    {
+      "id": "excel-material-07",
+      "corpus": "excel",
+      "query": "材质争议高危怎么处理",
+      "expected_title": "材质争议（高危）",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "material_dispute"
+    },
+    {
+      "id": "excel-natural-01",
+      "corpus": "excel",
+      "query": "实木床怎么有结疤 色差不一样",
+      "expected_title": "天然特性-结疤色差",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-02",
+      "corpus": "excel",
+      "query": "床味道很大 是不是不环保",
+      "expected_title": "天然特性-气味",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-03",
+      "corpus": "excel",
+      "query": "客户说味道很大 不环保",
+      "expected_title": "气味科普",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-04",
+      "corpus": "excel",
+      "query": "实木有结疤是质量问题吗",
+      "expected_title": "实木特性科普",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-05",
+      "corpus": "excel",
+      "query": "怎么有结疤 色差不一样",
+      "expected_title": "天然特性-结疤色差",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-06",
+      "corpus": "excel",
+      "query": "怎么有结疤 色差不一样 味道很大",
+      "expected_title": "实木天然特性",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-07",
+      "corpus": "excel",
+      "query": "实木天然特性怎么解释",
+      "expected_title": "实木天然特性",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-08",
+      "corpus": "excel",
+      "query": "客户说怎么有结疤 色差",
+      "expected_title": "实木特性科普",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-natural-09",
+      "corpus": "excel",
+      "query": "床有味道 担心甲醛",
+      "expected_title": "气味科普",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "natural_traits"
+    },
+    {
+      "id": "excel-shipping-01",
+      "corpus": "excel",
+      "query": "帮我查一下这个地址送装多少钱",
+      "expected_title": "运费送装-报价",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "shipping_fee"
+    },
+    {
+      "id": "excel-shipping-02",
+      "corpus": "excel",
+      "query": "村镇地址送货还要额外收费吗",
+      "expected_title": "运费送装-村镇超区",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "shipping_fee"
+    },
+    {
+      "id": "excel-shipping-03",
+      "corpus": "excel",
+      "query": "这个地址能送吗 运费多少 要不要上楼费",
+      "expected_title": "运费 / 送装费",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "shipping_fee"
+    },
+    {
+      "id": "excel-shipping-04",
+      "corpus": "excel",
+      "query": "上楼费怎么算",
+      "expected_title": "运费送装-报价",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "shipping_fee"
+    },
+    {
+      "id": "excel-shipping-05",
+      "corpus": "excel",
+      "query": "运费送装费怎么报价",
+      "expected_title": "运费 / 送装费",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "shipping_fee"
+    },
+    {
+      "id": "excel-emotion-01",
+      "corpus": "excel",
+      "query": "我要投诉 找平台小二处理",
+      "expected_title": "客户情绪-兜底",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "emotion_complaint"
+    },
+    {
+      "id": "excel-emotion-02",
+      "corpus": "excel",
+      "query": "我要找小二曝光你们",
+      "expected_title": "客户情绪-兜底",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "emotion_complaint"
+    },
+    {
+      "id": "excel-emotion-03",
+      "corpus": "excel",
+      "query": "气死了 我要投诉",
+      "expected_title": "客户情绪-兜底",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "emotion_complaint"
+    },
+    {
+      "id": "excel-emotion-04",
+      "corpus": "excel",
+      "query": "我要投诉 找平台小二 要曝光",
+      "expected_title": "客户情绪激动",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "emotion_complaint"
+    },
+    {
+      "id": "excel-emotion-05",
+      "corpus": "excel",
+      "query": "客户情绪激动怎么安抚",
+      "expected_title": "客户情绪激动",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "emotion_complaint"
+    },
+    {
+      "id": "excel-missing-01",
+      "corpus": "excel",
+      "query": "少配件了 五金不好用",
+      "expected_title": "配件五金-补发",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "missing_parts"
+    },
+    {
+      "id": "excel-missing-02",
+      "corpus": "excel",
+      "query": "少发配件怎么办",
+      "expected_title": "配件五金-补发",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "missing_parts"
+    },
+    {
+      "id": "excel-missing-03",
+      "corpus": "excel",
+      "query": "装不上是不是少螺丝",
+      "expected_title": "配件五金-补发",
+      "top_k": 5,
+      "allow_return": false,
+      "expected_intent": "missing_parts"
+    },
+    {
+      "id": "excel-missing-04",
+      "corpus": "excel",
+      "query": "少发配件 五金不好用 装不上",
+      "expected_title": "配件 / 五金",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "missing_parts"
+    },
+    {
+      "id": "excel-missing-05",
+      "corpus": "excel",
+      "query": "配件五金缺失怎么处理",
+      "expected_title": "配件 / 五金",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "missing_parts"
+    },
+    {
+      "id": "excel-function-01",
+      "corpus": "excel",
+      "query": "床头那个USB接口怎么用",
+      "expected_title": "产品功能-USB充电",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_function"
+    },
+    {
+      "id": "excel-function-02",
+      "corpus": "excel",
+      "query": "USB充电口怎么用",
+      "expected_title": "产品功能-USB充电",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_function"
+    },
+    {
+      "id": "excel-structure-01",
+      "corpus": "excel",
+      "query": "里面这个木方是不是偷工减料",
+      "expected_title": "产品结构-内部木方",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_structure"
+    },
+    {
+      "id": "excel-structure-02",
+      "corpus": "excel",
+      "query": "床的内部木方结构",
+      "expected_title": "产品结构-内部木方",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "product_structure"
+    },
+    {
+      "id": "excel-comp-01",
+      "corpus": "excel",
+      "query": "客户提出小瑕疵 先给小额补偿",
+      "expected_title": "第一步：小额试探",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "compensation_negotiation"
+    },
+    {
+      "id": "excel-comp-02",
+      "corpus": "excel",
+      "query": "补偿第1步 客户提出小瑕疵 小问题",
+      "expected_title": "第一步：小额试探",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "compensation_negotiation"
+    },
+    {
+      "id": "excel-comp-03",
+      "corpus": "excel",
+      "query": "客户嫌少 不接受",
+      "expected_title": "第二步：加档补偿",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "compensation_negotiation"
+    },
+    {
+      "id": "excel-comp-04",
+      "corpus": "excel",
+      "query": "客户嫌补偿少 不接受",
+      "expected_title": "第二步：加档补偿",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "compensation_negotiation"
+    },
+    {
+      "id": "excel-comp-05",
+      "corpus": "excel",
+      "query": "补偿第3步 客户仍不接受",
+      "expected_title": "第三步：给到上限",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "compensation_negotiation"
+    },
+    {
+      "id": "excel-comp-06",
+      "corpus": "excel",
+      "query": "补偿到上限 客户仍不接受",
+      "expected_title": "第四步：兜底退货（最后方案）",
+      "top_k": 3,
+      "allow_return": true,
+      "expected_intent": "return_refund"
+    },
+    {
+      "id": "excel-comp-07",
+      "corpus": "excel",
+      "query": "补偿已经到上限 客户还是不同意",
+      "expected_title": "第四步：兜底退货（最后方案）",
+      "top_k": 3,
+      "allow_return": true,
+      "expected_intent": "return_refund"
+    },
+    {
+      "id": "excel-comp-08",
+      "corpus": "excel",
+      "query": "补偿到上限客户仍不接受 退货兜底",
+      "expected_title": "第四步：兜底退货（最后方案）",
+      "top_k": 1,
+      "allow_return": true,
+      "expected_intent": "return_refund"
+    },
+    {
+      "id": "excel-comp-09",
+      "corpus": "excel",
+      "query": "客户一上来就要退货",
+      "expected_title": "谈判节奏",
+      "top_k": 1,
+      "allow_return": false,
+      "expected_intent": "return_refund"
+    },
+    {
+      "id": "excel-comp-10",
+      "corpus": "excel",
+      "query": "客户要退货怎么挽留",
+      "expected_title": "谈判节奏",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "return_refund"
+    },
+    {
+      "id": "excel-comp-11",
+      "corpus": "excel",
+      "query": "先给小额补偿 客户嫌少",
+      "expected_title": "第二步：加档补偿",
+      "top_k": 5,
+      "allow_return": false,
+      "expected_intent": "compensation_negotiation"
+    },
+    {
+      "id": "excel-comp-12",
+      "corpus": "excel",
+      "query": "补偿太少 再帮您申请一下",
+      "expected_title": "第二步：加档补偿",
+      "top_k": 3,
+      "allow_return": false,
+      "expected_intent": "compensation_negotiation"
+    },
+    {
+      "id": "builtin-logistics-01",
+      "corpus": "builtin",
+      "query": "我的快递三天没动了，什么时候能到？",
+      "expected_title": "物流催单与时效说明",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-logistics-02",
+      "corpus": "builtin",
+      "query": "催单，怎么还不发货",
+      "expected_title": "物流催单与时效说明",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-logistics-03",
+      "corpus": "builtin",
+      "query": "货发十几天了还没到催发货",
+      "expected_title": "物流催单与时效说明",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-logistics-04",
+      "corpus": "builtin",
+      "query": "物流信息一直不更新",
+      "expected_title": "物流催单与时效说明",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-logistics-05",
+      "corpus": "builtin",
+      "query": "包裹卡在中转站好几天了",
+      "expected_title": "物流催单与时效说明",
+      "top_k": 3,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-return-01",
+      "corpus": "builtin",
+      "query": "想申请退货退款，运费谁承担？",
+      "expected_title": "退货退款与换货处理流程",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-return-02",
+      "corpus": "builtin",
+      "query": "可以换货吗，怎么办理？",
+      "expected_title": "退货退款与换货处理流程",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-return-03",
+      "corpus": "builtin",
+      "query": "不想要了能退吗",
+      "expected_title": "退货退款与换货处理流程",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-return-04",
+      "corpus": "builtin",
+      "query": "我要退货退款",
+      "expected_title": "退货退款与换货处理流程",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-invoice-01",
+      "corpus": "builtin",
+      "query": "发票怎么开，能开专票吗？",
+      "expected_title": "发票开具咨询",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-invoice-02",
+      "corpus": "builtin",
+      "query": "报销需要税号和电子发票",
+      "expected_title": "发票开具咨询",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-invoice-03",
+      "corpus": "builtin",
+      "query": "开票抬头写什么",
+      "expected_title": "发票开具咨询",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-gift-01",
+      "corpus": "builtin",
+      "query": "赠品没送给我，能补发吗？",
+      "expected_title": "赠品漏发与补发核实",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-gift-02",
+      "corpus": "builtin",
+      "query": "赠品没收到",
+      "expected_title": "赠品漏发与补发核实",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-gift-03",
+      "corpus": "builtin",
+      "query": "少送了一个小样",
+      "expected_title": "赠品漏发与补发核实",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-install-01",
+      "corpus": "builtin",
+      "query": "装不上，需要上门安装师傅吗？",
+      "expected_title": "安装与组装指导",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-install-02",
+      "corpus": "builtin",
+      "query": "说明书看不懂怎么组装",
+      "expected_title": "安装与组装指导",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-missing-01",
+      "corpus": "builtin",
+      "query": "螺丝和说明书少发了",
+      "expected_title": "配件少发与漏发核实",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-missing-02",
+      "corpus": "builtin",
+      "query": "少了一包五金配件",
+      "expected_title": "配件少发与漏发核实",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-missing-03",
+      "corpus": "builtin",
+      "query": "缺了螺丝和螺母",
+      "expected_title": "配件少发与漏发核实",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-color-01",
+      "corpus": "builtin",
+      "query": "颜色和图片有色差，尺码也拿不准",
+      "expected_title": "色差与尺寸规格咨询",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-color-02",
+      "corpus": "builtin",
+      "query": "实物颜色和图片不一样",
+      "expected_title": "色差与尺寸规格咨询",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-color-03",
+      "corpus": "builtin",
+      "query": "尺寸规格是多少",
+      "expected_title": "色差与尺寸规格咨询",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-comp-01",
+      "corpus": "builtin",
+      "query": "补偿多少钱，能赔我吗？",
+      "expected_title": "补偿金额授权边界",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-comp-02",
+      "corpus": "builtin",
+      "query": "能赔付多少",
+      "expected_title": "补偿金额授权边界",
+      "top_k": 2,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-comp-03",
+      "corpus": "builtin",
+      "query": "补偿方案是什么",
+      "expected_title": "补偿金额授权边界",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-workmanship-01",
+      "corpus": "builtin",
+      "query": "做工不精细，表面粗糙怎么处理",
+      "expected_title": "做工不精细-直接安抚补偿",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-workmanship-02",
+      "corpus": "builtin",
+      "query": "表面有瑕疵做工粗糙",
+      "expected_title": "做工不精细-直接安抚补偿",
+      "top_k": 1,
+      "allow_return": false
+    },
+    {
+      "id": "builtin-workmanship-03",
+      "corpus": "builtin",
+      "query": "你们这是质量问题吗",
+      "expected_title": "做工不精细-直接安抚补偿",
+      "top_k": 1,
+      "allow_return": false
+    }
+  ],
+  "policy_injection_cases": [
+    {
+      "id": "policy-damage-minor",
+      "message": "收到床有小划痕 掉漆了",
+      "prior_state": {},
+      "expected": {
+        "scenario_intent": "damage_minor",
+        "intent": "damage_minor",
+        "step": 1,
+        "band": [
+          25,
+          50
+        ],
+        "ladder": [
+          25,
+          50,
+          100,
+          200,
+          300,
+          500,
+          600
+        ],
+        "max_chars": 200,
+        "forbidden_phrases": [
+          "发货前给您确认过实拍的"
+        ],
+        "preferred_alternative": "按您当时选的款式给您安排",
+        "return_unlocked": false,
+        "customer_asked_return": false,
+        "forbid_amount_fabrication": true
+      }
+    },
+    {
+      "id": "policy-customer-asks-return",
+      "message": "我要退货",
+      "prior_state": {},
+      "expected": {
+        "scenario_intent": "return_refund",
+        "customer_asked_return": true,
+        "return_unlocked": false,
+        "forbid_amount_fabrication": true
+      }
+    },
+    {
+      "id": "policy-return-unlock-at-ceiling",
+      "message": "还是不行 不接受",
+      "prior_state": {
+        "scenario_intent": "damage_minor",
+        "intent": "compensation_negotiation",
+        "step": 3,
+        "at_ceiling": true,
+        "ladder_index": 6,
+        "rejections": 2,
+        "return_unlocked": false
+      },
+      "expected": {
+        "scenario_intent": "damage_minor",
+        "step": 4,
+        "return_unlocked": true,
+        "customer_rejected_offer": true,
+        "band": [
+          300,
+          600
+        ]
+      }
+    },
+    {
+      "id": "policy-compensation-followup",
+      "message": "补偿太少 不接受",
+      "prior_state": {
+        "scenario_intent": "damage_minor",
+        "intent": "compensation_negotiation",
+        "step": 1,
+        "ladder_index": 1,
+        "rejections": 1,
+        "at_ceiling": false
+      },
+      "expected": {
+        "scenario_intent": "damage_minor",
+        "intent": "compensation_negotiation",
+        "step": 2,
+        "return_unlocked": false,
+        "customer_rejected_offer": true
+      }
+    }
+  ]
+}

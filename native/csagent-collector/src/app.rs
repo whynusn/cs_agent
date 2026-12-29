@@ -427,32 +427,76 @@ fn renderer_loop(
 
 fn post_loop(queue: Arc<EventQueue>, sender: Sender, running: Arc<AtomicBool>) {
     while running.load(Ordering::SeqCst) {
-        let Some(event) = queue.try_dequeue() else {
+        let Some(first) = queue.try_dequeue() else {
             if sleep_interruptible(&running, 100) {
                 return;
             }
             continue;
         };
-        let source = event_source(&event);
-        match sender.send(std::slice::from_ref(&event)) {
-            Ok(_) => {
-                queue.delete(&event.event_id);
-                logging::info(
-                    "event.posted",
-                    &[("event_id", &event.event_id), ("source", &source)],
-                );
+        let max_events = sender.batch_max_events();
+        let mut batch = vec![first];
+        if max_events > 1 {
+            let deadline = Instant::now() + Duration::from_millis(sender.batch_max_wait_ms());
+            loop {
+                let more = queue.try_dequeue_batch(max_events - batch.len());
+                if !more.is_empty() {
+                    batch.extend(more);
+                    if batch.len() >= max_events {
+                        break;
+                    }
+                    continue;
+                }
+                if Instant::now() >= deadline || sleep_interruptible(&running, 2) {
+                    break;
+                }
+            }
+        }
+        match sender.send_batch(&batch) {
+            Ok(response) => {
+                let rejected_ids: std::collections::HashSet<&str> = response
+                    .rejected
+                    .iter()
+                    .map(|item| item.event_id.as_str())
+                    .collect();
+                for event in &batch {
+                    if rejected_ids.contains(event.event_id.as_str()) {
+                        logging::warn(
+                            "event.rejected",
+                            &[
+                                ("event_id", &event.event_id),
+                                ("source", &event_source(event)),
+                                ("batch_size", &batch.len().to_string()),
+                            ],
+                        );
+                        continue;
+                    }
+                    queue.delete(&event.event_id);
+                    logging::info(
+                        "event.posted",
+                        &[
+                            ("event_id", &event.event_id),
+                            ("source", &event_source(event)),
+                            ("batch_size", &batch.len().to_string()),
+                        ],
+                    );
+                }
             }
             Err(error) => {
                 metrics::global().record_post_retry();
-                logging::warn(
-                    "event.post_failed",
-                    &[
-                        ("event_id", &event.event_id),
-                        ("source", &source),
-                        ("error", &error.to_string()),
-                    ],
-                );
-                queue.requeue(event);
+                for event in &batch {
+                    logging::warn(
+                        "event.post_failed",
+                        &[
+                            ("event_id", &event.event_id),
+                            ("source", &event_source(event)),
+                            ("batch_size", &batch.len().to_string()),
+                            ("error", &error.to_string()),
+                        ],
+                    );
+                }
+                for event in batch {
+                    queue.requeue(event);
+                }
                 if sleep_interruptible(&running, sender.retry_delay_ms()) {
                     return;
                 }
@@ -547,4 +591,160 @@ fn event_source(event: &csagent_proto::PlatformEvent) -> String {
         .and_then(|value| value.as_str())
         .unwrap_or("unknown")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csagent_proto::{
+        Actor, EventBatchRequest, EventBatchResponse, MessageContent, PlatformEvent,
+        PlatformEventPayload,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn event(id: &str) -> PlatformEvent {
+        PlatformEvent {
+            schema_version: csagent_proto::PROTOCOL_VERSION.to_string(),
+            event_id: id.to_string(),
+            message_type: "platform.message.created".to_string(),
+            producer: "csagent-native-collector".to_string(),
+            producer_instance: "test".to_string(),
+            trace_id: None,
+            causation_id: None,
+            occurred_at: "2026-01-01T00:00:00.000Z".to_string(),
+            sent_at: "2026-01-01T00:00:00.000Z".to_string(),
+            sequence: 1,
+            idempotency_key: id.to_string(),
+            payload: PlatformEventPayload {
+                platform: "taobao".to_string(),
+                shop_id: "shop-1".to_string(),
+                account_id: Some("op-1".to_string()),
+                buyer_id: None,
+                customer_profile: None,
+                conversation_id: Some("conv-1".to_string()),
+                actor: Some(Actor {
+                    actor_type: "customer".to_string(),
+                    id: "buyer-1".to_string(),
+                }),
+                message: Some(MessageContent {
+                    source_message_id: id.to_string(),
+                    message_type: "text".to_string(),
+                    text: "hello".to_string(),
+                    attachments: None,
+                }),
+                order: None,
+                logistics: None,
+                source: None,
+            },
+        }
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).expect("read request");
+            assert!(read > 0, "connection closed before headers");
+            raw.extend_from_slice(&buffer[..read]);
+            if let Some(index) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).expect("read body");
+            assert!(read > 0, "connection closed before body");
+            raw.extend_from_slice(&buffer[..read]);
+        }
+        raw[header_end..header_end + content_length].to_vec()
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "csagent-app-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn post_loop_sends_queued_events_as_one_batch_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().expect("local addr");
+        let (batch_tx, batch_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let body = read_request(&mut stream);
+            let request: EventBatchRequest = serde_json::from_slice(&body).expect("batch request");
+            let accepted: Vec<String> = request
+                .events
+                .iter()
+                .map(|item| item.event_id.clone())
+                .collect();
+            let response = EventBatchResponse {
+                batch_id: "batch-test".to_string(),
+                accepted,
+                duplicates: Vec::new(),
+                rejected: Vec::new(),
+                server_time: "2026-01-01T00:00:00.000Z".to_string(),
+            };
+            let response_body = serde_json::to_vec(&response).expect("response serializes");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            )
+            .expect("write headers");
+            stream.write_all(&response_body).expect("write body");
+            batch_tx.send(request).expect("send parsed batch");
+        });
+
+        let root = temp_dir("batch-post");
+        let outbox = Arc::new(OutboxStore::new(&root, 10, 1024 * 1024));
+        let queue = Arc::new(EventQueue::new(outbox.clone()));
+        for id in ["evt-1", "evt-2", "evt-3"] {
+            queue.enqueue_persisted(event(id));
+        }
+        let mut config = CollectorConfig::load(&[]);
+        config.server_url = format!("http://{address}");
+        config.collector_token = "test-token".to_string();
+        config.shop_id = "shop-1".to_string();
+        config.http_timeout_ms = 2_000;
+        config.post_batch_max_events = 50;
+        config.post_batch_max_wait_ms = 0;
+        let sender = Sender::new(config, outbox.clone());
+        let running = Arc::new(AtomicBool::new(true));
+        let post_running = running.clone();
+        let post_queue = queue.clone();
+        let worker = std::thread::spawn(move || post_loop(post_queue, sender, post_running));
+
+        let batch = batch_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch reaches mock server");
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .map(|item| item.event_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["evt-1", "evt-2", "evt-3"]
+        );
+        server.join().expect("mock server exits");
+        running.store(false, Ordering::SeqCst);
+        worker.join().expect("post loop exits");
+        assert_eq!(outbox.stats().files, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

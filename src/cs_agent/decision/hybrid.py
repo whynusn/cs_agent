@@ -433,6 +433,17 @@ class HybridDecisionService:
         collected: list[Any] = []
         seen_calls: set[str] = set()
 
+        if (
+            llm_available
+            and not include_knowledge_tool
+            and relevant_tools
+            and all(getattr(tool, "prefetch", False) for tool in relevant_tools)
+        ):
+            results = await self.tool_registry.execute(
+                tool_ctx, names=[t.name for t in relevant_tools][: self.max_tool_calls]
+            )
+            return [r.as_dict() for r in results], signals
+
         if not llm_available:
             # Offline deterministic pre-selection so read-only snapshots remain
             # available in local_grounded mode.
@@ -1244,7 +1255,12 @@ class HybridDecisionService:
             ]
             offers.extend(step_units[:1])
         # Add scenario offer templates from candidates (and from pool if BM25 missed).
-        pool_templates = [u for u in candidates if u.kind == "template" and u.params.get("role") != "science"]
+        pool_templates = [
+            u for u in candidates
+            if u.kind == "template"
+            and u.params.get("role") != "science"
+            and u.intent in relevant_intents
+        ]
         pool_templates += [
             u for u in retrieve_by_intent(all_units, scenario, kind="template", limit=5)
             if u.params.get("role") != "science"
@@ -1272,7 +1288,11 @@ class HybridDecisionService:
                 break
 
         for unit in candidates:
-            if unit.kind == "template" and (unit.params.get("role") == "science" or unit.template_mode == "paraphrase"):
+            if (
+                unit.kind == "template"
+                and unit.intent in relevant_intents
+                and (unit.params.get("role") == "science" or unit.template_mode == "paraphrase")
+            ):
                 science.append(unit)
         if not science and scenario in {"damage_minor", "material_dispute", "natural_traits"}:
             science = retrieve_by_intent(all_units, scenario, kind="template", limit=4)

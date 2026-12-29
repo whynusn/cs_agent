@@ -45,8 +45,9 @@ impl Sender {
         }
     }
 
-    /// Submit one batch. Failed batches are stored as one JSON file.
-    pub fn send(&self, events: &[PlatformEvent]) -> Result<EventBatchResponse, SendError> {
+    /// Submit one batch, returning the server acknowledgement even when some
+    /// events were rejected (rejected events stay persisted in the outbox).
+    pub fn send_batch(&self, events: &[PlatformEvent]) -> Result<EventBatchResponse, SendError> {
         if events.is_empty() {
             return Ok(EventBatchResponse {
                 batch_id: "empty".to_string(),
@@ -66,7 +67,18 @@ impl Sender {
             events: events.to_vec(),
         };
         let body = serde_json::to_vec(&request)?;
-        let response = self.post_json("/v1/platform/events/batch", &body, events)?;
+        self.post_batch_json(&body, events)
+    }
+
+    /// Submit one batch, treating any rejected event as a delivery error.
+    pub fn send(&self, events: &[PlatformEvent]) -> Result<EventBatchResponse, SendError> {
+        let response = self.send_batch(events)?;
+        if let Some(rejected) = response.rejected.first() {
+            return Err(SendError::Rejected {
+                event_id: rejected.event_id.clone(),
+                code: rejected.code.clone(),
+            });
+        }
         Ok(response)
     }
 
@@ -82,15 +94,39 @@ impl Sender {
         self.config.retry_delay_ms
     }
 
-    fn post_json(
+    /// Maximum events coalesced into one local batch POST.
+    pub fn batch_max_events(&self) -> usize {
+        self.config.post_batch_max_events.max(1)
+    }
+
+    /// Short coalescing window used to gather bursts into one batch.
+    pub fn batch_max_wait_ms(&self) -> u64 {
+        self.config.post_batch_max_wait_ms
+    }
+
+    fn post_batch_json(
         &self,
-        path: &str,
         body: &[u8],
         events: &[PlatformEvent],
     ) -> Result<EventBatchResponse, SendError> {
         metrics::global().record_post_attempt();
-        match self.post_json_raw(path, body) {
-            Ok(bytes) => self.parse_response(&bytes, events),
+        match self.post_json_raw("/v1/platform/events/batch", body) {
+            Ok(bytes) => match serde_json::from_slice::<EventBatchResponse>(&bytes) {
+                Ok(response) => {
+                    if response.rejected.is_empty() {
+                        metrics::global().record_post_success();
+                    } else {
+                        metrics::global().record_post_failure();
+                        self.persist_rejected(events, &response);
+                    }
+                    Ok(response)
+                }
+                Err(error) => {
+                    metrics::global().record_post_failure();
+                    self.persist_failed(events, &error.to_string())?;
+                    Err(error.into())
+                }
+            },
             Err(error) => {
                 metrics::global().record_post_failure();
                 self.persist_failed(events, &error.to_string())?;
@@ -99,6 +135,20 @@ impl Sender {
         }
     }
 
+    fn persist_rejected(&self, events: &[PlatformEvent], response: &EventBatchResponse) {
+        let rejected_ids: std::collections::HashSet<&str> = response
+            .rejected
+            .iter()
+            .map(|item| item.event_id.as_str())
+            .collect();
+        for event in events {
+            if rejected_ids.contains(event.event_id.as_str()) {
+                self.outbox.save(event);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn parse_response(
         &self,
         bytes: &[u8],
@@ -116,7 +166,7 @@ impl Sender {
                     event_id: rejected.event_id.clone(),
                     code: rejected.code.clone(),
                 };
-                self.persist_failed(events, &error.to_string())?;
+                self.persist_rejected(events, &response);
                 Err(error)
             }
             Err(error) => {
@@ -235,6 +285,40 @@ mod tests {
         config.server_url = "http://127.0.0.1:1".to_string();
         let outbox = Arc::new(OutboxStore::new(root, 10, 1024 * 1024));
         (Sender::new(config, outbox.clone()), outbox)
+    }
+
+    #[test]
+    fn mixed_batch_rejection_persists_only_rejected_events() {
+        let root = temp_dir("mixed-reject");
+        let (sender, outbox) = sender_and_outbox(&root);
+        let good = event("evt-good");
+        let bad = event("evt-bad");
+        let body = serde_json::json!({
+            "batch_id": "batch-mixed",
+            "accepted": ["evt-good"],
+            "duplicates": [],
+            "rejected": [RejectedEvent {
+                event_id: "evt-bad".to_string(),
+                code: "VALIDATION_ERROR".to_string(),
+                message: "payload is invalid".to_string(),
+            }],
+            "server_time": "2026-11-27T00:00:00.000Z",
+        });
+
+        let error = sender
+            .parse_response(
+                &serde_json::to_vec(&body).expect("ack serializes"),
+                &[good.clone(), bad.clone()],
+            )
+            .expect_err("a rejected event is not successful delivery");
+
+        assert!(matches!(
+            error,
+            SendError::Rejected { event_id, code }
+                if event_id == "evt-bad" && code == "VALIDATION_ERROR"
+        ));
+        assert_eq!(outbox.load(), vec![bad]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

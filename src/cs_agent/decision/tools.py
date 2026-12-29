@@ -139,6 +139,7 @@ class AgentTool(ABC):
     description: str = ""
     timeout_seconds: float = 5.0
     parameters: dict[str, Any] = {"type": "object", "properties": {}}
+    prefetch: bool = False
 
     def should_run(self, context: ToolContext) -> bool:
         """Return whether this tool is relevant to the current decision."""
@@ -190,6 +191,7 @@ class FunctionTool(AgentTool):
         should_run: ToolPredicate | None = None,
         timeout_seconds: float = 5.0,
         parameters: dict[str, Any] | None = None,
+        prefetch: bool = False,
     ) -> None:
         self.name = name
         self.description = description
@@ -197,6 +199,7 @@ class FunctionTool(AgentTool):
         self._should_run = should_run
         self.timeout_seconds = timeout_seconds
         self.parameters = parameters or {"type": "object", "properties": {}}
+        self.prefetch = prefetch
         self._func_takes_args = _accepts_args(func)
 
     def should_run(self, context: ToolContext) -> bool:
@@ -473,6 +476,7 @@ def _builtin_tools() -> list[AgentTool]:
             func=_order_fact_lookup,
             should_run=_order_fact_should_run,
             timeout_seconds=2.0,
+            prefetch=True,
             parameters={
                 "type": "object",
                 "properties": {

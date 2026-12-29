@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
@@ -44,12 +45,52 @@ class SQLiteStore:
 
     def __init__(self, database_path: Path) -> None:
         self._lock = RLock()
+        self._tx_depth = 0
         self._connection = sqlite3.connect(database_path, check_same_thread=False, timeout=5)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA busy_timeout=5000")
         self._connection.execute("PRAGMA foreign_keys=ON")
+        self._connection.execute("PRAGMA synchronous=NORMAL")
         self._create_schema()
+
+    @contextmanager
+    def _write(self):
+        """Run one write context, committing only at the outermost boundary."""
+
+        with self._lock:
+            outer = self._tx_depth == 0
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if outer:
+                    self._connection.rollback()
+                raise
+            else:
+                self._tx_depth -= 1
+                if outer:
+                    self._connection.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Group multiple store writes into one atomic savepoint-backed transaction."""
+
+        with self._lock:
+            self._tx_depth += 1
+            name = f"cs_agent_tx_{self._tx_depth}"
+            self._connection.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                self._connection.execute(f"ROLLBACK TO {name}")
+                self._connection.execute(f"RELEASE {name}")
+                self._tx_depth -= 1
+                raise
+            else:
+                self._connection.execute(f"RELEASE {name}")
+                self._tx_depth -= 1
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -74,7 +115,7 @@ class SQLiteStore:
         return SessionService(self)
 
     def _create_schema(self) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS knowledge_units (
@@ -491,7 +532,7 @@ class SQLiteStore:
             raw = "\n".join(parts)
             unit = unit.model_copy(update={"source_key": self._semantic_key(unit.tenant_id, raw)})
         fingerprint = self._knowledge_content_fingerprint(unit)
-        with self._lock, self._connection:
+        with self._write():
             previous: KnowledgeUnit | None = None
             if unit.source_key:
                 row = self._connection.execute(
@@ -568,7 +609,7 @@ class SQLiteStore:
     def knowledge_snapshot_id(self, tenant_id: str = "default") -> str:
         """Return a content-addressed snapshot id for published tenant knowledge."""
 
-        with self._lock, self._connection:
+        with self._write():
             rows = self._connection.execute(
                 "SELECT knowledge_id, payload FROM knowledge_units WHERE tenant_id = ? AND status = 'published' ORDER BY knowledge_id",
                 (tenant_id,),
@@ -654,7 +695,7 @@ class SQLiteStore:
     def set_setting(self, key: str, value: str) -> None:
         """Persist a runtime setting atomically."""
 
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 "INSERT OR REPLACE INTO runtime_settings (setting_key, setting_value) VALUES (?, ?)",
                 (key, value),
@@ -667,7 +708,7 @@ class SQLiteStore:
 
         now = datetime.now(UTC).isoformat()
         endpoint = {**endpoint, "created_at": endpoint.get("created_at") or now, "updated_at": now}
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 INSERT OR REPLACE INTO llm_endpoints (
@@ -712,7 +753,7 @@ class SQLiteStore:
         return [self._llm_endpoint_dict(row) for row in rows]
 
     def delete_llm_endpoint(self, endpoint_id: str) -> bool:
-        with self._lock, self._connection:
+        with self._write():
             cursor = self._connection.execute("DELETE FROM llm_endpoints WHERE endpoint_id = ?", (endpoint_id,))
         return cursor.rowcount == 1
 
@@ -736,7 +777,7 @@ class SQLiteStore:
         from datetime import UTC, datetime
         from uuid import uuid4
 
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 INSERT INTO llm_calls (
@@ -784,7 +825,7 @@ class SQLiteStore:
     def save_knowledge_proposal(self, proposal: dict[str, Any]) -> dict[str, Any]:
         """Persist one knowledge proposal."""
 
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 INSERT INTO knowledge_proposals (
@@ -837,7 +878,7 @@ class SQLiteStore:
         decided_by: str,
         applied_knowledge_id: str | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 UPDATE knowledge_proposals
@@ -851,7 +892,7 @@ class SQLiteStore:
             # Keep the review result linked in the proposed object for the console.
             payload = json.loads(proposal["proposed_payload"])
             payload["applied_knowledge_id"] = applied_knowledge_id
-            with self._lock, self._connection:
+            with self._write():
                 self._connection.execute(
                     "UPDATE knowledge_proposals SET proposed_payload = ? WHERE proposal_id = ?",
                     (json.dumps(payload, ensure_ascii=False), proposal_id),
@@ -862,7 +903,7 @@ class SQLiteStore:
     def save_event(self, event: PlatformEvent) -> bool:
         """Save a legacy event and return whether it was newly inserted."""
 
-        with self._lock, self._connection:
+        with self._write():
             cursor = self._connection.execute(
                 """
                 INSERT OR IGNORE INTO platform_events
@@ -892,7 +933,7 @@ class SQLiteStore:
 
         event_id = str(envelope["event_id"])
         payload = envelope.get("payload") or {}
-        with self._lock:
+        with self._write():
             existing = self._connection.execute(
                 "SELECT event_id FROM platform_events WHERE event_id = ?", (event_id,)
             ).fetchone()
@@ -932,7 +973,6 @@ class SQLiteStore:
                     now,
                 ),
             )
-            self._connection.commit()
             return True, None
 
     def get_event_row(self, event_id: str) -> dict[str, Any] | None:
@@ -947,7 +987,7 @@ class SQLiteStore:
         return str(row["status"]) if row else None
 
     def set_event_status(self, event_id: str, status: str, error: str | None = None) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 UPDATE platform_events
@@ -973,7 +1013,7 @@ class SQLiteStore:
     def bind_event_session(self, event_id: str, session_id: str, session_key: str) -> None:
         """Bind a stored event to its resolved canonical session."""
 
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 "UPDATE platform_events SET session_id = ?, session_key = ? WHERE event_id = ?",
                 (session_id, session_key, event_id),
@@ -982,7 +1022,7 @@ class SQLiteStore:
     def save_dead_letter(
         self, event_id: str, payload: dict[str, Any], error_code: str, error_message: str
     ) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 INSERT INTO event_dead_letters (event_id, payload, error_code, error_message, failed_at)
@@ -1017,11 +1057,11 @@ class SQLiteStore:
         return _row_dict(row)
 
     def delete_dead_letter(self, event_id: str) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute("DELETE FROM event_dead_letters WHERE event_id = ?", (event_id,))
 
     def increment_dead_letter_replay(self, event_id: str) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 "UPDATE event_dead_letters SET replay_attempts = replay_attempts + 1 WHERE event_id = ?",
                 (event_id,),
@@ -1040,7 +1080,7 @@ class SQLiteStore:
         payload: dict[str, Any],
     ) -> None:
         now = _utc_now().isoformat()
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 INSERT INTO sessions (
@@ -1331,14 +1371,14 @@ class SQLiteStore:
         return items
 
     def touch_session(self, session_id: str) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 "UPDATE sessions SET last_seen_at = ? WHERE session_id = ?",
                 (_utc_now().isoformat(), session_id),
             )
 
     def update_session_state(self, session_id: str, state: str) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute("UPDATE sessions SET state = ? WHERE session_id = ?", (state, session_id))
 
     def get_session_by_key(self, session_key: str) -> dict[str, Any] | None:
@@ -1362,7 +1402,7 @@ class SQLiteStore:
         revision continuity while rebinding the external identity.
         """
 
-        with self._lock, self._connection:
+        with self._write():
             owner = self._connection.execute(
                 "SELECT session_id FROM sessions WHERE session_key = ?", (session_key,)
             ).fetchone()
@@ -1391,7 +1431,7 @@ class SQLiteStore:
     def merge_session_payload(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         """Shallow-merge keys into sessions.payload under the store lock."""
 
-        with self._lock, self._connection:
+        with self._write():
             row = self._connection.execute(
                 "SELECT payload FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
@@ -1412,7 +1452,7 @@ class SQLiteStore:
 
     def bump_session_revision(self, session_id: str, occurred_at: str | None = None) -> int:
         now = occurred_at or _utc_now().isoformat()
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 UPDATE sessions
@@ -1442,7 +1482,7 @@ class SQLiteStore:
         payload: dict[str, Any],
         trace_id: str | None = None,
     ) -> bool:
-        with self._lock, self._connection:
+        with self._write():
             existing = self._connection.execute(
                 "SELECT 1 FROM session_messages WHERE event_id = ?", (event_id,)
             ).fetchone()
@@ -1566,7 +1606,7 @@ class SQLiteStore:
         return items
 
     def move_session_messages(self, source_session_id: str, target_session_id: str) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 "UPDATE session_messages SET session_id = ? WHERE session_id = ?",
                 (target_session_id, source_session_id),
@@ -1578,7 +1618,7 @@ class SQLiteStore:
             )
 
     def delete_session(self, session_id: str) -> None:
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
 
     def add_audit(
@@ -1592,7 +1632,7 @@ class SQLiteStore:
     ) -> None:
         from uuid import uuid4
 
-        with self._lock, self._connection:
+        with self._write():
             self._connection.execute(
                 """
                 INSERT INTO audit_logs (audit_id, actor, action, object_type, object_id, details, created_at)
@@ -1635,7 +1675,7 @@ class SQLiteStore:
         decision_id = f"dec_{uuid4().hex}"
         created_at = _utc_now().isoformat()
         try:
-            with self._lock, self._connection:
+            with self._write():
                 self._connection.execute(
                     """
                     INSERT INTO decisions (decision_id, session_id, input_revision, policy_version, status, result, trace_id, created_at)
@@ -1696,7 +1736,7 @@ class SQLiteStore:
         push_id = f"push_{uuid4().hex}"
         created_at = _utc_now().isoformat()
         stored_payload = dict(payload)
-        with self._lock, self._connection:
+        with self._write():
             # Use a dedicated monotonic counter, not COUNT(*).  Historical push
             # cleanup must never make a later push reuse an older sequence.
             self._connection.execute(
@@ -1833,7 +1873,7 @@ class SQLiteStore:
         return list(reversed(self._attach_cursor(rows)))
 
     def acknowledge_overlay_push(self, push_id: str, action: str | None = None) -> bool:
-        with self._lock, self._connection:
+        with self._write():
             cursor = self._connection.execute(
                 "UPDATE overlay_pushes SET acknowledged_at = ? WHERE push_id = ? AND acknowledged_at IS NULL",
                 (_utc_now().isoformat(), push_id),
@@ -1946,7 +1986,7 @@ class SQLiteStore:
                 "context_revision": revision,
                 "updated_at": _utc_now().isoformat(),
             }
-            with self._connection:
+            with self._write():
                 if legacy_row is not None:
                     self._connection.execute(
                         """
@@ -2026,7 +2066,7 @@ class SQLiteStore:
         from uuid import uuid4
 
         created_at = _utc_now().isoformat()
-        with self._lock, self._connection:
+        with self._write():
             for entry in entries:
                 self._connection.execute(
                     """

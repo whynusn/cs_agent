@@ -1,247 +1,160 @@
 # CS Agent
 
-Windows-first customer service decision assistant.
+**给客服生成有依据的回复草稿并悬浮提示。**
 
-The active Qianniu ingestion path is the **local message collector**. The collector runs beside the Qianniu PC client, collects locally available buyer message events, and posts normalized events to this service. Browser workbench capture, direct IM WebSocket, ACCS H5, and official TOP API adapters were removed from the codebase because they were not reliable paths for current buyer messages.
+客服在千牛里点开哪个买家会话，悬浮窗就显示哪个会话的回复草稿——附带店铺规则依据、风险提示和需要人工确认的项；客服确认、按需填写授权金额或物流槽位、复制后自己发送。系统不接管千牛、不自动发送、不替客服做金额决定。
 
-The living full-system architecture page is [docs/architecture.html](docs/architecture.html).
-
-## Core flow
+## 三角色协作
 
 ```text
-Qianniu PC client
-  → csagent-collector.exe (UIA/file/UDP triggers + bounded memory scan)
-  → POST events → csagent-agent.exe (local SQLite store + focus + native overlay)
-  → T4 uplink: relay outbox → POST /v1/platform/events/batch
-  → decision server (FastAPI + hybrid runtime): sessions, scheduler, decisions
-  → T5 drafts: /v1/overlay/ws pushes → agent local cache → overlay card
-  → T7 focus report: POST /v1/agent/focus-history (batched, async)
+采集 Capture（客户机）          决策 Decision（服务端）           呈现 Present（客户机）
+┌──────────────────────┐       ┌──────────────────────────┐     ┌──────────────────────────┐
+│ 千牛客户端            │       │ 事件接入与会话（revision） │     │ 焦点裁决（app.log 主通道）│
+│   ↓ 内存/日志/渲染进程 │       │   ↓                      │     │   ↓                      │
+│ csagent-collector.exe │──T3──▶│ 调度器（合并/防陈旧/兜底） │     │ 本地推送缓存（T5 WS）     │
+│   ↓ 标准事件 v1       │       │   ↓                      │     │   ↓                      │
+│ csagent-agent.exe     │──T4──▶│ Hybrid 运行时             │     │ 原生悬浮窗 v2            │
+│   本地 SQLite/outbox  │       │  SOP→检索→工具→文案→护栏  │     │  草稿/多版本/确认项/门禁  │
+│                       │◀──T5──│   ↓                      │     │   ↓                      │
+│                       │──T7──▶│ Overlay 推送网关 / 审计   │     │ 客服：确认→复制→自行发送  │
+└──────────────────────┘       └──────────────────────────┘     └──────────────────────────┘
 ```
 
-The service keeps these capabilities:
+- **采集**只读地看见现场：千牛消息、订单/物流事实、AliRender 订单卡片、图片附件、会话焦点，标准化为 v1 事件。
+- **决策**把事实 + 已发布知识 + 会话状态变成草稿：确定性 SOP 状态机、知识检索、受控工具、独立文案生成、输出护栏与确认项。
+- **呈现**在正确时刻展示正确会话的草稿：焦点绑定、本地缓存乐观渲染、多版本与确认项轮播、两段式复制门禁、多客户总览。
 
-- v1 standard event envelope, per-event batch acknowledgement, duplicates, and rejections;
-- canonical `platform + shop_id + account_id + conversation_id` sessions with `session_key` and UUIDv7 internal IDs;
-- provisional/ambiguous session handling and idempotent message storage;
-- event processing state, dead-letter isolation, and replay;
-- Excel knowledge-source import with source row preservation and proposal/approval workflow;
-- approved-knowledge-only lexical retrieval;
-- Hybrid decision runtime (deterministic SOP state machine + controlled tools + LLM copy generation + output guardrails);
-- recent conversation history injection into grounded model prompts;
-- deterministic decision assembly with `report` / `present` operator signals;
-- quiet-window decision batching and overlay push fan-out;
-- interaction-layer recent-session recommendation cache with WebSocket sync and HTTP fallback;
-- multi-endpoint OpenAI-compatible/Ollama routing with priority, circuit breaker, fallback, and call audit;
-- staged decision streaming over SSE;
-- Vite management console served directly by FastAPI;
-- Windows Overlay Companion for copy/confirm/dismiss/report actions.
+更完整的定位、契约与设计见[整体方案](docs/客服决策辅助系统-整体方案与实施计划.md)，可视化架构见[docs/architecture.html](docs/architecture.html)。
 
-## Agent runtime
+## 当前状态（2026-12-29）
 
-The product ships a single unified hybrid decision runtime (no runtime switch):
+- 主干 `main` @ `1c5458e`，工作区干净；PR #1–#6 已合并，无打开的 PR/issue。
+- 本地测试：`PYTHONPATH=src .venv/bin/pytest -q` / `uv run --frozen pytest -q` → **186 passed**；知识抽取/注入黄金集见 `tests/fixtures/knowledge_golden_set.json`。
+- 真实千牛已验证：消息内存采集、焦点日志通道、订单 `reception.detail.get`、`AliRender` 订单卡片、T4/T5/T7 relay。
+- 下一步重点：修 `shop_id` 配置（历史误用买家 ID，应为 `391610546`）、补真实物流与事实相关性、补真实对话评测集。详见[实施进度与验收基线](docs/实施进度与验收基线.md)。
 
-```text
-load_context
-  → negotiation_sop (deterministic compensation ladder & return-unlock state machine)
-  → retrieve_knowledge (always-on global rules + contextual rules/templates by intent)
-  → collect_tools (bounded native tool_calls or strict JSON-action fallback)
-  → generate_copy (dedicated copywriting prompt, streaming, multi-variant)
-  → output_guardrails (blacklist replacement, early-return lock, internal-leak filter)
-```
+## 目录结构
 
-It reads canonical session history with overflow-only rolling summaries, retrieves only
-published knowledge scoped to shop/products, keeps `reference_only` SOP meta-docs out of
-runtime prompts, and falls back to clean published customer templates (never internal
-rules) when the model endpoint fails.
+| 路径 | 内容 |
+| --- | --- |
+| `src/cs_agent/` | 服务端：FastAPI 路由、事件接入、决策运行时、知识编译/审批/检索、LLM 网关、Overlay 推送、SQLite 存储 |
+| `native/` | 原生端（Rust）：`csagent-collector` 采集、`csagent-agent` 接入/焦点/悬浮窗/relay、`csagent-proto` 契约类型、Windows 打包脚本 |
+| `console/` | Vite + 原生 TypeScript 管理控制台（总览、会话、采集器、知识审批、知识管理、决策调试、日志、模型设置） |
+| `schemas/v1/` | 标准事件、批量响应、会话解析、Overlay push 的 JSON Schema |
+| `tests/` | 186 个 Python 测试与共享 fixture（含知识抽取/注入黄金集） |
+| `tools/` | 模拟采集器 `event_simulator.py` 等 |
+| `docs/` | 方案、架构、采集、知识、进度与验收文档 |
+| `collector_lab/` | 采集通道选型实验与基准数据 |
+| `docs/reference/样例知识源/` | 样例 Excel 规则表（58 条有效记录） |
 
-### Agent tools
+## 快速开始
 
-The pipeline has a bounded controlled tool-collection stage. A tool receives a read-only
-`ToolContext` (message, conversation, orders, products, attachments, retrieved
-knowledge, uploaded image data URLs, and the SQLite store) and returns a
-structured `ToolResult`. Tool output is injected into the grounded model prompt
-and returned as `tool_results` in the decision response.
-
-Register a Python tool before starting the backend:
-
-```python
-from cs_agent.decision.tools import FunctionTool, register_agent_tool
-
-async def query_product_cost(context):
-    return {
-        "product_id": context.product_ids[0],
-        "cost": 128.50,
-        "currency": "CNY",
-    }
-
-register_agent_tool(FunctionTool(
-    name="product_cost_query",
-    description="查询商品成本，用于补偿方案测算",
-    func=query_product_cost,
-    should_run=lambda context: bool(context.product_ids),
-))
-```
-
-For an external HTTP tool, use `HttpAgentTool` and provide an endpoint plus an
-optional `should_run` predicate and `payload_builder`. Tool failures and
-timeouts are isolated: the graph continues with a structured error result and
-the prompt explicitly forbids inventing missing tool data.
-
-Inspect the current registry and graph:
-
-```bash
-curl http://127.0.0.1:8765/v1/agent/tools
-curl http://127.0.0.1:8765/v1/agent/graph
-```
-
-## Run
+### 1. 启动服务端
 
 ```bash
 uv sync
-uv run uvicorn cs_agent.main:app --reload
+uv run uvicorn cs_agent.main:app --host 127.0.0.1 --port 8765
 ```
 
-The default database is `data/cs_agent.sqlite3`. Set `CS_AGENT_DB_PATH` to use another path. Set `CS_AGENT_CONTEXT_MAX_CHARS` to cap the JSON context sent to the model (default `48000`; `0` disables trimming). Raw history is injected uncompressed up to `CS_AGENT_RAW_HISTORY_MAX_CHARS` (default `32000`) or `CS_AGENT_RAW_HISTORY_MAX_ITEMS` (default `600`); crossing either threshold compresses only the overflow prefix into a rolling summary rather than truncating it. Logs are redacted JSONL in `data/logs/cs-agent.jsonl`.
-
-## Memory-collector event API
-
-The collector posts to:
+- 默认数据库：`data/cs_agent.sqlite3`（`CS_AGENT_DB_PATH` 可改）；
+- 日志：`data/logs/cs-agent.jsonl`（脱敏 JSONL）；
+- 首次启动自动写入一组 `builtin_fallback` 通用话术与 SOP；
+- 导入样例知识（草稿，需审批后生效）：
 
 ```bash
-curl -X POST http://127.0.0.1:8765/v1/platform/events \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "event_id": "qn-4404863193134",
-    "platform": "taobao",
-    "shop_id": "2223047093745",
-    "conversation_id": "2223047093745.1-2218407736478.1#11001@cntaobao",
-    "event_type": "message",
-    "occurred_at": "2026-11-14T20:58:01+08:00",
-    "buyer_id": "2218407736478",
-    "message_text": "qn-test-2026",
-    "payload": {"source": "qianniu_local_collector", "mid": "4404863193134"}
-  }'
+curl -X POST 'http://127.0.0.1:8765/v1/knowledge/import/xlsx' \
+  -F 'file=@docs/reference/样例知识源/家具电商售后AI客服规则表.xlsx'
 ```
 
-Required top-level fields are `event_id`, `platform`, `shop_id`, `conversation_id`, `event_type`, and `occurred_at`. `event_id` is the idempotency key. The collector should derive it from the stable Qianniu message ID (`mid`), for example `qn-<mid>`.
-
-## v1 standard event protocol
-
-The preferred collector API is batched and acknowledges every event independently:
+- 管理控制台已构建到 `console/dist`，FastAPI 直接托管，打开 `http://127.0.0.1:8765/`。重新构建：
 
 ```bash
-curl -X POST http://127.0.0.1:8765/v1/platform/events/batch \
-  -H 'Content-Type: application/json' \
-  -d '{"batch_id":"b-001","events":[{"schema_version":"1.0","event_id":"evt-1","message_type":"platform.message.created","producer":"qianniu-collector","producer_instance":"vm-01","occurred_at":"2026-11-15T00:40:00+08:00","sent_at":"2026-11-15T00:40:01+08:00","sequence":1,"idempotency_key":"qianniu|shop|agent|mid-1","payload":{"platform":"qianniu","shop_id":"shop","account_id":"agent","conversation_id":"conv-1","actor":{"type":"customer","id":"buyer"},"message":{"source_message_id":"mid-1","type":"text","text":"床架有划痕","attachments":[]},"source":{"capture":"uia","confidence":1.0}}}]}'
+cd console && bun install && bun run build
 ```
 
-Response fields are `accepted`, `duplicates`, `rejected`, `retry_after_ms`, and `server_time`. JSON Schemas live in [schemas/v1](schemas/v1).
-
-Canonical session resolution:
-
-```bash
-curl -X POST http://127.0.0.1:8765/v1/sessions/resolve \
-  -H 'Content-Type: application/json' \
-  -d '{"platform":"qianniu","shop_id":"shop","account_id":"agent","conversation_id":"conv-1"}'
-```
-
-`session_key` is `v1/<platform>/<base64url(shop_id)>/<base64url(account_id)>/<base64url(conversation_id)>`.
-
-## Synthetic collector
-
-When Qianniu login is unavailable, replay the checked-in standard-protocol fixture:
+### 2. 模拟采集（无需真实千牛）
 
 ```bash
 uv run python tools/event_simulator.py --server http://127.0.0.1:8765 --dry-run
 uv run python tools/event_simulator.py --server http://127.0.0.1:8765
 ```
 
-The fixture is [tests/fixtures/qianniu_events.jsonl](tests/fixtures/qianniu_events.jsonl).
+fixture 位于 `tests/fixtures/qianniu_events.jsonl`，覆盖文本、图片、订单、物流、少件等场景。
 
-## Manual decision request
+### 3. 手动决策请求
 
 ```bash
-curl http://127.0.0.1:8765/health
-
 curl -X POST http://127.0.0.1:8765/v1/context/decision \
   -H 'Content-Type: application/json' \
   -d '{
     "platform": "taobao",
-    "shop_id": "2223047093745",
-    "conversation_id": "2223047093745.1-2218407736478.1#11001@cntaobao",
-    "message": "家具有一点破损，怎么处理？",
-    "order_ids": ["order-123"]
+    "shop_id": "391610546",
+    "conversation_id": "conv-demo-1",
+    "message": "床架有划痕，怎么处理？",
+    "reply_count": 2
   }'
 ```
 
-## Management console
-
-Build the dependency-light vanilla TypeScript console:
+### 4. Windows 原生端
 
 ```bash
-cd console
-bun install
-bun run build
-cd ..
-uv run uvicorn cs_agent.main:app --host 127.0.0.1 --port 8765
+cd native
+./scripts/build-windows.sh     # fmt/test/clippy + cargo xwin 构建 release 并打包
+./scripts/deploy-windows.sh    # 部署到本地 Windows VM
 ```
 
-Then open `http://127.0.0.1:8765/`.
+客服机上双击 `run-all.vbs` 启动 `csagent-agent.exe` 与 `csagent-collector.exe`；采集器单独安装用 `install-collector.cmd`。原生端配置、焦点通道、悬浮窗交互与 relay 环境变量见[native/README.md](native/README.md)。
 
-For console development:
+## 关键能力
 
-```bash
-cd console
-bun run dev
-```
+- **标准事件协议 v1**：`POST /v1/platform/events/batch` 逐事件返回 `accepted / duplicates / rejected`；`event_id` 与 `idempotency_key` 双重去重；死信隔离与回放；
+- **规范会话**：`platform + shop_id + account_id + conversation_id` → `session_key` + UUIDv7 `session_id`；`provisional/ambiguous/stale`；`revision` 防陈旧；
+- **知识编译与审批**：Excel 按性质编译为 `always_on / contextual / reference_only`，支持 `slot_fill / paraphrase`、意图绑定、槽位映射、风险标记；草稿审批、更新提案、版本历史、`snap_` 快照、幂等导入；
+- **单一 Hybrid 决策运行时**：`load_context → negotiation_sop → retrieve_knowledge → collect_tools → generate_copy → output_guardrails`，无运行时开关；补偿阶梯与退货解锁状态机；受控工具（内置订单事实查询、按需知识检索、可配置 HTTP/Python 工具）；独立文案生成（多版本、流式、本地模板回退）；确定性护栏；
+- **调度与防陈旧**：静默窗口（焦点会话缩短为 1/3）、最大等待、并发上限、聚焦优先、旧 revision 丢弃、超时安全兜底草稿；
+- **LLM 网关**：多端点（OpenAI-compatible / Ollama）、能力匹配、优先级、熔断、回退、多模态、NDJSON 流、调用审计；多端点用 `api_key_env` 引用环境变量，接口与日志不回显密钥；
+- **Overlay 推送**：WS + `cache_state` 对账回放、recent-cache、动作回执、push 过期/替换键；
+- **原生悬浮窗 v2**：Direct2D/DirectWrite 自绘、多版本切换、确认项轮播、两段式复制门禁、多客户总览、平滑动效；不自动发送；
+- **管理控制台**：总览、会话接入、采集器、知识审批、知识管理、决策调试（SSE 流式）、运行日志、模型设置。
 
-The Vite dev server proxies `/health` and `/v1` to FastAPI on port `8765`.
+## 关键配置
 
-## Windows collector package
-
-The native collector is implemented in Rust and packaged from [native](native/README.md). It combines UIA, filesystem, and UDP activity triggers with bounded memory scanning, periodic full-scan recovery, a persistent bounded outbox, heartbeat metrics, and idempotent one-event-per-request POST delivery.
-
-## Windows Native interaction
-
-The primary Windows interaction path is now the native overlay embedded in `native/csagent-agent.exe`:
-
-- Rust/Win32 topmost overlay card, with no WebView and no Python runtime;
-- focus-bound presentation for the currently selected Qianniu session;
-- reply draft display plus copy/dismiss/close actions;
-- drag, topmost placement, DPI scaling, and copy feedback;
-- no automatic sending to Qianniu.
-
-The legacy `windows_shell/` and `windows_overlay/` WinForms implementations have been removed. See [native/README.md](native/README.md) for the native build and deployment details.
-
-### Agent → server relay trunks (T4/T5/T7)
-
-When `CS_AGENT_RELAY_URL` is set, `csagent-agent.exe` connects the customer machine to the decision server:
-
-- **T4 event uplink** — accepted collector batches are spooled to a crash-safe relay outbox and POSTed to `/v1/platform/events/batch`; 2xx deletes, 4xx dead-letters, 5xx/network errors retry with backoff.
-- **T5 drafts WebSocket** — the agent subscribes to `/v1/overlay/ws`, replays missed pushes via `cache_state`/`sync`, caches every decision push locally (focus switches read the cache instead of re-pushing), and reports overlay `ack`/`action` back to the server.
-- **T7 focus history** — focus trace batches are uploaded to `POST /v1/agent/focus-history` every `CS_AGENT_FOCUS_REPORT_INTERVAL_MS` milliseconds.
-
-Relay environment variables (set on the customer machine):
-
-| Variable | Default | Purpose |
+| 变量 | 默认 | 用途 |
 | --- | --- | --- |
-| `CS_AGENT_RELAY_URL` | unset | Decision-server base URL; unset disables the relay entirely (local-only mode) |
-| `CS_AGENT_RELAY_OUTBOX_DIR` | `<data dir>/relay-outbox` | Crash-safe spool directory for undelivered T4 batches |
-| `CS_AGENT_RELAY_WS_ENABLED` | `true` | Subscribe to the T5 drafts WebSocket |
-| `CS_AGENT_FOCUS_REPORT_INTERVAL_MS` | `5000` | T7 focus-history upload interval (1000–300000) |
+| `CS_AGENT_DB_PATH` | `data/cs_agent.sqlite3` | 服务端数据库 |
+| `CS_AGENT_COLLECTOR_TOKEN` | 开发默认 | 采集器鉴权 |
+| `CS_AGENT_OVERLAY_TOKEN` | 开发默认 | Overlay WS/HTTP 鉴权 |
+| `CS_AGENT_CONTEXT_MAX_CHARS` | `48000` | 模型上下文 JSON 字符上限（0 关闭裁剪） |
+| `CS_AGENT_RAW_HISTORY_MAX_CHARS` / `CS_AGENT_RAW_HISTORY_MAX_ITEMS` | `32000` / `600` | 原文历史窗口；超出部分压缩为滚动摘要 |
+| `CS_AGENT_DECISION_QUIET_WINDOW_MS` / `MAX_WAIT_MS` / `MAX_CONCURRENT` / `TIMEOUT_MS` | `1200` / `4000` / `4` / `20000` | 调度参数 |
+| `CS_AGENT_AUTO_REPLY_COUNT` | `2` | 自动决策默认生成版本数（1–4） |
+| `CS_AGENT_FACT_RECOMPUTE_COOLDOWN_S` | `10` | 事实变化刷新草稿冷却 |
+| `CS_AGENT_HTTP_TOOLS` | 未设置 | 外部 HTTP 工具 JSON 配置 |
+| `CS_AGENT_RELAY_URL` | 未设置 | agent 是否启用 T4/T5/T7 relay |
 
-Relay logs record only counts and status codes — never payloads or tokens.
+## 文档地图
 
-The server-side focus history API:
+| 文档 | 内容 |
+| --- | --- |
+| [整体方案与实施计划](docs/客服决策辅助系统-整体方案与实施计划.md) | 第一性原理、三角色协作、端到端旅程、知识/决策/呈现规范、评测、路线图、需求矩阵 |
+| [最终后端架构与工作流设计](docs/最终后端架构与工作流设计.md) | 商议后的最终工作流（Prepare → 单 LLM 节点 → Authorize & Verify → Publish）、知识层抽取/注入、Rust 单 crate 5 模块框架、TDD 黄金集 |
+| [系统架构与技术选型](docs/三层系统架构与技术选型.md) | 进程与服务边界、协议、存储、技术选型理由、被否决方案、性能口径、演进路径 |
+| [千牛接入：采集角色设计](docs/千牛接入系统设计方案.md) | 采集对象与通道、焦点、消息/订单/卡片/附件、身份、协议、配置、延迟真相、已知缺口 |
+| [知识沉淀器](docs/知识沉淀器-通用设计方案.md) | 知识单元模型、Excel 编译流水线、58 行映射、审批/版本/快照、检索消费、扩展 |
+| [实施进度与验收基线](docs/实施进度与验收基线.md) | 三角色完成度、里程碑、验收证据、测试/CI 基线、缺口与下一阶段 |
+| [知识库待核与逐条核实提示词](docs/知识库待核与逐条核实提示词.md) | 按当前编译器输出生成的 58 条待核清单与审核 AI 工作指令 |
+| [系统设计复审与平台接入调研](docs/系统设计复审与平台接入调研.md) | 调研结论、八条设计修正的落位、平台候选与来源 |
+| [architecture.html](docs/architecture.html) | 可视化三角色协作架构图（可缩放/拖拽） |
+| [native/README.md](native/README.md) | 原生采集/呈现进程配置、焦点、悬浮窗、relay、部署与构建 |
+| [千牛WebSocket接入深度分析](docs/千牛WebSocket接入深度分析.md) / [诊断记录](docs/千牛WebSocket接入诊断与下一步方案.md) | 已归档：为什么放弃 WebSocket/浏览器路线 |
+| [第三方来源与复用边界](docs/third_party/qianniu-adapter-sources.md) | 已归档：早期协议参考与许可边界 |
+| [采集通道实验报告](collector_lab/BENCHMARK_RESULTS.md) | 采集方案选型实测数据 |
+
+## 测试
 
 ```bash
-curl -X POST http://127.0.0.1:8765/v1/agent/focus-history -H 'Content-Type: application/json' -d '{"events":[...]}'
-curl http://127.0.0.1:8765/v1/agent/focus-history?limit=50
+uv run --frozen pytest -q              # Python：186 passed
+uvx ruff check src tests               # lint
+cd console && pnpm build               # tsc + vite
+cd native && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
-
-## Contract tests
-
-`schemas/v1` is pinned from three directions so the JSON Schemas, the Python server validation, and the Rust serde types cannot drift apart:
-
-- `tests/test_contract_schemas.py` — asserts `IngestionService.validate_standard` enforces every `platform_event` required field and that the server push/session/batch models match the schemas;
-- `native/csagent-proto/tests/contract_schemas.rs` — `include_str!`s the same schemas and the shared fixture (`tests/fixtures/qianniu_events.jsonl`), deserializes every fixture line into the native protocol types, and pins the wire field names.

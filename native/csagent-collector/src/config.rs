@@ -53,6 +53,8 @@ pub struct CollectorConfig {
     pub http_timeout_ms: u64,
     pub heartbeat_interval_ms: u64,
     pub retry_delay_ms: u64,
+    pub post_batch_max_events: usize,
+    pub post_batch_max_wait_ms: u64,
     pub max_pending_events: usize,
     pub max_outbox_files: usize,
     pub max_outbox_bytes: u64,
@@ -116,6 +118,8 @@ impl CollectorConfig {
             http_timeout_ms: 8_000,
             heartbeat_interval_ms: 30_000,
             retry_delay_ms: 2_000,
+            post_batch_max_events: 50,
+            post_batch_max_wait_ms: 25,
             max_pending_events: 5_000,
             max_outbox_files: 20_000,
             max_outbox_bytes: 256 * 1024 * 1024,
@@ -239,6 +243,28 @@ impl CollectorConfig {
         .max(5_000);
         config.retry_delay_ms =
             get_number(&map, "server.retry_delay_ms", config.retry_delay_ms).max(250);
+        config.post_batch_max_events = get_number(
+            &map,
+            "server.batch_max_events",
+            config.post_batch_max_events as u64,
+        )
+        .clamp(1, 500) as usize;
+        config.post_batch_max_events = env_number(
+            "CS_AGENT_POST_BATCH_MAX_EVENTS",
+            config.post_batch_max_events as u64,
+        )
+        .clamp(1, 500) as usize;
+        config.post_batch_max_wait_ms = get_number(
+            &map,
+            "server.batch_max_wait_ms",
+            config.post_batch_max_wait_ms,
+        )
+        .min(1_000);
+        config.post_batch_max_wait_ms = env_number(
+            "CS_AGENT_POST_BATCH_MAX_WAIT_MS",
+            config.post_batch_max_wait_ms,
+        )
+        .min(1_000);
         config.max_pending_events =
             get_number(&map, "outbox.max_pending_events", config.max_pending_events).max(1);
         config.max_outbox_files =
@@ -464,6 +490,20 @@ mod tests {
         assert!(config.matches_renderer_process_name("AliRender.exe"));
         assert!(config.matches_renderer_process_name("alirender"));
         assert!(!config.matches_renderer_process_name("AliWorkbench.exe"));
+    }
+
+    #[test]
+    fn batch_settings_have_bounded_defaults_and_ini_overrides() {
+        let defaults = CollectorConfig::from_env();
+        assert_eq!(defaults.post_batch_max_events, 50);
+        assert_eq!(defaults.post_batch_max_wait_ms, 25);
+
+        let path = write_ini("[server]\nbatch_max_events = 12\nbatch_max_wait_ms = 7\n");
+        let args = vec!["-c".to_string(), path.to_string_lossy().into_owned()];
+        let config = CollectorConfig::load(&args);
+        assert_eq!(config.post_batch_max_events, 12);
+        assert_eq!(config.post_batch_max_wait_ms, 7);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

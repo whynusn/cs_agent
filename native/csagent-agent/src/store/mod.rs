@@ -600,6 +600,35 @@ mod tests {
     }
 
     #[test]
+    fn same_revision_redecision_with_higher_sequence_replaces_previous_push() {
+        let store = open_store();
+        let batch = EventBatchRequest {
+            batch_id: Some("batch-redecision".to_string()),
+            events: vec![
+                event("evt-rd-1", "customer", "第一个问题"),
+                event("evt-rd-2", "customer", "第二个问题"),
+            ],
+        };
+        store.ingest_batch(&batch).expect("ingest buyer turns");
+        let session_key = "v1/taobao/c2hvcA/b3BlcmF0b3I/Y29udmVyc2F0aW9u";
+
+        let first = server_push(session_key, "srv-session-uuid", 1, 2, "第一次草稿");
+        assert!(store.upsert_push_value(&first).expect("upsert first"));
+        let recomputed = server_push(session_key, "srv-session-uuid", 2, 2, "重算后的草稿");
+        assert!(store
+            .upsert_push_value(&recomputed)
+            .expect("same revision higher sequence replaces"));
+
+        let latest = store
+            .latest_push_for_session(session_key)
+            .expect("latest push")
+            .expect("push exists");
+        assert_eq!(latest["decision"]["reply_draft"], "重算后的草稿");
+        let (pushes, _) = store.list_pushes(None, 0, 10).expect("list pushes");
+        assert_eq!(pushes.len(), 1, "replace_key keeps one push per revision");
+    }
+
+    #[test]
     fn stale_server_draft_does_not_overwrite_newer_local_placeholder() {
         let store = open_store();
         let batch = EventBatchRequest {

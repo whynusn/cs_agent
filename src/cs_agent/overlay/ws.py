@@ -69,7 +69,7 @@ async def handle_overlay_socket(
 
     store = get_store()
     try:
-        authorize_overlay(token)
+        authorize_overlay(token, websocket.headers)
     except HTTPException:
         await websocket.close(code=4401)
         return

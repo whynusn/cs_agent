@@ -180,20 +180,6 @@ fn to_ws_base_url(base_url: &str) -> String {
     }
 }
 
-/// Percent-encode a query-string value.
-pub(super) fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,11 +194,5 @@ mod tests {
             to_ws_base_url("https://relay.example.com"),
             "wss://relay.example.com"
         );
-    }
-
-    #[test]
-    fn percent_encode_escapes_query_values() {
-        assert_eq!(percent_encode("abc123"), "abc123");
-        assert_eq!(percent_encode("a b&c=d"), "a%20b%26c%3Dd");
     }
 }

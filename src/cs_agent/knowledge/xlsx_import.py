@@ -361,13 +361,18 @@ def _compile_row(
                 },
             )
         if "产品" in scene or "主营" in content:
+            product_trigger = (
+                "主营 产品 发货地 南康 厂家 品牌 身份 卖什么 实木床 床垫 床头柜"
+                if "产品" in scene
+                else (trigger or "主营 产品 发货地 南康 厂家 身份")
+            )
             return build(
                 "fact",
                 app_mode="contextual",
                 layer="shop_policy",
                 priority=70,
                 intent="product_identity",
-                compiled_trigger=trigger or "主营 产品 发货地 南康 厂家 身份",
+                compiled_trigger=product_trigger,
                 params={"business_facts": True},
             )
 
@@ -394,7 +399,15 @@ def _compile_row(
             "emotion_complaint": {"final_offer_only": True, "never_offer_return": True},
             "missing_parts": {"reship_first": True, "forbid_return": True, "amount_band": [30, 50]},
         }
-        params = dict(scene_params.get(intent, {}))
+        if "超期" in scene or "逾期" in scene:
+            params = {
+                "eta_hint": "无明确发货时间时用“排单中”表述",
+                "forbid_precise_location": True,
+                "forbid_eta_fabrication": True,
+                "intent_hint": "物流时效",
+            }
+        else:
+            params = dict(scene_params.get(intent, {}))
         constraints = [notes] if notes else []
         return build(
             "rule",
