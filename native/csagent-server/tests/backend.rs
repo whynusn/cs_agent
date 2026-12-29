@@ -244,12 +244,7 @@ fn low_confidence_answer_becomes_clarification() {
 fn api_dispatch_health_decisions_and_audit_lookup() {
     let store = SqliteStore::open_in_memory().expect("store");
     let workflow = build_workflow(&store, None);
-    let state = AppState {
-        workflow,
-        store: store.clone(),
-        pack: pack(),
-        llm_configured: false,
-    };
+    let state = AppState::new(workflow, store.clone(), pack(), false).expect("state");
     let (status, health) = dispatch("GET", "/health", "", &state);
     assert_eq!(status, 200);
     assert_eq!(health["status"], json!("ok"));

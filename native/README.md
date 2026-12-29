@@ -163,8 +163,17 @@ CI（`.github/workflows/ci.yml`）：
 - **订单卡片**：只处理结构化 `trade.query` JSONP；碎片化卡片与真实物流详情未处理。
 - **发送**：不自动发送，客服复制后自行粘贴发送。
 
-## 6. 最小后端 `csagent-server`（Rust）
+## 6. 后端 `csagent-server`（Rust）
 
-新增 `native/csagent-server` 单 crate 后端，落地最终工作流 `Prepare -> 单 LLM 节点 -> Authorize & Verify -> Publish`，包含确定性知识检索/策略内核/草稿护栏、OpenAI-compatible LLM 客户端、SQLite 决策审计与最小 HTTP API。构建、运行、环境变量、接口与当前边界见 [csagent-server/README.md](csagent-server/README.md)。
+`native/csagent-server` 单 crate、单进程、5 模块后端，落地最终工作流 `Prepare -> 单 LLM 节点 -> Authorize & Verify -> Publish`，并已补齐：
 
-CI 会运行 `cargo test --workspace`（覆盖 `csagent-server` 的 104 条检索黄金用例与工作流/API 测试），并分别打包 Linux / Windows 服务端二进制 artifact。
+- 确定性知识检索/策略内核/草稿护栏、OpenAI-compatible LLM 客户端、SQLite 决策/会话/事实/协商状态/审计/知识治理持久化；
+- T4 事件批量接入与逐事件去重/拒绝、collector 心跳、T7 焦点历史上行；
+- T5 同端口 Overlay WebSocket（回放、cursor/sync、focus、ack/action、ping/pong）与 Overlay HTTP pushes/recent-cache/action；
+- 知识导入/提案/审批/拒绝/历史/发布与运行时知识包热更新；
+- 决策 SSE 流式输出、API/collector/overlay token 鉴权；
+- 后台自动决策队列与 Overlay 推送；同批次同会话合并到最新 revision。
+
+构建、运行、环境变量、完整接口、鉴权规则、压测记录与当前边界见 [csagent-server/README.md](csagent-server/README.md)。
+
+CI 会运行 `cargo fmt/clippy/test --workspace`（当前 Rust workspace 140 passed，其中 `csagent-server` 20 个测试），并分别打包 Linux / Windows 服务端二进制 artifact。

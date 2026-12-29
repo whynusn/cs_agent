@@ -7,7 +7,7 @@ pub mod prepare;
 pub mod publish;
 pub mod types;
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use thiserror::Error;
 
@@ -25,7 +25,7 @@ pub enum WorkflowError {
 }
 
 pub struct DecisionWorkflow {
-    pub pack: Arc<KnowledgePack>,
+    pack: Arc<RwLock<Arc<KnowledgePack>>>,
     pub publisher: Arc<dyn DecisionPublisher>,
     pub llm: Option<Arc<dyn LlmClient>>,
 }
@@ -37,14 +37,26 @@ impl DecisionWorkflow {
         llm: Option<Arc<dyn LlmClient>>,
     ) -> Self {
         Self {
-            pack,
+            pack: Arc::new(RwLock::new(pack)),
             publisher,
             llm,
         }
     }
 
+    pub fn pack(&self) -> Arc<KnowledgePack> {
+        self.pack
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn replace_pack(&self, pack: Arc<KnowledgePack>) {
+        *self.pack.write().unwrap_or_else(PoisonError::into_inner) = pack;
+    }
+
     pub fn run(&self, request: DecisionRequest) -> Result<DecisionResponse, WorkflowError> {
-        let prepared = prepare(&self.pack, &request);
+        let pack = self.pack();
+        let prepared = prepare(&pack, &request);
         let (proposal, llm_source) = propose(self.llm.as_deref(), &prepared);
         let mut verified = authorize_and_verify(&prepared, &proposal);
         if llm_source != "llm" {

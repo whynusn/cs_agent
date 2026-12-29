@@ -4,6 +4,6 @@ pub mod config;
 pub mod llm;
 pub mod store;
 
-pub use config::ServerConfig;
+pub use config::{AuthConfig, ServerConfig};
 pub use llm::HttpLlmClient;
-pub use store::{SqliteStore, StoreError};
+pub use store::{SessionRecord, SqliteStore, StoreError};

@@ -35,18 +35,26 @@ fn main() {
         .map(|client| Arc::new(client) as Arc<dyn csagent_server::workflow::ports::LlmClient>);
     let llm_configured = llm.is_some();
     let workflow = Arc::new(DecisionWorkflow::new(Arc::clone(&pack), publisher, llm));
-    let state = Arc::new(AppState {
+    let state = match AppState::with_options(
         workflow,
         store,
         pack,
         llm_configured,
-    });
+        config.auth.clone(),
+        config.push_ttl_secs,
+    ) {
+        Ok(state) => Arc::new(state),
+        Err(error) => {
+            eprintln!("csagent-server: failed to initialize state: {error}");
+            std::process::exit(1);
+        }
+    };
     let shutdown = Arc::new(AtomicBool::new(false));
     eprintln!(
         "csagent-server: listening on {} (workers={}, knowledge_units={}, llm_configured={})",
         config.addr,
         config.workers,
-        state.pack.published_units().len(),
+        state.pack_snapshot().published_units().len(),
         llm_configured
     );
     if let Err(error) = serve(&config.addr, state, config.workers, shutdown) {

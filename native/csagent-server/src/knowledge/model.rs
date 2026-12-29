@@ -112,6 +112,28 @@ pub struct KnowledgeUnit {
 }
 
 impl KnowledgeUnit {
+    /// Content identity used for versioning: status and bookkeeping fields do
+    /// not create a new content version.
+    pub fn content_fingerprint(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            for key in [
+                "knowledge_id",
+                "version",
+                "status",
+                "created_at",
+                "source_key",
+            ] {
+                object.remove(key);
+            }
+        }
+        value
+    }
+
+    pub fn content_equals(&self, other: &KnowledgeUnit) -> bool {
+        self.content_fingerprint() == other.content_fingerprint()
+    }
+
     pub fn is_published(&self) -> bool {
         self.status == "published"
     }
@@ -194,6 +216,20 @@ pub struct KnowledgePack {
 impl KnowledgePack {
     pub fn from_json_str(raw: &str) -> Result<Self, KnowledgeError> {
         Ok(serde_json::from_str(raw)?)
+    }
+
+    pub fn from_units(
+        pack_version: String,
+        generated_at: Option<String>,
+        source: Option<String>,
+        units: Vec<KnowledgeUnit>,
+    ) -> Self {
+        Self {
+            pack_version,
+            generated_at,
+            source,
+            units,
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self, KnowledgeError> {
