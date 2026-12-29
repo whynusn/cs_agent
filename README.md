@@ -28,8 +28,9 @@
 
 ## 当前状态（2026-12-29）
 
-- 主干 `main` @ `1c5458e`，工作区干净；PR #1–#6 已合并，无打开的 PR/issue。
-- 本地测试：`PYTHONPATH=src .venv/bin/pytest -q` / `uv run --frozen pytest -q` → **186 passed**；知识抽取/注入黄金集见 `tests/fixtures/knowledge_golden_set.json`。
+- 分支 `feat/final-backend-design-and-knowledge-tests`，PR #7（未合并）；主干 `main` @ `1c5458e`。
+- 本地测试：Python `186 passed`；Rust workspace `133 passed`（含新增 `csagent-server` 的黄金检索/工作流/API 测试）；知识抽取/注入黄金集见 `tests/fixtures/knowledge_golden_set.json`。
+- 新增 `native/csagent-server` Rust 最小后端初始闭环：`Prepare → 单 LLM 节点 → Authorize & Verify → Publish`、确定性检索/策略内核/护栏、SQLite 决策审计、最小 HTTP API；详见 [csagent-server/README.md](native/csagent-server/README.md)。
 - 真实千牛已验证：消息内存采集、焦点日志通道、订单 `reception.detail.get`、`AliRender` 订单卡片、T4/T5/T7 relay。
 - 下一步重点：修 `shop_id` 配置（历史误用买家 ID，应为 `391610546`）、补真实物流与事实相关性、补真实对话评测集。详见[实施进度与验收基线](docs/实施进度与验收基线.md)。
 
@@ -38,7 +39,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `src/cs_agent/` | 服务端：FastAPI 路由、事件接入、决策运行时、知识编译/审批/检索、LLM 网关、Overlay 推送、SQLite 存储 |
-| `native/` | 原生端（Rust）：`csagent-collector` 采集、`csagent-agent` 接入/焦点/悬浮窗/relay、`csagent-proto` 契约类型、Windows 打包脚本 |
+| `native/` | 原生端与最小后端（Rust）：`csagent-collector` 采集、`csagent-agent` 接入/焦点/悬浮窗/relay、`csagent-proto` 契约类型、`csagent-server` 最小后端、Windows 打包脚本 |
 | `console/` | Vite + 原生 TypeScript 管理控制台（总览、会话、采集器、知识审批、知识管理、决策调试、日志、模型设置） |
 | `schemas/v1/` | 标准事件、批量响应、会话解析、Overlay push 的 JSON Schema |
 | `tests/` | 186 个 Python 测试与共享 fixture（含知识抽取/注入黄金集） |
@@ -156,5 +157,5 @@ cd native
 uv run --frozen pytest -q              # Python：186 passed
 uvx ruff check src tests               # lint
 cd console && pnpm build               # tsc + vite
-cd native && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cd native && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace   # Rust：133 passed
 ```

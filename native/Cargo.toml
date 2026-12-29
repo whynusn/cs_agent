@@ -4,6 +4,7 @@ members = [
     "csagent-proto",
     "csagent-collector",
     "csagent-agent",
+    "csagent-server",
 ]
 
 [workspace.package]

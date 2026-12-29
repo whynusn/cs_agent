@@ -147,6 +147,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "csagent-server"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tiny_http",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

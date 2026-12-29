@@ -104,6 +104,22 @@ jobs:
       - name: Run cargo tests
         run: cargo test --workspace
 
+      - name: Build server release binary
+        run: cargo build --release -p csagent-server
+
+      - name: Stage Linux server artifact
+        run: |
+          mkdir -p dist
+          cp target/release/csagent-server dist/csagent-server-linux-x64
+
+      - name: Upload Linux server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: csagent-server-linux-x64
+          path: native/dist/csagent-server-linux-x64
+          if-no-files-found: error
+          retention-days: 14
+
   native-windows:
     name: Windows MSVC tests + release package
     needs: [python, console, native-check]
@@ -130,7 +146,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release executables (MSVC)
-        run: cargo build --release --target x86_64-pc-windows-msvc -p csagent-proto -p csagent-agent -p csagent-collector
+        run: cargo build --release --target x86_64-pc-windows-msvc -p csagent-proto -p csagent-agent -p csagent-collector -p csagent-server
 
       - name: Package Windows distribution zip
         shell: pwsh
@@ -141,6 +157,14 @@ jobs:
         with:
           name: csagent-native-win-x64
           path: native/dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: csagent-server-win-x64
+          path: native/target/x86_64-pc-windows-msvc/release/csagent-server.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -159,7 +183,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: Attach Windows zip to GitHub Release
+    name: Attach packages and server binaries to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [native-windows]
     runs-on: ubuntu-latest
@@ -173,8 +197,23 @@ jobs:
           name: csagent-native-win-x64
           path: dist
 
-      - name: Publish GitHub Release asset
+      - name: Download Linux server artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: csagent-server-linux-x64
+          path: dist-linux
+
+      - name: Download Windows server artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: csagent-server-win-x64
+          path: dist-win-server
+
+      - name: Publish GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.zip
+          files: |
+            dist/*.zip
+            dist-linux/csagent-server-linux-x64
+            dist-win-server/csagent-server.exe
           generate_release_notes: true

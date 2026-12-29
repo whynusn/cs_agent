@@ -162,3 +162,9 @@ CI（`.github/workflows/ci.yml`）：
 - **UIA / CDP**：当前千牛版本不可用，仅保留诊断/预留。
 - **订单卡片**：只处理结构化 `trade.query` JSONP；碎片化卡片与真实物流详情未处理。
 - **发送**：不自动发送，客服复制后自行粘贴发送。
+
+## 6. 最小后端 `csagent-server`（Rust）
+
+新增 `native/csagent-server` 单 crate 后端，落地最终工作流 `Prepare -> 单 LLM 节点 -> Authorize & Verify -> Publish`，包含确定性知识检索/策略内核/草稿护栏、OpenAI-compatible LLM 客户端、SQLite 决策审计与最小 HTTP API。构建、运行、环境变量、接口与当前边界见 [csagent-server/README.md](csagent-server/README.md)。
+
+CI 会运行 `cargo test --workspace`（覆盖 `csagent-server` 的 104 条检索黄金用例与工作流/API 测试），并分别打包 Linux / Windows 服务端二进制 artifact。
