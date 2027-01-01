@@ -316,20 +316,10 @@ fn dotnet_ticks_to_rfc3339(ticks: i64) -> Option<String> {
 }
 
 fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
-    let mut positions = Vec::new();
     if needle.is_empty() || haystack.len() < needle.len() {
-        return positions;
+        return Vec::new();
     }
-    let mut offset = 0;
-    while offset + needle.len() <= haystack.len() {
-        if &haystack[offset..offset + needle.len()] == needle {
-            positions.push(offset);
-            offset += 1;
-        } else {
-            offset += 1;
-        }
-    }
-    positions
+    memchr::memmem::find_iter(haystack, needle).collect()
 }
 
 #[cfg(test)]
