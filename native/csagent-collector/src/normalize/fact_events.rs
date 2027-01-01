@@ -48,6 +48,23 @@ pub fn parse_fact_events(
     if offset >= end {
         return Vec::new();
     }
+    if !utf16 {
+        let start = offset.saturating_sub(8_192);
+        let stop = end.min(offset.saturating_add(16_384));
+        let raw = &buffer[start..stop];
+        let relevant = [
+            b"tradeSimpleList".as_slice(),
+            b"conversationId",
+            b"conversation_id",
+            b"buyerId",
+            b"buyer_id",
+        ]
+        .iter()
+        .any(|needle| memchr::memmem::find(raw, needle).is_some());
+        if !relevant {
+            return Vec::new();
+        }
+    }
     let Some((text, marker_offset)) = decode_window(buffer, offset, end, utf16) else {
         return Vec::new();
     };
@@ -55,9 +72,14 @@ pub fn parse_fact_events(
     let bytes = text.as_bytes();
     let marker_offset = marker_offset.min(bytes.len());
     let lower = marker_offset.saturating_sub(MAX_WINDOW_CHARS.min(8_192));
+    let mut attempts = 0usize;
     for start in (lower..=marker_offset).rev() {
         if bytes.get(start) != Some(&b'{') {
             continue;
+        }
+        attempts += 1;
+        if attempts > 64 {
+            break;
         }
         let Some(end) = balanced_end(&text, start) else {
             continue;

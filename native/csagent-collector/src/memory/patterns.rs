@@ -120,10 +120,15 @@ pub fn scan_buffer(
         return;
     }
 
+    let mut fact_attempts = 0usize;
     for pattern in ORDER_FACT_SIGNATURES {
         let positions = find_all(buffer, pattern);
         JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
         for index in positions {
+            if fact_attempts >= 128 {
+                break;
+            }
+            fact_attempts += 1;
             for event in parse_fact_events(
                 config,
                 buffer,
@@ -148,6 +153,10 @@ pub fn scan_buffer(
         let positions = find_all(buffer, pattern);
         JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
         for index in positions {
+            if fact_attempts >= 128 {
+                break;
+            }
+            fact_attempts += 1;
             for event in parse_fact_events(
                 config,
                 buffer,
@@ -170,7 +179,7 @@ pub fn scan_buffer(
 
     let msgpack_positions = find_all(buffer, &MESSAGE_PACK_SIGNATURE);
     MSGPACK_CANDIDATES.fetch_add(msgpack_positions.len() as u64, Ordering::Relaxed);
-    for index in msgpack_positions {
+    for index in msgpack_positions.into_iter().take(128) {
         if let Some(event) = parse_message_pack(
             config,
             buffer,
@@ -196,7 +205,7 @@ pub fn scan_buffer(
     ] {
         let json_positions = find_all(buffer, pattern);
         JSON_CANDIDATES.fetch_add(json_positions.len() as u64, Ordering::Relaxed);
-        for index in json_positions {
+        for index in json_positions.into_iter().take(512) {
             if let Some(event) = parse_json_like(
                 config,
                 buffer,
