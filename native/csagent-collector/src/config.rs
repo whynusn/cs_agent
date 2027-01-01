@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use csagent_proto::PlatformEvent;
+
 /// Tunable collector settings; low-memory profiles use smaller buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectorConfig {
@@ -22,6 +24,8 @@ pub struct CollectorConfig {
     pub operator_user_id: String,
     /// Seller id embedded in Qianniu conversation ids (`<buyer>.1-<seller>.1#...`).
     pub seller_id: String,
+    /// Per-account or per-seller shop mappings from `[shops]` / `CS_AGENT_SHOP_MAP`.
+    pub shop_mappings: Vec<(String, String)>,
 
     pub memory_enabled: bool,
     pub process_names: Vec<String>,
@@ -82,6 +86,7 @@ impl CollectorConfig {
             operator_account: user_name(),
             operator_user_id: String::new(),
             seller_id: String::new(),
+            shop_mappings: Vec::new(),
 
             memory_enabled: true,
             process_names: vec![
@@ -132,6 +137,7 @@ impl CollectorConfig {
         let env_operator = env_string("CS_AGENT_OPERATOR_ACCOUNT", "");
         let env_operator_user_id = env_string("CS_AGENT_OPERATOR_USER_ID", "");
         let env_seller_id = env_string("CS_AGENT_SELLER_ID", "");
+        let env_shop_map = env_string("CS_AGENT_SHOP_MAP", "");
         let env_instance = env_string("CS_AGENT_PRODUCER_INSTANCE", "");
 
         config.server_url = get_string(&map, "server.url", &config.server_url)
@@ -157,6 +163,7 @@ impl CollectorConfig {
             (!env_seller_id.is_empty()).then_some(env_seller_id.clone()),
             Some(config.seller_id.clone()),
         ]);
+        config.shop_mappings = parse_shop_mappings(&map, &env_shop_map);
         config.producer_instance = first_non_empty_option([
             map_value(&map, "collector.instance"),
             (!env_instance.is_empty()).then_some(env_instance.clone()),
@@ -308,6 +315,124 @@ impl CollectorConfig {
             let name = name.trim().to_ascii_lowercase();
             image == name || image == format!("{name}.exe")
         })
+    }
+
+    /// Fallback shop configured in `[collector] shop_id`, ignoring the
+    /// placeholder value used when the server token decides the shop.
+    pub fn configured_shop_id(&self) -> Option<&str> {
+        let shop = self.shop_id.trim();
+        if shop.is_empty() || shop.eq_ignore_ascii_case("unknown-shop") {
+            None
+        } else {
+            Some(shop)
+        }
+    }
+
+    /// Resolve a shop from an operator account or seller id mapping.
+    pub fn resolve_shop_for_identity(&self, account: &str, seller_id: &str) -> Option<String> {
+        let account = account.trim();
+        let seller_id = seller_id.trim();
+        for (key, shop) in &self.shop_mappings {
+            let key = key.trim();
+            if let Some(expected_seller) = key.strip_prefix("seller:") {
+                if !seller_id.is_empty() && expected_seller.trim() == seller_id {
+                    return Some(shop.clone());
+                }
+            } else if let Some(expected_account) = key.strip_prefix("account:") {
+                if !account.is_empty() && expected_account.trim().eq_ignore_ascii_case(account) {
+                    return Some(shop.clone());
+                }
+            } else if !key.contains(':') && !account.is_empty() && key.eq_ignore_ascii_case(account)
+            {
+                return Some(shop.clone());
+            }
+        }
+        None
+    }
+
+    /// Resolve the shop for one event using its account and conversation id.
+    pub fn resolve_shop_for_event(&self, event: &PlatformEvent) -> Option<String> {
+        let account = event
+            .payload
+            .account_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&self.operator_account);
+        let seller_id = event
+            .payload
+            .conversation_id
+            .as_deref()
+            .and_then(seller_id_from_conversation_id)
+            .unwrap_or_else(|| self.seller_id.clone());
+        self.resolve_shop_for_identity(account, &seller_id)
+    }
+
+    /// Resolve the shop for an account/conversation pair.
+    pub fn resolve_shop_for_conversation(
+        &self,
+        account: &str,
+        conversation_id: Option<&str>,
+    ) -> Option<String> {
+        let seller_id = conversation_id
+            .and_then(seller_id_from_conversation_id)
+            .unwrap_or_else(|| self.seller_id.clone());
+        self.resolve_shop_for_identity(account, &seller_id)
+    }
+}
+
+fn parse_shop_mappings(map: &HashMap<String, String>, env_map: &str) -> Vec<(String, String)> {
+    let mut mappings: Vec<(String, String)> = Vec::new();
+    let mut push = |raw_key: &str, raw_shop: &str| {
+        let shop = raw_shop.trim();
+        if shop.is_empty() {
+            return;
+        }
+        let raw_key = raw_key.trim().to_ascii_lowercase();
+        if raw_key.is_empty() {
+            return;
+        }
+        let key = if let Some(account) = raw_key.strip_prefix("account:") {
+            format!("account:{}", account.trim())
+        } else if let Some(seller) = raw_key.strip_prefix("seller:") {
+            format!("seller:{}", seller.trim())
+        } else {
+            raw_key
+        };
+        if let Some(existing) = mappings.iter_mut().find(|(item, _)| item == &key) {
+            existing.1 = shop.to_string();
+        } else {
+            mappings.push((key, shop.to_string()));
+        }
+    };
+    for (key, shop) in map {
+        if let Some(raw_key) = key.strip_prefix("shops.") {
+            push(raw_key, shop);
+        }
+    }
+    for entry in env_map.split([',', ';', '\n']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((key, shop)) = entry.split_once('=') {
+            push(key, shop);
+        }
+    }
+    mappings
+}
+
+/// Extract the numeric seller id from a Qianniu conversation id such as
+/// `<buyer>.1-<seller>.1#11001@cntaobao`.
+pub fn seller_id_from_conversation_id(conversation_id: &str) -> Option<String> {
+    let marker = ".1-";
+    let start = conversation_id.find(marker)? + marker.len();
+    let rest = &conversation_id[start..];
+    let end = rest.find(".1#")?;
+    let candidate = &rest[..end];
+    if candidate.len() >= 6 && candidate.chars().all(|ch| ch.is_ascii_digit()) {
+        Some(candidate.to_string())
+    } else {
+        None
     }
 }
 
@@ -537,6 +662,40 @@ mod tests {
                 .join("outbox")
                 .to_string_lossy()
                 .as_ref()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_shop_mappings_and_optional_shop_id() {
+        let path = write_ini(
+            "[collector]\nshop_id =\noperator_account =\n\n[shops]\naccount:Tb940472610424 = 391610546\nseller:2218407736478 = 391610546\nseller:3333333333333 = 999999\n",
+        );
+        let args = vec!["-c".to_string(), path.to_string_lossy().into_owned()];
+        let config = CollectorConfig::load(&args);
+        assert_eq!(config.configured_shop_id(), None);
+        assert_eq!(
+            config
+                .resolve_shop_for_identity("tb940472610424", "")
+                .as_deref(),
+            Some("391610546")
+        );
+        assert_eq!(
+            config
+                .resolve_shop_for_identity("other-account", "2218407736478")
+                .as_deref(),
+            Some("391610546")
+        );
+        assert_eq!(
+            config
+                .resolve_shop_for_identity("other-account", "3333333333333")
+                .as_deref(),
+            Some("999999")
+        );
+        assert_eq!(
+            seller_id_from_conversation_id("2220000000002.1-2218407736478.1#11001@cntaobao")
+                .as_deref(),
+            Some("2218407736478")
         );
         let _ = std::fs::remove_file(&path);
     }

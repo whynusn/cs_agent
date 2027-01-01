@@ -134,6 +134,11 @@ impl RendererCollector {
             self.scanner.binding_count(),
             self.scanner.pending_count()
         );
+        for event in &mut events {
+            if let Some(shop) = config.resolve_shop_for_event(event) {
+                event.payload.shop_id = shop;
+            }
+        }
         events
     }
 }

@@ -278,7 +278,7 @@ fn scan_loop(
     let mut last_throttle_log = Instant::now() - Duration::from_secs(10);
 
     while running.load(Ordering::SeqCst) {
-        let mut snapshot = config
+        let snapshot = config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -321,21 +321,7 @@ fn scan_loop(
         let events = memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scan_once(&mut snapshot, force_full);
-
-        // Identity discovery mutates the scan snapshot; promote it to the shared
-        // configuration so heartbeat and later events use the latest account/UID.
-        {
-            let mut shared = config
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if shared.operator_account != snapshot.operator_account {
-                shared.operator_account = snapshot.operator_account.clone();
-            }
-            if shared.operator_user_id != snapshot.operator_user_id {
-                shared.operator_user_id = snapshot.operator_user_id.clone();
-            }
-        }
+            .scan_once(&snapshot, force_full);
 
         if !events.is_empty() {
             for event in events {
@@ -521,11 +507,12 @@ fn heartbeat_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let memory_status = memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status()
-            .to_string();
+        let (memory_status, processes) = {
+            let guard = memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.status(), guard.snapshots())
+        };
         let renderer_status = renderer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -536,10 +523,38 @@ fn heartbeat_loop(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let outbox_stats = outbox.stats();
+        let mut operator_accounts: Vec<String> = processes
+            .iter()
+            .map(|process| process.operator_account.trim().to_string())
+            .filter(|account| !account.is_empty())
+            .collect();
+        operator_accounts.sort();
+        operator_accounts.dedup();
+        let mut shop_ids: Vec<String> = processes
+            .iter()
+            .map(|process| process.shop_id.trim().to_string())
+            .filter(|shop| !shop.is_empty() && !shop.eq_ignore_ascii_case("unknown-shop"))
+            .collect();
+        shop_ids.sort();
+        shop_ids.dedup();
+        let primary_shop = if shop_ids.len() == 1 {
+            shop_ids[0].clone()
+        } else {
+            snapshot.shop_id.clone()
+        };
+        let primary_account = if operator_accounts.len() == 1 {
+            operator_accounts[0].clone()
+        } else {
+            snapshot.operator_account.clone()
+        };
         let body = json!({
             "collector_id": snapshot.collector_id,
-            "shop_id": snapshot.shop_id,
-            "operator_account": snapshot.operator_account,
+            "shop_id": primary_shop,
+            "shop_ids": shop_ids,
+            "operator_account": primary_account,
+            "operator_accounts": operator_accounts,
+            "process_count": processes.len(),
+            "processes": processes,
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
             "hostname": machine_name(),

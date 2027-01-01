@@ -187,8 +187,10 @@ impl Sender {
                 "User-Agent",
                 &format!("csagent-collector/{}", self.config.collector_id),
             )
-            .set("X-Collector-Id", &self.config.collector_id)
-            .set("X-Shop-Id", &self.config.shop_id);
+            .set("X-Collector-Id", &self.config.collector_id);
+        if let Some(shop_id) = self.config.configured_shop_id() {
+            request = request.set("X-Shop-Id", shop_id);
+        }
         if !self.config.collector_token.is_empty() {
             request = request.set("X-Collector-Token", &self.config.collector_token);
         }

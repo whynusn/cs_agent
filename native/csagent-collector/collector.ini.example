@@ -15,9 +15,16 @@ max_bytes = 268435456
 
 [collector]
 id =
-shop_id = unknown-shop
+# Optional fallback shop id. Leave blank when the server collector token
+# is bound to a shop; the server fills the shop from the token.
+shop_id =
 operator_account =
 platform = taobao
+
+[shops]
+# Optional per-account or per-seller shop mapping for multi-shop machines:
+# account:tb940472610424 = 391610546
+# seller:2218407736478 = 391610546
 
 [memory]
 enabled = true

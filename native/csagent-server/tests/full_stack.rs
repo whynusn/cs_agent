@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use csagent_server::api::{serve_listener, AppState};
-use csagent_server::infra::{AuthConfig, SqliteStore};
+use csagent_server::infra::{AuthConfig, CollectorTokenBinding, SqliteStore};
 use csagent_server::knowledge::KnowledgePack;
 use csagent_server::workflow::ports::DecisionPublisher;
 use csagent_server::workflow::DecisionWorkflow;
@@ -959,6 +959,7 @@ fn knowledge_import_proposals_approval_rejection_history_and_hot_reload() {
 fn auth_collector_overlay_api_ws_and_sse() {
     let auth = AuthConfig {
         collector_token: "collector-secret".to_string(),
+        collector_tokens: Vec::new(),
         collector_ids: vec!["collector-1".to_string()],
         collector_shop_id: "shop-1".to_string(),
         overlay_token: "overlay-secret".to_string(),
@@ -1459,4 +1460,238 @@ fn health_and_audit_and_session_focus_fallback() {
     let (status, audit) = http_request(&server, "GET", "/v1/audit?limit=10", None, &[]);
     assert_eq!(status, 200);
     assert!(audit["total"].is_u64());
+}
+
+#[test]
+fn multi_tenant_collector_tokens_bind_shop_and_isolate_sessions_and_knowledge() {
+    let auth = AuthConfig {
+        collector_token: String::new(),
+        collector_tokens: vec![
+            CollectorTokenBinding {
+                token: "token-shop-a".to_string(),
+                shop_id: "shop-a".to_string(),
+            },
+            CollectorTokenBinding {
+                token: "token-shop-b".to_string(),
+                shop_id: "shop-b".to_string(),
+            },
+            CollectorTokenBinding {
+                token: "token-wild".to_string(),
+                shop_id: String::new(),
+            },
+        ],
+        collector_ids: Vec::new(),
+        collector_shop_id: String::new(),
+        overlay_token: "overlay-secret".to_string(),
+        api_token: "api-secret".to_string(),
+    };
+    let server = TestServer::start("multi-tenant", auth);
+    let api_headers = [("X-API-Token", "api-secret")];
+
+    let (status, _) = http_request(&server, "GET", "/v1/sessions", None, &[]);
+    assert_eq!(status, 401);
+
+    let mut event_a = message_event(
+        "evt-mt-a",
+        "idem-mt-a",
+        "conv-shared",
+        "收到床有小划痕 掉漆了",
+        "customer",
+    );
+    event_a["payload"]["shop_id"] = json!("unknown-shop");
+    let (status, accepted_a) = http_request(
+        &server,
+        "POST",
+        "/v1/platform/events/batch",
+        Some(&json!({"batch_id": "b-mt-a", "events": [event_a]})),
+        &[("X-Collector-Token", "token-shop-a")],
+    );
+    assert_eq!(status, 200, "{accepted_a}");
+    assert_eq!(accepted_a["accepted"], json!(["evt-mt-a"]));
+
+    let mut event_b = message_event(
+        "evt-mt-b",
+        "idem-mt-b",
+        "conv-shared",
+        "收到床有小划痕 掉漆了",
+        "customer",
+    );
+    event_b["payload"]["shop_id"] = json!("unknown-shop");
+    let (status, accepted_b) = http_request(
+        &server,
+        "POST",
+        "/v1/platform/events/batch",
+        Some(&json!({"batch_id": "b-mt-b", "events": [event_b]})),
+        &[("X-Collector-Token", "token-shop-b")],
+    );
+    assert_eq!(status, 200, "{accepted_b}");
+    assert_eq!(accepted_b["accepted"], json!(["evt-mt-b"]));
+
+    let (status, sessions_a) = http_request(
+        &server,
+        "GET",
+        "/v1/sessions?shop_id=shop-a",
+        None,
+        &api_headers,
+    );
+    assert_eq!(status, 200, "{sessions_a}");
+    assert_eq!(sessions_a["total"], json!(1));
+    assert_eq!(sessions_a["items"][0]["shop_id"], json!("shop-a"));
+    assert_eq!(
+        sessions_a["items"][0]["conversation_id"],
+        json!("conv-shared")
+    );
+    let session_a_key = sessions_a["items"][0]["session_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, sessions_b) = http_request(
+        &server,
+        "GET",
+        "/v1/sessions?shop_id=shop-b",
+        None,
+        &api_headers,
+    );
+    assert_eq!(sessions_b["total"], json!(1));
+    assert_eq!(sessions_b["items"][0]["shop_id"], json!("shop-b"));
+    assert_ne!(sessions_b["items"][0]["session_key"], json!(session_a_key));
+    let (_, all_sessions) = http_request(&server, "GET", "/v1/sessions", None, &api_headers);
+    assert_eq!(all_sessions["total"], json!(2));
+
+    let (status, mismatch) = http_request(
+        &server,
+        "POST",
+        "/v1/platform/collectors/heartbeat",
+        Some(&json!({"collector_id": "collector-a"})),
+        &[
+            ("X-Collector-Token", "token-shop-a"),
+            ("X-Shop-Id", "shop-b"),
+        ],
+    );
+    assert_eq!(status, 403, "{mismatch}");
+
+    let (status, heartbeat) = http_request(
+        &server,
+        "POST",
+        "/v1/platform/collectors/heartbeat",
+        Some(&json!({"collector_id": "collector-a", "shop_id": "unknown-shop"})),
+        &[("X-Collector-Token", "token-shop-a")],
+    );
+    assert_eq!(status, 200, "{heartbeat}");
+    let (_, collectors) = http_request(
+        &server,
+        "GET",
+        "/v1/platform/collectors",
+        None,
+        &api_headers,
+    );
+    assert_eq!(collectors["items"][0]["shop_id"], json!("shop-a"));
+
+    let mut event_c = message_event(
+        "evt-mt-c",
+        "idem-mt-c",
+        "conv-c",
+        "物流到哪里了 什么时候送到",
+        "customer",
+    );
+    event_c["payload"]["shop_id"] = json!("shop-c");
+    let (status, accepted_c) = http_request(
+        &server,
+        "POST",
+        "/v1/platform/events/batch",
+        Some(&json!({"batch_id": "b-mt-c", "events": [event_c]})),
+        &[("X-Collector-Token", "token-wild"), ("X-Shop-Id", "shop-c")],
+    );
+    assert_eq!(status, 200, "{accepted_c}");
+    assert_eq!(accepted_c["accepted"], json!(["evt-mt-c"]));
+
+    let mut unbound_event = message_event(
+        "evt-mt-unknown",
+        "idem-mt-unknown",
+        "conv-unknown",
+        "你好",
+        "customer",
+    );
+    unbound_event["payload"]["shop_id"] = json!("unknown-shop");
+    let (status, rejected_unbound) = http_request(
+        &server,
+        "POST",
+        "/v1/platform/events/batch",
+        Some(&json!({"batch_id": "b-mt-unknown", "events": [unbound_event]})),
+        &[("X-Collector-Token", "token-wild")],
+    );
+    assert_eq!(status, 200, "{rejected_unbound}");
+    assert_eq!(rejected_unbound["accepted"], json!([]));
+    assert_eq!(
+        rejected_unbound["rejected"][0]["code"],
+        json!("VALIDATION_ERROR")
+    );
+
+    let (status, imported) = http_request(
+        &server,
+        "POST",
+        "/v1/knowledge/import?auto_publish=true",
+        Some(&json!({"units": [{
+            "knowledge_id": "kn_shop_a_only",
+            "tenant_id": "default",
+            "shop_ids": ["shop-a"],
+            "kind": "fact",
+            "title": "店铺A专属规则",
+            "trigger": "店铺A专属 测试",
+            "content": "这是仅店铺A可见的规则内容",
+            "application_mode": "contextual",
+            "priority": 90,
+            "params": {}
+        }]})),
+        &api_headers,
+    );
+    assert_eq!(status, 200, "{imported}");
+    let (_, knowledge_a) = http_request(
+        &server,
+        "GET",
+        "/v1/knowledge?shop_id=shop-a",
+        None,
+        &api_headers,
+    );
+    assert!(knowledge_a["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["knowledge_id"] == json!("kn_shop_a_only")));
+    let (_, knowledge_b) = http_request(
+        &server,
+        "GET",
+        "/v1/knowledge?shop_id=shop-b",
+        None,
+        &api_headers,
+    );
+    assert!(!knowledge_b["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["knowledge_id"] == json!("kn_shop_a_only")));
+    let (_, decision_a) = http_request(
+        &server,
+        "POST",
+        "/v1/decisions",
+        Some(&json!({"shop_id": "shop-a", "message": "店铺A专属 测试"})),
+        &api_headers,
+    );
+    let (_, decision_b) = http_request(
+        &server,
+        "POST",
+        "/v1/decisions",
+        Some(&json!({"shop_id": "shop-b", "message": "店铺A专属 测试"})),
+        &api_headers,
+    );
+    assert!(decision_a["evidence_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "kn_shop_a_only"));
+    assert!(!decision_b["evidence_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "kn_shop_a_only"));
 }

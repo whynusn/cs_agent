@@ -15,7 +15,7 @@
 
 | 数据 | 来源 | 实现要点 |
 | --- | --- | --- |
-| 买家消息 | `AliWorkbench` 主进程私有堆的 msgpack 聊天记录 | 冷启动全量扫描所有可读私有区域（最小 64KB）；保留最多 6 个热窗口；64KB 页哈希跳过未变化页；周期全量恢复扫描；从 mid 派生 `event_id` |
+| 买家消息 | `AliWorkbench` 主进程私有堆的 msgpack 聊天记录 | 扫描所有匹配的千牛进程（多开/多账号），按 PID 独立维护热窗口、页哈希、去重与身份；冷启动全量扫描所有可读私有区域（最小 64KB）；保留最多 6 个热窗口；64KB 页哈希跳过未变化页；周期全量恢复扫描；从 mid 派生 `event_id` |
 | 订单/物流事实 | 内存中的 `reception.detail.get` 响应 | 解析 `tradeSimpleList[]`、`bizOrderId`、`logisticsStatus`/`payStatus`、`modifiedTime`、买家映射；支持 `seller_id` 配置与学习；只输出白名单字段 |
 | 订单卡片 | `AliRender` 进程内存中的 `trade.query` JSONP 响应 | 后台 renderer 扫描线程（默认开启、默认间隔 15s）；请求-响应通过 `callback + encryptId/securityBuyerUid` 绑定；支持 UTF-8/UTF-16、pending 缓存、回调复用按 `t` 选新；只输出金额、商品项、付款/创建时间等白名单字段 |
 | 图片附件 | 聊天记录中的附件 | 采集附件元数据与清理后的 URL（不下载图片字节）；控制台/手工可上传到 `POST /v1/attachments/{att_id}` |
@@ -25,7 +25,7 @@
 
 - 内存热区扫描按快速档（默认 250ms）/ 慢速档（5s）自适应；
 - UIA、可选文件模式（`[file] paths`）与可选 UDP 端口可立即唤醒扫描；
-- 目标进程重启或热区失效时执行全量扫描并重新选区；
+- 目标进程重启或热区失效时执行全量扫描并重新选区；多开时每个千牛 PID 独立选区、独立身份发现，进程退出后清理对应状态；
 - 单实例命名互斥锁基于 `collector.id`，防止计划任务拉起重复实例；
 - 日志按 10MiB 轮转，只记录事件 ID、计数与状态码，不记录消息正文。
 
@@ -37,23 +37,24 @@
 
 | 段 | 键 | 说明 |
 | --- | --- | --- |
-| `[server]` | `url` / `token` / `timeout_ms` / `heartbeat_interval_ms` / `retry_delay_ms` | 本机 agent 地址与鉴权、超时、心跳、重试间隔 |
+| `[server]` | `url` / `token` / `timeout_ms` / `heartbeat_interval_ms` / `retry_delay_ms` | 服务端地址与鉴权、超时、心跳、重试间隔 |
 | `[outbox]` | `max_pending_events` / `max_files` / `max_bytes` | 内存队列与磁盘 outbox 上限；超限时最旧事件移入 `outbox/overflow` |
-| `[collector]` | `id` / `shop_id` / `operator_account` / `platform` | 采集实例与店铺/客服身份（`shop_id` 迁移见下文） |
+| `[collector]` | `id` / `shop_id` / `operator_account` / `platform` | 采集实例与兜底客服身份；`shop_id` 可留空，由服务端 collector token 绑定店铺 |
+| `[shops]` | `account:<账号> = <shop_id>` / `seller:<seller_id> = <shop_id>` | 多店铺机器上的账号/卖家到店铺映射；也支持 `CS_AGENT_SHOP_MAP` 环境变量（逗号/分号分隔） |
 | `[memory]` | `enabled` / `process_names` / `renderer_*` / `fast_interval_ms` / `full_interval_ms` / `max_hot_window_bytes` / `max_events_per_full_scan` | 内存与 renderer 扫描参数 |
 | `[uia]` | `enabled` / `poll_interval_ms` / `max_nodes` | UIA 轮询（当前千牛 CEF 无消息列表信号，仅保留） |
 | `[file]` / `[udp]` | `enabled` / `paths` / `port` | 可选外部触发源，默认关闭 |
 
 ### 1.4 投递协议
 
-- 事件逐条 `POST /v1/platform/events/batch`，头带 `X-Collector-Id`、`X-Shop-Id`、`X-Collector-Token`；
+- 事件逐条 `POST /v1/platform/events/batch`，头带 `X-Collector-Id`、`X-Collector-Token`，有兜底 `shop_id` 时带 `X-Shop-Id`；
 - 成功删除 outbox 文件；失败按 `server.retry_delay_ms` 重试；
-- 心跳 `POST /v1/platform/collectors/heartbeat` 上报版本、计数、内存扫描统计、renderer 与 UIA 状态；
+- 心跳 `POST /v1/platform/collectors/heartbeat` 上报版本、计数、内存扫描统计、renderer 与 UIA 状态，以及每个千牛进程的 PID、账号、店铺和扫描摘要；
 - 单条投递保证一个坏事件不会毒化整批。
 
 ### 1.5 安装
 
-- 独立采集器：运行 `install-collector.cmd`，复制到 `%LOCALAPPDATA%\CsAgent\native-collector`，写入 `collector.ini`，注册每分钟交互式计划任务 `CS Agent Qianniu Collector` 并立即启动；`uninstall-collector.cmd` 停止并移除任务。
+- 独立采集器：运行 `install-collector.cmd`，复制到 `%LOCALAPPDATA%\CsAgent\native-collector`，写入 `collector.ini`，注册每分钟交互式计划任务 `CS Agent Qianniu Collector` 并立即启动；`shop_id` 可留空，由服务端 collector token 绑定店铺；`uninstall-collector.cmd` 停止并移除任务。
 - 随 agent 一起运行：桌面双击 `run-all.vbs`（无空控制台窗口）；`run-all.cmd` 用于控制台诊断；`stop-all.cmd` 停止。
 
 ---
@@ -156,8 +157,8 @@ CI（`.github/workflows/ci.yml`）：
 
 ## 5. 已知边界
 
-- **`shop_id` 配置**：当前历史配置中的 `2223047093745` 实际是买家 ID，权威店铺 ID 为 `391610546`；上线前必须更新配置并迁移历史会话。
-- **消息覆盖**：只能采集进入过千牛进程内存的消息；切换到未加载过的会话时没有历史回填。
+- **`shop_id` 归属**：服务端 `CS_AGENT_COLLECTOR_TOKENS=token=shop_id` 绑定的 token 会把该采集器的事件统一归到绑定店铺；多店铺机器使用 `token=*` 时需在 `[shops]` 配置账号或 `seller_id` 到店铺的映射。无法匹配映射且没有绑定 token 的事件会被服务端拒绝，不会静默写入 `unknown-shop`。
+- **消息覆盖**：只能采集进入过千牛进程内存且被现有解析器识别的消息；切换到未加载过的会话时没有历史回填，多开/多账号也只是对运行中各千牛进程做尽力扫描，不保证不漏。
 - **焦点延迟**：日志通道的延迟下限由千牛自身刷盘周期决定（活跃约 1s，空闲 3–10s）；日志落盘后 agent 处理 <50ms。
 - **UIA / CDP**：当前千牛版本不可用，仅保留诊断/预留。
 - **订单卡片**：只处理结构化 `trade.query` JSONP；碎片化卡片与真实物流详情未处理。
@@ -171,9 +172,9 @@ CI（`.github/workflows/ci.yml`）：
 - T4 事件批量接入与逐事件去重/拒绝、collector 心跳、T7 焦点历史上行；
 - T5 同端口 Overlay WebSocket（回放、cursor/sync、focus、ack/action、ping/pong）与 Overlay HTTP pushes/recent-cache/action；
 - 知识导入/提案/审批/拒绝/历史/发布与运行时知识包热更新；
-- 决策 SSE 流式输出、API/collector/overlay token 鉴权；
+- 决策 SSE 流式输出、API/collector/overlay token 鉴权；支持 `CS_AGENT_COLLECTOR_TOKENS=token=shop_id` 多商家 token 绑定，按 token 归属店铺，会话/知识按 `shop_id` 隔离；
 - 后台自动决策队列与 Overlay 推送；同批次同会话合并到最新 revision。
 
 构建、运行、环境变量、完整接口、鉴权规则、压测记录与当前边界见 [csagent-server/README.md](csagent-server/README.md)。
 
-CI 会运行 `cargo fmt/clippy/test --workspace`（当前 Rust workspace 140 passed，其中 `csagent-server` 20 个测试），并分别打包 Linux / Windows 服务端二进制 artifact。
+CI 会运行 `cargo fmt/clippy/test --workspace`（当前 Rust workspace 143 passed，其中 `csagent-server` 22 个测试），并分别打包 Linux / Windows 服务端二进制 artifact。

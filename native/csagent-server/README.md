@@ -28,13 +28,14 @@ cargo test -p csagent-server
 cargo build --release -p csagent-server
 ```
 
-服务端测试共 20 个：
+服务端测试共 22 个：
 
 - 6 个 golden：58 行分类、35 条结构化抽取、104 条检索、常驻规则/作用域/证据投影、策略内核/护栏；
 - 7 个 workflow/API：单 LLM 成功、非法输出、传输失败、模板兜底、SQLite 持久化、API 路由；
-- 7 个全链路集成：T4 批量入库/去重/逐事件拒绝、会话/事实/协商状态持久化与重启恢复、自动决策推送、Overlay HTTP/WS 回放/同步/焦点/ack/action、知识导入/提案/审批/拒绝/历史/热更新、SSE、采集器心跳、焦点历史、API/collector/overlay 鉴权。
+- 8 个全链路集成：T4 批量入库/去重/逐事件拒绝、会话/事实/协商状态持久化与重启恢复、自动决策推送、Overlay HTTP/WS 回放/同步/焦点/ack/action、知识导入/提案/审批/拒绝/历史/热更新、SSE、采集器心跳、焦点历史、API/collector/overlay 鉴权、多商家 token 绑定与会话/知识隔离；
+- 1 个配置单元测试：多商家 collector token 绑定解析。
 
-当前仓库基线：Rust workspace **140 passed**（59 agent + 48 collector + 13 proto + 20 server）；Python **186 passed**，Ruff 通过。
+当前仓库基线：Rust workspace **143 passed**（59 agent + 49 collector + 13 proto + 22 server）；Python **186 passed**，Ruff 通过。
 
 ## 知识包导出与导入边界
 
@@ -67,9 +68,10 @@ CS_AGENT_KNOWLEDGE_PACK=native/csagent-server/tests/fixtures/excel_knowledge_pac
 | `CS_AGENT_KNOWLEDGE_PACK` | 未设置（空包） | 初始知识包 JSON；未设置时可用 SQLite 中已有知识 |
 | `CS_AGENT_SERVER_WORKERS` | `4` | 有界 HTTP worker 线程数（1–32）；WebSocket 使用独立连接线程 |
 | `CS_AGENT_PUSH_TTL_S` | `30` | Overlay push `expires_at` TTL（5–3600 秒） |
-| `CS_AGENT_COLLECTOR_TOKEN` | 空（不校验） | 采集器/agent 上行 `X-Collector-Token` 校验 |
+| `CS_AGENT_COLLECTOR_TOKENS` | 空 | 多商家 token→店铺绑定，逗号/分号分隔，如 `tokenA=391610546,tokenB=222222`；`token=*` 表示 token 有效但店铺由事件 payload 指定；绑定的 token 会把事件 `shop_id` 统一归属到绑定店铺，并允许 `unknown-shop`/空 `X-Shop-Id` |
+| `CS_AGENT_COLLECTOR_TOKEN` | 空（不校验） | 旧单 token 配置；未配置 `CS_AGENT_COLLECTOR_TOKENS` 时兼容使用 |
 | `CS_AGENT_COLLECTOR_IDS` | 空（不限制） | 逗号分隔采集器 ID 白名单；配置后要求 `X-Collector-Id` 在白名单内（agent relay 使用 `csagent-agent`，如启用白名单需一并加入） |
-| `CS_AGENT_COLLECTOR_SHOP_ID` | 空（不校验） | 若配置且请求带 `X-Shop-Id`，必须匹配 |
+| `CS_AGENT_COLLECTOR_SHOP_ID` | 空（不校验） | 旧单店铺兼容配置；新部署请改用 `CS_AGENT_COLLECTOR_TOKENS` 的 `token=shop_id` 绑定 |
 | `CS_AGENT_OVERLAY_TOKEN` | 空（不校验） | Overlay HTTP/WS token；支持 `X-Overlay-Token`、`Authorization: Bearer`、WebSocket 查询参数 `token` |
 | `CS_AGENT_API_TOKEN` | 空（不校验） | 决策/知识/会话/诊断 API token；支持 `X-API-Token` 或 `Authorization: Bearer` |
 | `CS_AGENT_LLM_BASE_URL` | 未设置 | OpenAI-compatible 根地址；设置后启用外部 LLM |
@@ -78,6 +80,8 @@ CS_AGENT_KNOWLEDGE_PACK=native/csagent-server/tests/fixtures/excel_knowledge_pac
 | `CS_AGENT_LLM_TIMEOUT_SECS` | `20` | LLM 请求超时（1–120 秒） |
 
 鉴权默认关闭，仅适合本地/内网联调；对公网/跨机部署前必须配置 token 并在前置代理终止 TLS。
+
+多商家部署示例：`CS_AGENT_COLLECTOR_TOKENS=tokenA=391610546,tokenB=222222`。每个 token 绑定自己的 `shop_id`，采集器可以不填 `shop_id`（客户端发送 `unknown-shop` 时由服务端按 token 归属）；会话仍按 `platform + shop_id + account_id + conversation_id` 隔离，知识检索按请求/会话的 `shop_id` 过滤。`GET /v1/sessions?shop_id=` 和 `GET /v1/knowledge?shop_id=` 支持按店铺过滤。多开采集器可以使用 `token=*` 通配 token，此时事件 payload 必须带真实 `shop_id`，由采集器侧 `[shops]` 映射负责区分账号/卖家所属店铺。
 
 ## HTTP 接口
 

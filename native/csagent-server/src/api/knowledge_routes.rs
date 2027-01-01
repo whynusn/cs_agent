@@ -20,6 +20,7 @@ fn reload_pack(state: &AppState) -> Result<(), (u16, Value)> {
 pub fn list_knowledge(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
     let status = query_value(ctx, "status").filter(|value| !value.is_empty());
     let tenant_id = query_value(ctx, "tenant_id").filter(|value| !value.is_empty());
+    let shop_id = query_value(ctx, "shop_id").filter(|value| !value.is_empty());
     match state
         .knowledge
         .list_units(status.as_deref(), tenant_id.as_deref())
@@ -28,6 +29,11 @@ pub fn list_knowledge(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
             let pack = state.pack_snapshot();
             let items = units
                 .into_iter()
+                .filter(|unit| {
+                    shop_id.as_deref().is_none_or(|shop| {
+                        unit.shop_ids.is_empty() || unit.shop_ids.iter().any(|item| item == shop)
+                    })
+                })
                 .map(|unit| serde_json::to_value(unit).unwrap_or(Value::Null))
                 .collect::<Vec<_>>();
             (

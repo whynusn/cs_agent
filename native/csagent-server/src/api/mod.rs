@@ -209,30 +209,90 @@ fn collector_id_hint(ctx: &RequestContext) -> Option<String> {
         })
 }
 
+fn supplied_collector_token(ctx: &RequestContext) -> &str {
+    ctx.header("x-collector-token").map(str::trim).unwrap_or("")
+}
+
+fn find_collector_token_binding<'a>(
+    state: &'a AppState,
+    supplied: &str,
+) -> Option<&'a crate::infra::CollectorTokenBinding> {
+    state
+        .auth
+        .collector_tokens
+        .iter()
+        .find(|binding| constant_time_eq(supplied, binding.token.trim()))
+}
+
+fn is_unspecified_shop(shop: &str) -> bool {
+    let shop = shop.trim();
+    shop.is_empty() || shop.eq_ignore_ascii_case("unknown-shop")
+}
+
+fn collector_auth_configured(state: &AppState) -> bool {
+    !state.auth.collector_tokens.is_empty()
+        || !state.auth.collector_token.trim().is_empty()
+        || !state.auth.collector_shop_id.trim().is_empty()
+}
+
+/// Resolve the shop bound to the caller's collector token.
+///
+/// Multi-tenant tokens (`CS_AGENT_COLLECTOR_TOKENS=token=shop_id`) are
+/// authoritative for their bound shop. A wildcard binding (`token=*`) or the
+/// legacy single-token configuration leaves shop selection to the payload.
+pub fn collector_bound_shop(ctx: &RequestContext, state: &AppState) -> Option<String> {
+    let supplied = supplied_collector_token(ctx);
+    if !state.auth.collector_tokens.is_empty() {
+        return find_collector_token_binding(state, supplied)
+            .and_then(|binding| binding.bound_shop().map(str::to_string));
+    }
+    let expected_token = state.auth.collector_token.trim();
+    if expected_token.is_empty() || constant_time_eq(supplied, expected_token) {
+        let shop = state.auth.collector_shop_id.trim();
+        if !shop.is_empty() {
+            return Some(shop.to_string());
+        }
+    }
+    None
+}
+
 fn authorize_collector(
     ctx: &RequestContext,
     state: &AppState,
     check_collector_id: bool,
 ) -> Result<(), (u16, String)> {
-    let expected_token = state.auth.collector_token.trim();
-    if !expected_token.is_empty() {
-        let supplied = ctx.header("x-collector-token").map(str::trim).unwrap_or("");
-        if !constant_time_eq(supplied, expected_token) {
+    let supplied = supplied_collector_token(ctx);
+    let header_shop = ctx
+        .header("x-shop-id")
+        .map(str::trim)
+        .filter(|value| !is_unspecified_shop(value));
+
+    if !state.auth.collector_tokens.is_empty() {
+        let Some(binding) = find_collector_token_binding(state, supplied) else {
+            return Err((401, "collector token is invalid".to_string()));
+        };
+        if let Some(expected_shop) = binding.bound_shop() {
+            if let Some(header_shop) = header_shop {
+                if header_shop != expected_shop {
+                    return Err((403, "collector shop is not allowed".to_string()));
+                }
+            }
+        }
+    } else {
+        let expected_token = state.auth.collector_token.trim();
+        if !expected_token.is_empty() && !constant_time_eq(supplied, expected_token) {
             return Err((401, "collector token is invalid".to_string()));
         }
-    }
-    let expected_shop = state.auth.collector_shop_id.trim();
-    if !expected_shop.is_empty() {
-        if let Some(header_shop) = ctx
-            .header("x-shop-id")
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if header_shop != expected_shop {
-                return Err((403, "collector shop is not allowed".to_string()));
+        let expected_shop = state.auth.collector_shop_id.trim();
+        if !expected_shop.is_empty() {
+            if let Some(header_shop) = header_shop {
+                if header_shop != expected_shop {
+                    return Err((403, "collector shop is not allowed".to_string()));
+                }
             }
         }
     }
+
     if check_collector_id && !state.auth.collector_ids.is_empty() {
         let collector_id = collector_id_hint(ctx);
         let allowed = collector_id
@@ -449,11 +509,26 @@ fn ingest_batch(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
         .get("batch_id")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let bound_shop = collector_bound_shop(ctx, state);
     let mut events = Vec::with_capacity(raw_events.len());
     let mut rejected = Vec::new();
     for raw in raw_events {
         match serde_json::from_value::<PlatformEvent>(raw.clone()) {
-            Ok(event) => events.push(event),
+            Ok(mut event) => {
+                if let Some(shop) = bound_shop.as_deref() {
+                    event.payload.shop_id = shop.to_string();
+                } else if collector_auth_configured(state)
+                    && is_unspecified_shop(&event.payload.shop_id)
+                {
+                    rejected.push(csagent_proto::RejectedEvent {
+                        event_id: event.event_id.clone(),
+                        code: "VALIDATION_ERROR".to_string(),
+                        message: "shop_id is required for an unbound collector token".to_string(),
+                    });
+                    continue;
+                }
+                events.push(event);
+            }
             Err(error) => {
                 let event_id = raw
                     .get("event_id")
@@ -497,10 +572,15 @@ fn ingest_batch(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
 }
 
 fn ingest_single(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
-    let event: PlatformEvent = match serde_json::from_str(&ctx.body) {
+    let mut event: PlatformEvent = match serde_json::from_str(&ctx.body) {
         Ok(value) => value,
         Err(error) => return error_response(400, &format!("invalid platform event: {error}")),
     };
+    if let Some(shop) = collector_bound_shop(ctx, state) {
+        event.payload.shop_id = shop;
+    } else if collector_auth_configured(state) && is_unspecified_shop(&event.payload.shop_id) {
+        return error_response(400, "shop_id is required for an unbound collector token");
+    }
     if let Err(error) = event.validate() {
         return error_response(400, &error.to_string());
     }
@@ -542,6 +622,11 @@ fn collector_heartbeat(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
         Ok(value @ Value::Object(_)) => value,
         _ => return error_response(400, "heartbeat payload must be a JSON object"),
     };
+    if let Some(shop) = collector_bound_shop(ctx, state) {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("shop_id".to_string(), Value::String(shop));
+        }
+    }
     let collector_id = ctx
         .header("x-collector-id")
         .map(str::trim)
@@ -807,10 +892,16 @@ fn list_sessions(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
         .query("limit")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(50);
-    match state.store.list_sessions(limit) {
+    let shop_filter = ctx
+        .query("shop_id")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match state.store.list_sessions(limit.saturating_mul(4).min(500)) {
         Ok(sessions) => {
             let items = sessions
                 .into_iter()
+                .filter(|session| shop_filter.is_none_or(|shop| session.shop_id.as_str() == shop))
+                .take(limit)
                 .map(|session| serde_json::to_value(session).unwrap_or(Value::Null))
                 .collect::<Vec<_>>();
             let total = items.len();

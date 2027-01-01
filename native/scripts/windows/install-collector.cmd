@@ -20,14 +20,10 @@ set SHOP_ID=
 set OPERATOR=
 set TOKEN=
 set /p SERVER_URL=Server URL [%SERVER_URL%]:
-set /p SHOP_ID=Shop ID (required):
+set /p SHOP_ID=Shop ID [optional; blank lets server token decide]:
 set /p OPERATOR=Operator account [%USERNAME%]:
 set /p TOKEN=Collector token (optional):
 
-if "%SHOP_ID%"=="" (
-  echo Shop ID is required.
-  exit /b 1
-)
 if "%OPERATOR%"=="" set OPERATOR=%USERNAME%
 
 (
@@ -48,6 +44,11 @@ if "%OPERATOR%"=="" set OPERATOR=%USERNAME%
   echo shop_id = %SHOP_ID%
   echo operator_account = %OPERATOR%
   echo platform = taobao
+  echo.
+  echo [shops]
+  echo # Optional per-account or per-seller shop mappings
+  echo # account:tb940472610424 = 391610546
+  echo # seller:2218407736478 = 391610546
   echo.
   echo [memory]
   echo enabled = true
