@@ -507,17 +507,14 @@ fn heartbeat_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let (memory_status, processes) = {
-            let guard = memory
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (guard.status(), guard.snapshots())
+        let (memory_status, processes) = match memory.try_lock() {
+            Ok(guard) => (guard.status(), guard.snapshots()),
+            Err(_) => ("scanning".to_string(), Vec::new()),
         };
-        let renderer_status = renderer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status()
-            .to_string();
+        let renderer_status = match renderer.try_lock() {
+            Ok(guard) => guard.status().to_string(),
+            Err(_) => "scanning".to_string(),
+        };
         let uia = uia_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
