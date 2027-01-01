@@ -56,6 +56,7 @@ if "%OPERATOR%"=="" set OPERATOR=%USERNAME%
   echo renderer_enabled = true
   echo renderer_process_names = AliRender
   echo renderer_scan_interval_ms = 15000
+  echo renderer_max_processes = 1
   echo signature_text =
   echo json_parser_enabled = true
   echo fast_interval_ms = 250

@@ -32,6 +32,8 @@ process_names = Qianniu,qianniu,AliWorkbench,QianniuLikeTarget64
 renderer_enabled = true
 renderer_process_names = AliRender
 renderer_scan_interval_ms = 15000
+# Only renderer processes active since the previous scan are scanned.
+renderer_max_processes = 1
 signature_text =
 json_parser_enabled = true
 fast_interval_ms = 250

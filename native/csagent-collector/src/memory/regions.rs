@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use csagent_proto::PlatformEvent;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -15,7 +15,9 @@ use windows::Win32::System::Memory::{
     PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+};
 
 use crate::config::CollectorConfig;
 use crate::normalize::dedup::SeenCache;
@@ -141,6 +143,23 @@ pub(super) fn process_working_set(handle: &HANDLE) -> u64 {
     unsafe {
         if GetProcessMemoryInfo(*handle, &mut counters, counters.cb).is_ok() {
             counters.WorkingSetSize as u64
+        } else {
+            0
+        }
+    }
+}
+
+pub(super) fn process_cpu_time(handle: &HANDLE) -> u64 {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        if GetProcessTimes(*handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+            let kernel_ticks =
+                ((kernel.dwHighDateTime as u64) << 32) | u64::from(kernel.dwLowDateTime);
+            let user_ticks = ((user.dwHighDateTime as u64) << 32) | u64::from(user.dwLowDateTime);
+            kernel_ticks.saturating_add(user_ticks)
         } else {
             0
         }
