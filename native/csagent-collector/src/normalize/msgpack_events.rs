@@ -165,7 +165,11 @@ pub fn clean_ali_id(nick: Option<&str>) -> Option<String> {
     if let Some(colon) = value.find(':') {
         value.truncate(colon);
     }
-    if value.len() >= "cntaobao".len() && value[..8].eq_ignore_ascii_case("cntaobao") {
+    if value
+        .as_bytes()
+        .get(.."cntaobao".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"cntaobao"))
+    {
         value.drain(0.."cntaobao".len());
     }
     let trimmed = value.trim().to_string();
@@ -444,6 +448,18 @@ mod tests {
         let buffer = payload_with_content(content);
 
         assert!(parse_message_pack(&config, &buffer, 0, buffer.len(), 0x7f110000).is_none());
+    }
+
+    #[test]
+    fn clean_ali_id_handles_non_ascii_prefix_boundaries() {
+        assert_eq!(
+            clean_ali_id(Some("你好世界你好")).as_deref(),
+            Some("你好世界你好")
+        );
+        assert_eq!(
+            clean_ali_id(Some("cntaobaotb123")).as_deref(),
+            Some("tb123")
+        );
     }
 
     #[test]
