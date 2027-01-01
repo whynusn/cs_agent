@@ -19,6 +19,31 @@ pub fn initialize(directory: &str) {
     let _ = LOG_PATH.set(Mutex::new(Some(path)));
 }
 
+/// Install a panic hook that records the panic location before aborting.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_default();
+        let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        error("panic", &[("location", &location), ("message", &message)]);
+    }));
+}
+
 /// Write an informational collector lifecycle event.
 pub fn info(event: &str, fields: &[(&str, &str)]) {
     write("INFO", event, fields);

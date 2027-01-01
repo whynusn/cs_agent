@@ -19,6 +19,8 @@ pub enum DecodeError {
     UnexpectedEnd,
     #[error("unsupported MessagePack code: 0x{0:02X}")]
     UnsupportedCode(u8),
+    #[error("MessagePack nesting is too deep")]
+    DepthLimit,
 }
 
 impl Value {
@@ -50,15 +52,24 @@ impl Value {
     }
 }
 
+const MAX_DEPTH: usize = 64;
+
 /// Decode one value and return the number of bytes consumed.
 pub fn decode(buffer: &[u8], offset: usize) -> Result<(Value, usize), DecodeError> {
+    decode_at(buffer, offset, 0)
+}
+
+fn decode_at(buffer: &[u8], offset: usize, depth: usize) -> Result<(Value, usize), DecodeError> {
+    if depth > MAX_DEPTH {
+        return Err(DecodeError::DepthLimit);
+    }
     let mut cursor = offset;
     let code = next_byte(buffer, &mut cursor)?;
     let value = match code {
         0x00..=0x7f => Value::Int(code as i64),
         0xe0..=0xff => Value::Int(code as i8 as i64),
-        0x80..=0x8f => decode_map(buffer, &mut cursor, (code & 0x0f) as usize)?,
-        0x90..=0x9f => decode_array(buffer, &mut cursor, (code & 0x0f) as usize)?,
+        0x80..=0x8f => decode_map(buffer, &mut cursor, (code & 0x0f) as usize, depth + 1)?,
+        0x90..=0x9f => decode_array(buffer, &mut cursor, (code & 0x0f) as usize, depth + 1)?,
         0xa0..=0xbf => Value::Str(decode_string(buffer, &mut cursor, (code & 0x1f) as usize)?),
         0xc0 => Value::Nil,
         0xc2 => Value::Bool(false),
@@ -97,41 +108,51 @@ pub fn decode(buffer: &[u8], offset: usize) -> Result<(Value, usize), DecodeErro
         }
         0xdc => {
             let length = be_u16(buffer, &mut cursor)? as usize;
-            decode_array(buffer, &mut cursor, length)?
+            decode_array(buffer, &mut cursor, length, depth + 1)?
         }
         0xdd => {
             let length = be_u32(buffer, &mut cursor)? as usize;
-            decode_array(buffer, &mut cursor, length)?
+            decode_array(buffer, &mut cursor, length, depth + 1)?
         }
         0xde => {
             let length = be_u16(buffer, &mut cursor)? as usize;
-            decode_map(buffer, &mut cursor, length)?
+            decode_map(buffer, &mut cursor, length, depth + 1)?
         }
         0xdf => {
             let length = be_u32(buffer, &mut cursor)? as usize;
-            decode_map(buffer, &mut cursor, length)?
+            decode_map(buffer, &mut cursor, length, depth + 1)?
         }
         _ => return Err(DecodeError::UnsupportedCode(code)),
     };
     Ok((value, cursor - offset))
 }
 
-fn decode_map(buffer: &[u8], cursor: &mut usize, length: usize) -> Result<Value, DecodeError> {
+fn decode_map(
+    buffer: &[u8],
+    cursor: &mut usize,
+    length: usize,
+    depth: usize,
+) -> Result<Value, DecodeError> {
     let mut entries = Vec::with_capacity(length.min(64));
     for _ in 0..length {
-        let (key, consumed) = decode(buffer, *cursor)?;
+        let (key, consumed) = decode_at(buffer, *cursor, depth)?;
         *cursor += consumed;
-        let (value, consumed) = decode(buffer, *cursor)?;
+        let (value, consumed) = decode_at(buffer, *cursor, depth)?;
         *cursor += consumed;
         entries.push((key, value));
     }
     Ok(Value::Map(entries))
 }
 
-fn decode_array(buffer: &[u8], cursor: &mut usize, length: usize) -> Result<Value, DecodeError> {
+fn decode_array(
+    buffer: &[u8],
+    cursor: &mut usize,
+    length: usize,
+    depth: usize,
+) -> Result<Value, DecodeError> {
     let mut items = Vec::with_capacity(length.min(64));
     for _ in 0..length {
-        let (item, consumed) = decode(buffer, *cursor)?;
+        let (item, consumed) = decode_at(buffer, *cursor, depth)?;
         *cursor += consumed;
         items.push(item);
     }
@@ -144,7 +165,10 @@ fn decode_string(buffer: &[u8], cursor: &mut usize, length: usize) -> Result<Str
 }
 
 fn decode_bytes(buffer: &[u8], cursor: &mut usize, length: usize) -> Result<Vec<u8>, DecodeError> {
-    if *cursor + length > buffer.len() {
+    let end = cursor
+        .checked_add(length)
+        .ok_or(DecodeError::UnexpectedEnd)?;
+    if end > buffer.len() {
         return Err(DecodeError::UnexpectedEnd);
     }
     let bytes = buffer[*cursor..*cursor + length].to_vec();
@@ -187,5 +211,11 @@ mod tests {
             value.get(&Value::Str("abc".into())).and_then(Value::as_i64),
             Some(5)
         );
+    }
+
+    #[test]
+    fn rejects_excessive_nesting() {
+        let buffer = vec![0x91u8; 100];
+        assert!(matches!(decode(&buffer, 0), Err(DecodeError::DepthLimit)));
     }
 }
