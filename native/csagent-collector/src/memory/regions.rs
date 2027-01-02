@@ -25,7 +25,8 @@ use crate::normalize::dedup::SeenCache;
 use super::patterns::scan_buffer;
 
 const MIB: usize = 1024 * 1024;
-const MAX_REGION_BYTES: usize = 1024 * MIB;
+const MAX_RENDERER_REGION_BYTES: usize = 1024 * MIB;
+const MAX_MEMORY_REGION_BYTES: usize = 8 * MIB;
 /// Real Qianniu chat records live in sub-megabyte private heap regions
 /// (measured 184-296 KB on the VM); a 1 MB floor silently skips them.
 const MIN_REGION_BYTES: usize = 64 * 1024;
@@ -167,6 +168,10 @@ pub(super) fn process_cpu_time(handle: &HANDLE) -> u64 {
 }
 
 pub(super) fn regions(handle: &HANDLE) -> Vec<(usize, usize)> {
+    regions_with_max(handle, MAX_RENDERER_REGION_BYTES)
+}
+
+pub(super) fn regions_with_max(handle: &HANDLE, max_region_bytes: usize) -> Vec<(usize, usize)> {
     let mut result = Vec::new();
     let mut address = 0x10000usize;
     unsafe {
@@ -186,7 +191,7 @@ pub(super) fn regions(handle: &HANDLE) -> Vec<(usize, usize)> {
             if size == 0 {
                 break;
             }
-            if is_readable_private(&info) && size >= MIN_REGION_BYTES && size <= MAX_REGION_BYTES {
+            if is_readable_private(&info) && size >= MIN_REGION_BYTES && size <= max_region_bytes {
                 result.push((base, size));
             }
             address = base.saturating_add(size);

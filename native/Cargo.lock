@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "csagent-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "csagent-proto",
  "rusqlite",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "csagent-collector"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "csagent-proto",
  "memchr",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "csagent-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "serde",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "csagent-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "csagent-proto",

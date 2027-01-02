@@ -28,7 +28,7 @@ use crate::config::seller_id_from_conversation_id;
 use crate::metrics;
 #[cfg(windows)]
 use regions::{
-    hot_window, open_matching_processes, read_and_scan, region_hits, regions, RegionHits,
+    hot_window, open_matching_processes, read_and_scan, region_hits, regions_with_max, RegionHits,
 };
 #[cfg(windows)]
 use std::collections::{HashMap, HashSet};
@@ -59,6 +59,8 @@ pub struct ProcessSnapshot {
 const MAX_HOT_REGIONS: usize = 6;
 #[cfg(windows)]
 const MAX_WARM_REGIONS: usize = 12;
+#[cfg(windows)]
+const MAX_MEMORY_REGION_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(windows)]
 const WARM_SCANS_PER_CYCLE: usize = 2;
 #[cfg(windows)]
@@ -298,14 +300,14 @@ impl MemoryCollector {
             any_full_scan |= full_scan;
 
             let (region_list, fresh_regions) = if full_scan {
-                let all_regions = regions(&handle);
+                let all_regions = regions_with_max(&handle, MAX_MEMORY_REGION_BYTES);
                 let _ = state.refresh_regions(&all_regions);
                 state.last_region_check = Instant::now();
                 (all_regions, Vec::new())
             } else if state.last_region_check.elapsed().as_millis() as u64
                 >= REGION_CHECK_INTERVAL_MS
             {
-                let all_regions = regions(&handle);
+                let all_regions = regions_with_max(&handle, MAX_MEMORY_REGION_BYTES);
                 let fresh = state.refresh_regions(&all_regions);
                 state.last_region_check = Instant::now();
                 (Vec::new(), fresh)

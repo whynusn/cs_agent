@@ -130,24 +130,51 @@ pub fn parse_message_pack(
         return None;
     }
 
-    let outgoing = sender_is_operator && !receiver_is_operator;
-    let buyer = if outgoing {
-        receiver.clone()
-    } else {
-        sender.clone()
+    let send_hint = extract_send_hint(body, &push_metadata);
+    let outgoing = match send_hint {
+        Some(true) => true,
+        _ => sender_is_operator && !receiver_is_operator,
     };
-    let operator_account = if config.operator_account.is_empty() {
-        if receiver_is_operator {
+    let buyer = if outgoing {
+        if !receiver_is_operator {
             receiver.clone()
         } else {
-            sender.clone()
+            buyer_fallback
+                .clone()
+                .or_else(|| (!sender_is_operator).then(|| sender.clone()))?
         }
+    } else if !sender_is_operator {
+        sender.clone()
     } else {
+        buyer_fallback
+            .clone()
+            .or_else(|| (!receiver_is_operator).then(|| receiver.clone()))?
+    };
+    let operator_account = if !config.operator_account.is_empty() {
         config.operator_account.clone()
+    } else if outgoing {
+        operator_fallback
+            .clone()
+            .or_else(|| receiver_is_operator.then(|| receiver.clone()))?
+    } else {
+        Some(receiver.clone()).or_else(|| operator_fallback.clone())?
     };
 
     learn_operator_seller_from_conversation(config, Some(&conversation_id));
-    let actor_id = sender_target.clone().unwrap_or(sender);
+    let actor_id = if outgoing {
+        sender_target
+            .clone()
+            .filter(|target| is_operator_identity(target, config))
+            .or_else(|| Some(sender.clone()).filter(|value| is_operator_identity(value, config)))
+            .or_else(|| operator_fallback.clone())
+            .or_else(|| sender_target.clone())
+            .or_else(|| Some(sender.clone()))?
+    } else {
+        sender_target
+            .clone()
+            .or_else(|| Some(sender.clone()))
+            .or_else(|| buyer_fallback.clone())?
+    };
     let source = serde_json::json!({
         "detection_source": "memory_msgpack",
         "memory_address": format!("{address:016x}"),
@@ -197,6 +224,32 @@ pub fn parse_message_pack(
             source: Some(source),
         },
     })
+}
+
+fn extract_send_hint(body: &Value, push_metadata: &Value) -> Option<bool> {
+    for scope in [push_metadata, body] {
+        for key in [
+            "pushMsgType",
+            "push_msg_type",
+            "sendType",
+            "send_type",
+            "direction",
+            "msgDirection",
+        ] {
+            let Some(value) = find_field(scope, key, 0).and_then(value_text) else {
+                continue;
+            };
+            let lower = value.to_ascii_lowercase();
+            if lower.contains("send") || lower.contains("out") || lower == "self" || lower == "1" {
+                return Some(true);
+            }
+            if lower.contains("recv") || lower.contains("receive") || lower == "in" || lower == "0"
+            {
+                return Some(false);
+            }
+        }
+    }
+    None
 }
 
 fn select_message_body(top: &Value) -> Option<&Value> {
@@ -1226,6 +1279,44 @@ mod tests {
 
         assert!(!event.is_operator_message());
         assert_eq!(event.payload.buyer_id.as_deref(), Some("2223047093745"));
+    }
+
+    #[test]
+    fn uses_send_hint_when_sender_metadata_is_missing() {
+        let mut config = config();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        let metadata = map(vec![(
+            string("receiver_nick"),
+            string("cntaobao谢罗123456789:七月"),
+        )]);
+        let content_root = map(vec![
+            (Value::Int(1), string("是的 亲亲")),
+            (Value::Int(2), metadata),
+        ]);
+        let body = map(vec![
+            (
+                Value::Int(2),
+                string("57633953.1-3074455331.1#11001@cntaobao"),
+            ),
+            (Value::Int(3), string("4480343728027.PNM")),
+            (Value::Int(5), Value::Int(1_794_704_327_469)),
+            (Value::Int(6), content_root),
+            (
+                Value::Int(10),
+                map(vec![(string("pushMsgType"), string("bc_chat_send"))]),
+            ),
+        ]);
+        let mut buffer = Vec::new();
+        encode_value(&mut buffer, &Value::Map(vec![(Value::Int(1), body)]));
+
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("send hint event should parse");
+
+        assert!(event.is_operator_message());
+        assert_eq!(event.payload.buyer_id.as_deref(), Some("57633953"));
+        assert_eq!(event.payload.account_id.as_deref(), Some("ZhangYue"));
+        assert_eq!(event.payload.message.as_ref().unwrap().text, "是的 亲亲");
     }
 
     #[test]

@@ -45,7 +45,7 @@ full_interval_ms = 60000
 fast_hold_ms = 30000
 max_chunk_bytes = 8388608
 max_hot_window_bytes = 524288
-max_events_per_full_scan = 2000
+max_events_per_full_scan = 5000
 max_seen_events = 100000
 
 [uia]

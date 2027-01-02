@@ -187,6 +187,34 @@ pub fn scan_buffer(
         }
     }
 
+    scan_message_records(config, seen, buffer, base_address, events);
+}
+
+/// Scan a renderer/UI buffer for chat messages only (skip lab/order fact anchors).
+pub fn scan_chat_buffer(
+    config: &mut CollectorConfig,
+    seen: &SeenCache,
+    buffer: &[u8],
+    base_address: u64,
+    events: &mut Vec<PlatformEvent>,
+) {
+    if events.len() >= config.max_events_per_scan || !config.json_parser_enabled {
+        return;
+    }
+    identity::scan_buffer(config, buffer);
+    if events.len() >= config.max_events_per_scan {
+        return;
+    }
+    scan_message_records(config, seen, buffer, base_address, events);
+}
+
+fn scan_message_records(
+    config: &mut CollectorConfig,
+    seen: &SeenCache,
+    buffer: &[u8],
+    base_address: u64,
+    events: &mut Vec<PlatformEvent>,
+) {
     let msgpack_positions = find_msgpack_candidates(buffer);
     MSGPACK_CANDIDATES.fetch_add(msgpack_positions.len() as u64, Ordering::Relaxed);
     for (index, limit) in msgpack_positions {
@@ -217,13 +245,13 @@ pub fn scan_buffer(
         (JSON_MESSAGE_ID_UTF16_SIGNATURE, true, false),
         (JSON_MSG_ID_UTF16_SIGNATURE, true, false),
     ] {
-        for index in find_all_limited(buffer, pattern, 512) {
+        for index in find_all_limited(buffer, pattern, 1024) {
             json_candidates.push((index, utf16, require_envelope));
         }
     }
     json_candidates.sort_by_key(|(index, utf16, _)| (*utf16, *index));
     json_candidates.dedup_by_key(|(index, utf16, _)| (*utf16, *index));
-    json_candidates.truncate(256);
+    json_candidates.truncate(1024);
     JSON_CANDIDATES.fetch_add(json_candidates.len() as u64, Ordering::Relaxed);
     for (index, utf16, require_envelope) in json_candidates {
         if events.len() >= config.max_events_per_scan {
@@ -254,12 +282,12 @@ pub fn scan_buffer(
 
     if events.len() < config.max_events_per_scan {
         let mut anchors = 0usize;
-        for anchor in find_all_limited(buffer, b".PNM", 128) {
-            if anchors >= 64 {
+        for anchor in find_all_limited(buffer, b".PNM", 512) {
+            if anchors >= 512 {
                 break;
             }
-            let start = anchor.saturating_sub(256);
-            let stop = buffer.len().min(anchor + 256);
+            let start = anchor.saturating_sub(512);
+            let stop = buffer.len().min(anchor + 512);
             let window = &buffer[start..stop];
             if !window.contains(&b'{') || !window.contains(&b'"') {
                 continue;
@@ -292,12 +320,12 @@ pub fn scan_buffer(
 
     if events.len() < config.max_events_per_scan {
         let mut anchors = 0usize;
-        for anchor in find_all_limited(buffer, b".\0P\0N\0M\0", 64) {
-            if anchors >= 32 {
+        for anchor in find_all_limited(buffer, b".\0P\0N\0M\0", 256) {
+            if anchors >= 256 {
                 break;
             }
-            let start = anchor.saturating_sub(512);
-            let stop = buffer.len().min(anchor + 512);
+            let start = anchor.saturating_sub(1024);
+            let stop = buffer.len().min(anchor + 1024);
             let window = &buffer[start..stop];
             if !window.contains(&b'{') || !window.contains(&b'"') {
                 continue;
@@ -429,13 +457,13 @@ fn is_msgpack_map_header(byte: u8) -> bool {
 fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
     let mut positions: Vec<(usize, usize)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for index in find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 512) {
+    for index in find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 4096) {
         if seen.insert(index) {
             positions.push((index, buffer.len()));
         }
     }
     for index in memchr::memchr_iter(0x82, buffer) {
-        if positions.len() >= 1024 {
+        if positions.len() >= 4096 {
             break;
         }
         if index + 6 <= buffer.len()
@@ -451,10 +479,10 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
     }
     for pattern in [&b".PNM"[..], &b"@cntaobao"[..]] {
         for (anchors, anchor) in memchr::memmem::find_iter(buffer, pattern).enumerate() {
-            if anchors >= 64 || positions.len() >= 1280 {
+            if anchors >= 1024 || positions.len() >= 4096 {
                 break;
             }
-            let lower = anchor.saturating_sub(512);
+            let lower = anchor.saturating_sub(1024);
             let mut starts = Vec::new();
             for index in (lower..anchor).rev() {
                 if buffer.get(index) == Some(&0x01)
@@ -462,13 +490,13 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
                     && is_msgpack_map_header(buffer[index - 1])
                 {
                     starts.push(index - 1);
-                    if starts.len() >= 4 {
+                    if starts.len() >= 6 {
                         break;
                     }
                 }
             }
             for start in starts {
-                if positions.len() >= 1280 {
+                if positions.len() >= 4096 {
                     break;
                 }
                 if seen.insert(start) {

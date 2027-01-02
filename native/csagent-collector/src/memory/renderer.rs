@@ -16,6 +16,8 @@ use crate::normalize::dedup::SeenCache;
 use crate::normalize::order_cards::{scan_order_cards, OrderCardScanner};
 
 #[cfg(windows)]
+use super::patterns::{scan_chat_buffer, MESSAGE_PACK_SIGNATURE};
+#[cfg(windows)]
 use super::regions::{open_matching_processes, process_cpu_time, process_working_set, regions};
 #[cfg(windows)]
 use windows::Win32::Foundation::CloseHandle;
@@ -124,6 +126,7 @@ impl RendererCollector {
         let mut scanned_process_count = 0usize;
         let chunk_size = config.max_chunk_bytes.max(64 * 1024);
         let mut buffer = vec![0u8; chunk_size];
+        let mut chat_config = config.clone();
         for (_, _, process_id, _, handle) in selected {
             scanned_process_count += 1;
             let region_list = regions(&handle);
@@ -148,15 +151,25 @@ impl RendererCollector {
                     let valid = bytes_read;
                     scanned_bytes += valid as u64;
                     let chunk_base = base + offset;
+                    let chunk = &buffer[..valid];
                     scan_order_cards(
                         config,
                         &self.seen,
-                        &buffer[..valid],
+                        chunk,
                         chunk_base as u64,
                         process_id,
                         &mut self.scanner,
                         &mut events,
                     );
+                    if might_contain_chat(chunk) {
+                        scan_chat_buffer(
+                            &mut chat_config,
+                            &self.seen,
+                            chunk,
+                            chunk_base as u64,
+                            &mut events,
+                        );
+                    }
                     let advance = valid.saturating_sub(OVERLAP_BYTES);
                     offset += advance;
                     if advance == 0 || valid < read_size {
@@ -190,6 +203,14 @@ impl RendererCollector {
         }
         events
     }
+}
+
+#[cfg(windows)]
+fn might_contain_chat(bytes: &[u8]) -> bool {
+    memchr::memmem::find(bytes, b"@cntaobao").is_some()
+        || memchr::memmem::find(bytes, b".PNM").is_some()
+        || memchr::memmem::find(bytes, b".\0P\0N\0M\0").is_some()
+        || memchr::memmem::find(bytes, &MESSAGE_PACK_SIGNATURE).is_some()
 }
 
 /// Non-Windows placeholder so orchestration compiles on development hosts.

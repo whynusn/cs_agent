@@ -116,7 +116,7 @@ impl CollectorConfig {
             fast_hold_ms: 30_000,
             max_chunk_bytes: 8 * 1024 * 1024,
             max_hot_window_bytes: 512 * 1024,
-            max_events_per_scan: 2_000,
+            max_events_per_scan: 5_000,
             max_seen_events: 100_000,
             debug_dump_empty: false,
 
