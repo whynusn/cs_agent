@@ -87,7 +87,8 @@ fn history_turn(message: &Value) -> HistoryTurn {
             .unwrap_or("customer")
             .to_string(),
         text: message
-            .get("text")
+            .get("display_text")
+            .or_else(|| message.get("text"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
@@ -131,7 +132,19 @@ pub fn prepare_decision(
                 .store
                 .list_session_messages(&session.session_id, 50)
                 .map_err(internal_error)?;
-            let mut turns = messages.iter().map(history_turn).collect::<Vec<_>>();
+            let messages = messages
+                .iter()
+                .filter(|message| {
+                    matches!(
+                        message.get("message_type").and_then(Value::as_str),
+                        Some("text" | "image" | "file" | "")
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut turns = messages
+                .iter()
+                .map(|message| history_turn(message))
+                .collect::<Vec<_>>();
             if let Some(last) = turns.last() {
                 if last.actor_type == "customer" && last.text.trim() == request.message.trim() {
                     turns.pop();
@@ -438,6 +451,15 @@ pub fn run_session_decision(
     let messages = store
         .list_session_messages(session_id, 100)
         .map_err(|error| error.to_string())?;
+    let messages = messages
+        .into_iter()
+        .filter(|message| {
+            matches!(
+                message.get("message_type").and_then(Value::as_str),
+                Some("text" | "image" | "file" | "")
+            )
+        })
+        .collect::<Vec<_>>();
     if messages.is_empty() {
         return Ok(None);
     }
@@ -447,14 +469,16 @@ pub fn run_session_decision(
         .find(|message| {
             message.get("actor_type").and_then(Value::as_str) == Some("customer")
                 && message
-                    .get("text")
+                    .get("display_text")
+                    .or_else(|| message.get("text"))
                     .and_then(Value::as_str)
                     .is_some_and(|text| !text.trim().is_empty())
         })
         .or_else(|| {
             messages.iter().rev().find(|message| {
                 message
-                    .get("text")
+                    .get("display_text")
+                    .or_else(|| message.get("text"))
                     .and_then(Value::as_str)
                     .is_some_and(|text| !text.trim().is_empty())
             })
@@ -468,7 +492,8 @@ pub fn run_session_decision(
         .unwrap_or_default()
         .to_string();
     let message_text = chosen
-        .get("text")
+        .get("display_text")
+        .or_else(|| chosen.get("text"))
         .and_then(Value::as_str)
         .unwrap_or("请根据会话上下文生成客服处理建议。")
         .to_string();

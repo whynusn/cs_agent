@@ -7,6 +7,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
+pub mod message_text;
+
+pub use message_text::{is_platform_notice, normalize_message_text};
+
 /// Protocol version supported by these native processes.
 pub const PROTOCOL_VERSION: &str = "1.0";
 

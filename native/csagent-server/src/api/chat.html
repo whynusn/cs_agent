@@ -89,6 +89,12 @@
     }
     .search-input:focus { border-color: #9cc4ff; background: #fff; box-shadow: 0 0 0 3px rgba(22, 119, 255, .08); }
     .customer-meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; padding: 10px 4px 0; }
+    .kind-tabs { display: flex; gap: 4px; margin-top: 10px; padding: 3px; background: #f1f4f8; border-radius: 9px; }
+    .kind-tab {
+      flex: 1; border: 0; background: transparent; color: #64748b;
+      border-radius: 7px; padding: 6px 8px; font-size: 12px; white-space: nowrap;
+    }
+    .kind-tab.active { background: #fff; color: #1559c4; font-weight: 600; box-shadow: 0 1px 2px rgba(31, 41, 55, .08); }
     .customer-list { flex: 1; overflow-y: auto; padding: 8px; min-height: 0; }
     .customer-item {
       width: 100%; border: 0; background: transparent; text-align: left;
@@ -154,7 +160,14 @@
     }
     .message-time { color: #a0aaba; font-size: 10px; margin: 4px 4px 0; }
     .system-row { display: flex; justify-content: center; margin: 10px 0; }
-    .system-pill { color: #8b97a8; background: #edf1f6; border-radius: 999px; padding: 3px 10px; font-size: 11px; }
+    .system-pill { color: #7c899b; background: #edf1f6; border-radius: 14px; padding: 4px 12px; font-size: 11px; line-height: 1.5; max-width: min(78%, 620px); white-space: pre-wrap; overflow-wrap: anywhere; text-align: center; }
+    .notice-row { display: flex; margin: 10px 0; }
+    .notice-card {
+      max-width: min(80%, 700px); background: #f1f4f8; border: 1px solid #e1e7ef;
+      border-radius: 10px; padding: 8px 11px; color: #4a586b;
+      font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .notice-time { color: #98a3b2; font-size: 10px; margin-bottom: 3px; }
     .attachment-line { margin-top: 6px; font-size: 11px; opacity: .85; }
     .attachment-line a { color: inherit; text-decoration: underline; }
     .empty-state {
@@ -236,7 +249,11 @@
       <div class="customer-pane-head">
         <div class="search-wrap">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
-          <input id="customer-search" class="search-input" type="search" placeholder="搜索客户 / 会话" autocomplete="off" />
+          <input id="customer-search" class="search-input" type="search" placeholder="搜索客户 / 会话 / 通知" autocomplete="off" />
+        </div>
+        <div class="kind-tabs" id="kind-tabs">
+          <button class="kind-tab active" type="button" data-kind="chat">客户会话</button>
+          <button class="kind-tab" type="button" data-kind="notice">通知与备注</button>
         </div>
         <div class="customer-meta">
           <span id="customer-count">客户 0</span>
@@ -313,6 +330,8 @@
         authenticated: false,
         username: '',
         customers: [],
+        kindCounts: { chat: 0, notice: 0 },
+        activeKind: 'chat',
         selectedCustomerId: null,
         selectedSessionId: null,
         customer: null,
@@ -327,6 +346,7 @@
       const listEl = $('customer-list');
       const messagesEl = $('messages');
       const chatHeadEl = $('chat-head');
+      const kindTabsEl = $('kind-tabs');
       const searchEl = $('customer-search');
       const gateEl = $('gate');
       const gateErrorEl = $('gate-error');
@@ -399,9 +419,9 @@
         switch (type) {
           case 'image': return '[图片]';
           case 'file': return '[文件]';
-          case 'read': return '[已读]';
-          case 'sender': return '[发送方]';
-          case 'internal': return '[内部消息]';
+          case 'read': return '[已读回执]';
+          case 'sender': return '[系统消息]';
+          case 'internal': return '[系统记录]';
           default: return '';
         }
       }
@@ -461,22 +481,36 @@
         }
       }
 
+      function renderKindTabs() {
+        kindTabsEl.querySelectorAll('[data-kind]').forEach((button) => {
+          const kind = button.dataset.kind;
+          const label = kind === 'notice' ? '通知与备注' : '客户会话';
+          button.textContent = label + ' (' + (state.kindCounts[kind] || 0) + ')';
+          button.classList.toggle('active', kind === state.activeKind);
+        });
+      }
+
       function renderCustomerList() {
-        $('customer-count').textContent = '客户 ' + state.customers.length;
+        const isNotice = state.activeKind === 'notice';
+        $('customer-count').textContent = (isNotice ? '通知/备注 ' : '客户 ') + state.customers.length;
+        renderKindTabs();
         if (!state.customers.length) {
-          listEl.innerHTML = '<div class="empty-state"><strong>暂无匹配客户</strong><span>换个关键词，或等待新消息入库</span></div>';
+          listEl.innerHTML = isNotice
+            ? '<div class="empty-state"><strong>暂无通知或备注</strong><span>这里会显示解析出的系统通知、订单备注和标签记录</span></div>'
+            : '<div class="empty-state"><strong>暂无匹配客户</strong><span>换个关键词，或等待新消息入库</span></div>';
           return;
         }
         listEl.innerHTML = state.customers.map((customer) => {
           const active = customer.customer_id === state.selectedCustomerId;
           const sessionBadge = customer.session_count > 1 ? ' · ' + customer.session_count + ' 个会话' : '';
+          const countLabel = customer.kind === 'notice' ? ' 条记录' : ' 条消息';
           return '<button class="customer-item' + (active ? ' active' : '') + '" type="button" data-customer-id="' + escapeHtml(customer.customer_id) + '">' +
             '<span class="avatar" style="' + avatarStyle(customer.customer_id) + '">' + escapeHtml(avatarText(customer.display_name || customer.customer_id)) + '</span>' +
             '<span class="customer-main">' +
               '<span class="customer-line"><span class="customer-name">' + escapeHtml(customer.display_name || customer.customer_id) + '</span>' +
               '<span class="customer-time">' + escapeHtml(formatClock(customer.last_message_at || customer.last_session_at)) + '</span></span>' +
-              '<span class="customer-preview">' + escapeHtml(customer.last_message_preview || '暂无消息') + '</span>' +
-              '<span class="customer-sub"><span>' + escapeHtml(customer.message_count || 0) + ' 条消息' + escapeHtml(sessionBadge) + '</span></span>' +
+              '<span class="customer-preview">' + escapeHtml(customer.last_message_preview || (isNotice ? '暂无备注内容' : '暂无消息')) + '</span>' +
+              '<span class="customer-sub"><span>' + escapeHtml(customer.message_count || 0) + escapeHtml(countLabel) + escapeHtml(sessionBadge) + '</span></span>' +
             '</span>' +
           '</button>';
         }).join('');
@@ -499,9 +533,9 @@
           return;
         }
         chatHeadEl.style.display = 'block';
-        $('chat-title').textContent = customer.display_name || customer.customer_id;
+        $('chat-title').textContent = (customer.kind === 'notice' ? '通知/备注 · ' : '') + (customer.display_name || customer.customer_id);
         const subtitleParts = [
-          (customer.message_count || 0) + ' 条消息',
+          (customer.message_count || 0) + (customer.kind === 'notice' ? ' 条记录' : ' 条消息'),
           (customer.session_count || state.sessions.length || 0) + ' 个会话',
         ];
         if (customer.last_message_at) subtitleParts.push('最近消息 ' + formatClock(customer.last_message_at));
@@ -523,30 +557,63 @@
         });
       }
 
+      function messageDisplayText(message) {
+        const value = message && message.display_text != null ? message.display_text : (message && message.text);
+        return String(value || '').trim();
+      }
+
+      function isVisibleMessage(message) {
+        const messageType = (message && message.message_type) || 'text';
+        const text = messageDisplayText(message);
+        const attachments = Array.isArray(message && message.attachments) ? message.attachments : [];
+        if (messageType === 'read' || messageType === 'sender' || messageType === 'internal') {
+          return text.length > 0 || attachments.length > 0;
+        }
+        if (!text && !attachments.length && messageType !== 'image' && messageType !== 'file') return false;
+        return true;
+      }
+
+      function attachmentHtmlFor(attachments) {
+        if (!attachments.length) return '';
+        const links = attachments.slice(0, 4).map((attachment) => {
+          const url = attachment && typeof attachment.uri === 'string'
+            ? attachment.uri
+            : (attachment && typeof attachment.url === 'string' ? attachment.url : '');
+          const label = (attachment && (attachment.file_name || attachment.mime_type || attachment.content_type || attachment.attachment_id)) || '附件';
+          if (/^https?:\/\//i.test(url)) {
+            return '<a href="' + escapeHtml(url) + '" target="_blank" rel="noreferrer">' + escapeHtml(label) + '</a>';
+          }
+          return escapeHtml(label);
+        }).join('、');
+        return '<div class="attachment-line">附件：' + links + '</div>';
+      }
+
       function renderMessage(message) {
         const actorType = message.actor_type || '';
         const messageType = message.message_type || 'text';
-        const text = (message.text || '').trim();
+        const text = messageDisplayText(message);
         const attachments = Array.isArray(message.attachments) ? message.attachments : [];
-        if (messageType === 'read' || messageType === 'sender' || messageType === 'internal') {
-          const label = messageTypeLabel(messageType);
-          return '<div class="system-row"><span class="system-pill">' + escapeHtml(label) + '</span></div>';
+        const attachmentHtml = attachmentHtmlFor(attachments);
+        if (state.customer && state.customer.kind === 'notice') {
+          const bodyText = text || messageTypeLabel(messageType);
+          if (!bodyText && !attachmentHtml) return '';
+          return '<div class="notice-row"><div class="notice-card"><div class="notice-time">' +
+            escapeHtml(formatMessageTime(message.occurred_at)) + '</div>' +
+            escapeHtml(bodyText) + attachmentHtml + '</div></div>';
+        }
+        if (messageType === 'read') {
+          if (!text && !attachmentHtml) return '';
+          return '<div class="system-row"><span class="system-pill">' + escapeHtml(text || '[已读]') + attachmentHtml + '</span></div>';
+        }
+        if (messageType === 'sender' || messageType === 'internal') {
+          if (!text && !attachmentHtml) return '';
+          const prefix = messageType === 'internal' ? '[千牛提示] ' : '';
+          return '<div class="system-row"><span class="system-pill">' + escapeHtml(prefix + text) + attachmentHtml + '</span></div>';
         }
         const outgoing = actorType === 'agent';
         const fallback = messageTypeLabel(messageType);
-        const bodyText = text || fallback || '[消息]';
-        let attachmentHtml = '';
-        if (attachments.length) {
-          const links = attachments.slice(0, 4).map((attachment) => {
-            const url = attachment && typeof attachment.url === 'string' ? attachment.url : '';
-            const label = (attachment && (attachment.file_name || attachment.mime_type || attachment.attachment_id)) || '附件';
-            if (/^https?:\/\//i.test(url)) {
-              return '<a href="' + escapeHtml(url) + '" target="_blank" rel="noreferrer">' + escapeHtml(label) + '</a>';
-            }
-            return escapeHtml(label);
-          }).join('、');
-          attachmentHtml = '<div class="attachment-line">附件：' + links + '</div>';
-        }
+        const bodyText = text || fallback;
+        if (!bodyText && !attachmentHtml) return '';
         return '<div class="message-row ' + (outgoing ? 'agent' : 'customer') + '">' +
           '<span class="message-avatar" style="' + avatarStyle(outgoing ? '客服' : (message.actor_id || state.selectedCustomerId || '客')) + '">' + escapeHtml(outgoing ? '客' : avatarText(message.actor_id || state.customer?.display_name || '客')) + '</span>' +
           '<div class="message-body">' +
@@ -565,13 +632,16 @@
           messagesEl.innerHTML = '<div class="empty-state"><strong>选择左侧客户查看会话</strong><span>消息来自千牛当前已加载到内存的内容，历史未加载消息无法保证完整采集</span></div>';
           return;
         }
-        if (!state.messages.length) {
-          messagesEl.innerHTML = '<div class="empty-state"><strong>暂无消息</strong><span>该客户当前没有已入库的会话消息</span></div>';
+        const visibleMessages = state.messages.filter(isVisibleMessage);
+        if (!visibleMessages.length) {
+          const isNotice = state.customer && state.customer.kind === 'notice';
+          messagesEl.innerHTML = '<div class="empty-state"><strong>暂无' + (isNotice ? '记录' : '消息') + '</strong><span>' +
+            (isNotice ? '当前没有可显示的通知或备注内容' : '该客户当前没有可显示的会话消息') + '</span></div>';
           return;
         }
         const parts = [];
         let lastDay = '';
-        for (const message of state.messages) {
+        for (const message of visibleMessages) {
           const day = formatDay(message.occurred_at);
           if (day && day !== lastDay) {
             lastDay = day;
@@ -589,9 +659,14 @@
 
       async function loadCustomers(options = {}) {
         const query = state.search.trim();
-        const path = '/v1/customers?limit=200' + (query ? '&q=' + encodeURIComponent(query) : '');
+        const path = '/v1/customers?limit=500' + (query ? '&q=' + encodeURIComponent(query) : '');
         const payload = await apiFetch(path);
-        state.customers = Array.isArray(payload.items) ? payload.items : [];
+        const allCustomers = Array.isArray(payload.items) ? payload.items : [];
+        state.kindCounts = {
+          chat: allCustomers.filter((item) => (item.kind || 'chat') !== 'notice').length,
+          notice: allCustomers.filter((item) => item.kind === 'notice').length,
+        };
+        state.customers = allCustomers.filter((item) => ((item.kind || 'chat') === 'notice') === (state.activeKind === 'notice'));
         if (state.selectedCustomerId && !state.customers.some((item) => item.customer_id === state.selectedCustomerId)) {
           if (!query) {
             state.selectedCustomerId = null;
@@ -787,6 +862,26 @@
         } catch (error) {
           errorEl.textContent = error instanceof Error ? error.message : '修改密码失败';
         }
+      });
+
+      kindTabsEl.querySelectorAll('[data-kind]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const kind = button.dataset.kind || 'chat';
+          if (kind === state.activeKind) return;
+          state.activeKind = kind;
+          state.selectedCustomerId = null;
+          state.selectedSessionId = null;
+          state.customer = null;
+          state.sessions = [];
+          state.messages = [];
+          renderKindTabs();
+          renderChatHeader();
+          renderMessages();
+          loadCustomers({ selectFirst: true, silent: true }).catch((error) => {
+            if (error && error.auth) handleAuthError();
+            else toast(error instanceof Error ? error.message : '加载失败');
+          });
+        });
       });
 
       async function checkAuthAndStart() {

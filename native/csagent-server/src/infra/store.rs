@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,8 +9,9 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use csagent_proto::{
-    new_id, now_rfc3339, CanonicalIdentity, EventBatchRequest, EventBatchResponse, FocusCandidate,
-    FocusResolveRequest, FocusResolveResponse, PlatformEvent, RejectedEvent,
+    is_platform_notice, new_id, normalize_message_text, now_rfc3339, CanonicalIdentity,
+    EventBatchRequest, EventBatchResponse, FocusCandidate, FocusResolveRequest,
+    FocusResolveResponse, PlatformEvent, RejectedEvent,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -90,6 +92,121 @@ fn normalize_limit(limit: usize) -> i64 {
     limit.clamp(1, 500) as i64
 }
 
+fn repair_legacy_messages(conn: &mut Connection) -> Result<(), StoreError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
+    let rows: Vec<(String, String, String, String, String, String, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT event_id, session_id, COALESCE(actor_type, ''), COALESCE(actor_id, ''), \
+                    COALESCE(message_type, ''), COALESCE(text, ''), COALESCE(payload_json, '{}') \
+             FROM session_messages",
+        )?;
+        let mapped = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row?);
+        }
+        collected
+    };
+    let mut aliases: Vec<String> = Vec::new();
+    for (_, _, _, _, _, _, payload_json) in &rows {
+        if let Ok(payload) = serde_json::from_str::<Value>(payload_json) {
+            if let Some(alias) = operator_alias_from_payload(&payload) {
+                if !aliases
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&alias))
+                {
+                    aliases.push(alias);
+                }
+            }
+        }
+    }
+    let sessions: Vec<(String, String)> = {
+        let mut statement =
+            conn.prepare("SELECT session_id, COALESCE(buyer_id, '') FROM sessions")?;
+        let mapped = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row?);
+        }
+        collected
+    };
+    let tx = conn.transaction()?;
+    let mut customer_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for (event_id, session_id, actor_type, actor_id, message_type, text, _) in &rows {
+        let display_text = normalize_message_text(text);
+        let mut effective_actor = actor_type.clone();
+        if effective_actor.eq_ignore_ascii_case("customer")
+            && aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(actor_id.trim()))
+        {
+            effective_actor = "agent".to_string();
+            tx.execute(
+                "UPDATE session_messages SET actor_type='agent' WHERE event_id=?1",
+                params![event_id],
+            )?;
+        }
+        let mut effective_type = message_type.clone();
+        if (effective_type.eq_ignore_ascii_case("read") && !display_text.trim().is_empty())
+            || (effective_type.eq_ignore_ascii_case("text") && is_platform_notice(&display_text))
+        {
+            effective_type = "internal".to_string();
+            tx.execute(
+                "UPDATE session_messages SET message_type='internal' WHERE event_id=?1",
+                params![event_id],
+            )?;
+        }
+        if effective_actor.eq_ignore_ascii_case("customer")
+            && !actor_id.trim().is_empty()
+            && !aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(actor_id.trim()))
+            && matches!(effective_type.as_str(), "text" | "image" | "file")
+            && !display_text.trim().is_empty()
+        {
+            *customer_counts
+                .entry(session_id.clone())
+                .or_default()
+                .entry(actor_id.clone())
+                .or_default() += 1;
+        }
+    }
+    for (session_id, buyer_id) in sessions {
+        if !aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(buyer_id.trim()))
+        {
+            continue;
+        }
+        let Some(customers) = customer_counts.get(&session_id) else {
+            continue;
+        };
+        let Some((best, _)) = customers.iter().max_by_key(|(_, count)| **count) else {
+            continue;
+        };
+        tx.execute(
+            "UPDATE sessions SET buyer_id=?2 WHERE session_id=?1",
+            params![session_id, best],
+        )?;
+    }
+    tx.commit()?;
+    conn.execute_batch("PRAGMA user_version = 1;")?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
@@ -106,7 +223,7 @@ impl SqliteStore {
         Self::from_connection(conn)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+    fn from_connection(mut conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
@@ -299,6 +416,7 @@ impl SqliteStore {
                 params![password_hash, now_rfc3339()],
             )?;
         }
+        repair_legacy_messages(&mut conn)?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -625,6 +743,7 @@ impl SqliteStore {
             "SELECT event_id, session_id, source_message_id, occurred_at, actor_type, actor_id, \
                     message_type, text, attachments_json, payload_json, trace_id, created_at \
              FROM session_messages WHERE session_id = ?1 \
+               AND (TRIM(COALESCE(text, '')) != '' OR attachments_json != '[]') \
              ORDER BY occurred_at DESC, event_id DESC LIMIT ?2",
         )?;
         let rows = statement.query_map(params![session_id, normalize_limit(limit)], |row| {
@@ -659,6 +778,7 @@ impl SqliteStore {
                 trace_id,
                 created_at,
             ) = row?;
+            let display_text = normalize_message_text(text.as_deref().unwrap_or(""));
             items.push(json!({
                 "event_id": event_id,
                 "session_id": session_id,
@@ -668,6 +788,7 @@ impl SqliteStore {
                 "actor_id": actor_id,
                 "message_type": message_type,
                 "text": text,
+                "display_text": display_text,
                 "attachments": parse_json_column(&attachments_json, json!([])),
                 "payload": parse_json_column(&payload_json, json!({})),
                 "trace_id": trace_id,
@@ -675,6 +796,7 @@ impl SqliteStore {
             }));
         }
         items.reverse();
+        apply_message_presentation(&mut items);
         Ok(items)
     }
 
@@ -728,7 +850,8 @@ impl SqliteStore {
                     s.state, s.revision, s.latest_push_sequence, s.buyer_id, s.product_ids_json, s.negotiation_json, \
                     s.created_at, s.updated_at, COUNT(m.event_id) AS message_count, MAX(m.occurred_at) AS last_message_at \
              FROM sessions s LEFT JOIN session_messages m ON m.session_id = s.session_id \
-             WHERE TRIM(COALESCE(s.buyer_id, '')) = ?1 OR s.conversation_id = ?1 \
+               AND (TRIM(COALESCE(m.text, '')) != '' OR m.attachments_json != '[]') \
+             WHERE (TRIM(COALESCE(s.buyer_id, '')) = ?1 OR s.conversation_id = ?1) \
              GROUP BY s.session_id \
              ORDER BY COALESCE(MAX(m.occurred_at), s.updated_at) DESC",
         )?;
@@ -765,6 +888,7 @@ impl SqliteStore {
              FROM session_messages m JOIN sessions s ON s.session_id = m.session_id \
              WHERE (TRIM(COALESCE(s.buyer_id, '')) = ?1 OR s.conversation_id = ?1) \
                AND (?2 = '' OR m.session_id = ?2) \
+               AND (TRIM(COALESCE(m.text, '')) != '' OR m.attachments_json != '[]') \
              ORDER BY m.occurred_at DESC, m.event_id DESC LIMIT ?3",
         )?;
         let session_filter = session_id.unwrap_or("");
@@ -811,6 +935,7 @@ impl SqliteStore {
                 account_id,
                 buyer_id,
             ) = row?;
+            let display_text = normalize_message_text(text.as_deref().unwrap_or(""));
             items.push(json!({
                 "event_id": event_id,
                 "session_id": session_id,
@@ -824,6 +949,7 @@ impl SqliteStore {
                 "actor_id": actor_id,
                 "message_type": message_type,
                 "text": text,
+                "display_text": display_text,
                 "attachments": parse_json_column(&attachments_json, json!([])),
                 "payload": parse_json_column(&payload_json, json!({})),
                 "trace_id": trace_id,
@@ -831,6 +957,7 @@ impl SqliteStore {
             }));
         }
         items.reverse();
+        apply_message_presentation(&mut items);
         Ok(items)
     }
 
@@ -843,24 +970,14 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<Value>, StoreError> {
-        let conn = self.lock_conn();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT event_id FROM session_messages WHERE session_id=?1 AND actor_type='customer' \
-                 ORDER BY occurred_at DESC, event_id DESC LIMIT 1",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(event_id) = raw else {
-            return Ok(None);
-        };
-        let mut items = self
-            .list_session_messages(session_id, 500)?
-            .into_iter()
-            .filter(|item| item.get("event_id").and_then(Value::as_str) == Some(event_id.as_str()))
-            .collect::<Vec<_>>();
-        Ok(items.pop())
+        let items = self.list_session_messages(session_id, 500)?;
+        Ok(items.into_iter().rev().find(|item| {
+            item.get("actor_type").and_then(Value::as_str) == Some("customer")
+                && matches!(
+                    item.get("message_type").and_then(Value::as_str),
+                    Some("text" | "image" | "file" | "")
+                )
+        }))
     }
 
     pub fn get_session_facts(&self, session_id: &str) -> Result<Vec<Value>, StoreError> {
@@ -2093,7 +2210,8 @@ fn verify_password(password: &str, stored: &str) -> bool {
 }
 
 fn message_preview(message_type: Option<&str>, text: Option<&str>) -> String {
-    let trimmed = text.unwrap_or("").trim();
+    let normalized = normalize_message_text(text.unwrap_or(""));
+    let trimmed = normalized.trim();
     if !trimmed.is_empty() {
         let mut preview = trimmed.chars().take(80).collect::<String>();
         if trimmed.chars().count() > 80 {
@@ -2105,9 +2223,90 @@ fn message_preview(message_type: Option<&str>, text: Option<&str>) -> String {
         "image" => "[图片]".to_string(),
         "file" => "[文件]".to_string(),
         "read" => "[已读]".to_string(),
-        "sender" => "[发送方]".to_string(),
-        "internal" => "[内部消息]".to_string(),
-        _ => "[消息]".to_string(),
+        "sender" => "[系统消息]".to_string(),
+        "internal" => "[系统消息]".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn operator_alias_from_nick(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let colon = trimmed.find([':', '：'])?;
+    let base = trimmed[..colon].trim();
+    let base = base.strip_prefix("cntaobao").unwrap_or(base).trim();
+    if base.len() < 2 || base.len() > 64 || base.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(base.to_string())
+}
+
+fn operator_alias_from_payload(payload: &Value) -> Option<String> {
+    let source = payload.get("source")?;
+    for key in ["receiver_nick", "sender_nick"] {
+        if let Some(raw) = source.get(key).and_then(Value::as_str) {
+            if let Some(alias) = operator_alias_from_nick(raw) {
+                return Some(alias);
+            }
+        }
+    }
+    None
+}
+
+fn apply_message_presentation(items: &mut [Value]) {
+    let mut aliases: Vec<String> = Vec::new();
+    for item in items.iter() {
+        let Some(payload) = item.get("payload") else {
+            continue;
+        };
+        if let Some(alias) = operator_alias_from_payload(payload) {
+            if !aliases.iter().any(|existing| existing == &alias) {
+                aliases.push(alias);
+            }
+        }
+    }
+    for item in items.iter_mut() {
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let display_text = normalize_message_text(&text);
+        let raw_type = item
+            .get("message_type")
+            .and_then(Value::as_str)
+            .unwrap_or("text")
+            .to_string();
+        let display_type = if raw_type.eq_ignore_ascii_case("read")
+            || (raw_type.eq_ignore_ascii_case("text") && is_platform_notice(&display_text))
+        {
+            "internal".to_string()
+        } else {
+            raw_type
+        };
+        let current_actor = item
+            .get("actor_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let actor_id = item
+            .get("actor_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let actor_type = if current_actor.eq_ignore_ascii_case("customer")
+            && aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&actor_id))
+        {
+            "agent".to_string()
+        } else {
+            current_actor
+        };
+        if let Some(object) = item.as_object_mut() {
+            object.insert("display_text".to_string(), json!(display_text));
+            object.insert("message_type".to_string(), json!(display_type));
+            object.insert("actor_type".to_string(), json!(actor_type));
+        }
     }
 }
 
@@ -2125,26 +2324,46 @@ fn query_customers(
     let sql = format!(
         "WITH customer_sessions AS ( \
              SELECT s.session_id, s.conversation_id, s.shop_id, s.account_id, s.updated_at, s.buyer_id, \
-                    CASE WHEN TRIM(COALESCE(s.buyer_id, '')) = '' THEN s.conversation_id ELSE TRIM(s.buyer_id) END AS customer_id \
+                    CASE WHEN TRIM(COALESCE(s.buyer_id, '')) = '' THEN s.conversation_id ELSE TRIM(s.buyer_id) END AS customer_id, \
+                    CASE \
+                        WHEN s.conversation_id LIKE '%@cntaobao%' \
+                             AND s.conversation_id NOT LIKE '1000_VU_%' \
+                             AND s.conversation_id NOT LIKE '1000_V%' THEN 'chat' \
+                        WHEN s.conversation_id LIKE '1000_VU_%' OR s.conversation_id LIKE '1000_V%' THEN 'notice' \
+                        WHEN instr(s.conversation_id, '_') > 0 THEN 'notice' \
+                        WHEN EXISTS ( \
+                            SELECT 1 FROM session_messages cm \
+                            WHERE cm.session_id = s.session_id \
+                              AND COALESCE(cm.message_type, '') IN ('text', 'image', 'file', '') \
+                              AND (TRIM(COALESCE(cm.text, '')) != '' OR cm.attachments_json != '[]') \
+                        ) THEN 'chat' \
+                        ELSE 'notice' \
+                    END AS session_kind \
              FROM sessions s \
          ), customer_stats AS ( \
              SELECT cs.customer_id, MAX(cs.buyer_id) AS buyer_id, \
                     COUNT(DISTINCT cs.session_id) AS session_count, \
                     COUNT(m.event_id) AS message_count, \
                     MAX(m.occurred_at) AS last_message_at, \
-                    MAX(cs.updated_at) AS last_session_at \
+                    MAX(cs.updated_at) AS last_session_at, \
+                    MAX(CASE WHEN cs.session_kind = 'chat' THEN 1 ELSE 0 END) AS is_chat \
              FROM customer_sessions cs \
              LEFT JOIN session_messages m ON m.session_id = cs.session_id \
+               AND (TRIM(COALESCE(m.text, '')) != '' OR m.attachments_json != '[]') \
              WHERE cs.customer_id != '' AND cs.buyer_id IS NOT NULL AND TRIM(cs.buyer_id) != '' \
              GROUP BY cs.customer_id \
+             HAVING COUNT(m.event_id) > 0 \
          ), latest_message AS ( \
              SELECT cs.customer_id, m.session_id, m.occurred_at, m.actor_type, m.message_type, m.text, \
-                    ROW_NUMBER() OVER (PARTITION BY cs.customer_id ORDER BY m.occurred_at DESC, m.event_id DESC) AS rn \
+                    ROW_NUMBER() OVER (PARTITION BY cs.customer_id ORDER BY \
+                        CASE WHEN cs.session_kind = 'chat' AND COALESCE(m.message_type, '') IN ('internal', 'sender') THEN 1 ELSE 0 END, \
+                        m.occurred_at DESC, m.event_id DESC) AS rn \
              FROM session_messages m JOIN customer_sessions cs ON cs.session_id = m.session_id \
+             WHERE (TRIM(COALESCE(m.text, '')) != '' OR m.attachments_json != '[]') \
          ) \
          SELECT stats.customer_id, stats.buyer_id, stats.session_count, stats.message_count, \
                 stats.last_message_at, stats.last_session_at, \
-                lm.session_id, lm.actor_type, lm.message_type, lm.text \
+                lm.session_id, lm.actor_type, lm.message_type, lm.text, stats.is_chat \
          FROM customer_stats stats \
          LEFT JOIN latest_message lm ON lm.customer_id = stats.customer_id AND lm.rn = 1 \
          WHERE {filter} \
@@ -2165,6 +2384,7 @@ fn query_customers(
             row.get::<_, Option<String>>(7)?,
             row.get::<_, Option<String>>(8)?,
             row.get::<_, Option<String>>(9)?,
+            row.get::<_, i64>(10)?,
         ))
     })?;
     let mut items = Vec::new();
@@ -2180,7 +2400,9 @@ fn query_customers(
             last_actor_type,
             last_message_type,
             last_text,
+            is_chat,
         ) = row?;
+        let kind = if is_chat > 0 { "chat" } else { "notice" };
         let display_name = buyer_id
             .clone()
             .filter(|value| !value.trim().is_empty())
@@ -2189,6 +2411,7 @@ fn query_customers(
             "customer_id": customer_id,
             "buyer_id": buyer_id,
             "display_name": display_name,
+            "kind": kind,
             "session_count": session_count.max(0),
             "message_count": message_count.max(0),
             "last_message_at": last_message_at,
@@ -2448,11 +2671,18 @@ fn ingest_one(
 
     if is_message {
         let message = event.payload.message.as_ref();
-        let text = message.map(|value| value.text.clone()).unwrap_or_default();
-        let message_kind = message
+        let raw_text = message.map(|value| value.text.clone()).unwrap_or_default();
+        let text = normalize_message_text(&raw_text);
+        let mut message_kind = message
             .map(|value| value.message_type.clone())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "text".to_string());
+        if (message_kind.eq_ignore_ascii_case("read") && !text.trim().is_empty())
+            || (message_kind.eq_ignore_ascii_case("text") && is_platform_notice(&text))
+        {
+            message_kind = "internal".to_string();
+        }
+        let message_kind_lower = message_kind.to_ascii_lowercase();
         let source_message_id = message
             .map(|value| value.source_message_id.clone())
             .filter(|value| !value.is_empty())
@@ -2484,27 +2714,34 @@ fn ingest_one(
         let attachments = message
             .and_then(|value| value.attachments.clone())
             .unwrap_or_default();
-        tx.execute(
-            "INSERT INTO session_messages(event_id, session_id, source_message_id, occurred_at, actor_type, actor_id, message_type, text, attachments_json, payload_json, trace_id, created_at) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                event.event_id,
-                session_id,
-                source_message_id,
-                event.occurred_at,
-                actor_type,
-                actor_id,
-                message_kind,
-                text,
-                serde_json::to_string(&attachments)?,
-                serde_json::to_string(&event.payload)?,
-                event.trace_id,
-                now
-            ],
-        )?;
-        if !operator && !text.trim().is_empty() {
-            should_schedule = true;
-            customer_text = Some(text);
+        let store_message = !text.trim().is_empty() || !attachments.is_empty();
+        if store_message {
+            tx.execute(
+                "INSERT INTO session_messages(event_id, session_id, source_message_id, occurred_at, actor_type, actor_id, message_type, text, attachments_json, payload_json, trace_id, created_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    event.event_id,
+                    session_id,
+                    source_message_id,
+                    event.occurred_at,
+                    actor_type,
+                    actor_id,
+                    message_kind,
+                    text,
+                    serde_json::to_string(&attachments)?,
+                    serde_json::to_string(&event.payload)?,
+                    event.trace_id,
+                    now
+                ],
+            )?;
+            let is_notice = matches!(
+                message_kind_lower.as_str(),
+                "read" | "sender" | "internal" | "system"
+            );
+            if !operator && !is_notice && !text.trim().is_empty() {
+                should_schedule = true;
+                customer_text = Some(text);
+            }
         }
     } else {
         match event.message_type.as_str() {
@@ -2633,4 +2870,144 @@ fn ingest_one(
         message_type: event.message_type.clone(),
         customer_text,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_presentation_normalizes_cards_and_operator_direction() {
+        let mut items = vec![
+            json!({
+                "event_id": "e1",
+                "actor_type": "customer",
+                "actor_id": "王恒tttttytttyyyhu",
+                "message_type": "text",
+                "text": r#"{\"cnName\":\"买家已付款\",\"content\":[\"买家ID: 王恒\",\"金额: 1�Jwangx://x\"]}"#,
+                "payload": {"source": {"receiver_nick": "cntaobao谢罗123456789:七月"}},
+            }),
+            json!({
+                "event_id": "e2",
+                "actor_type": "customer",
+                "actor_id": "谢罗123456789",
+                "message_type": "text",
+                "text": "大部分市区县城里都是包送货安装的",
+                "payload": {"source": {"receiver_nick": "cntaobao王恒tttttytttyyyhu"}},
+            }),
+            json!({
+                "event_id": "e3",
+                "actor_type": "customer",
+                "actor_id": "王恒tttttytttyyyhu",
+                "message_type": "text",
+                "text": "买家正在向您提出退换货、催派件、修改收件信息、核实物流状态等要求，若因您未经用户授权擅自将消费者个人信息复制到公开群组上导致数据泄露事件发生，您将因此承担数据泄露的法律责任，平台也有权追究您的责任！",
+                "payload": {"source": {"receiver_nick": "cntaobao谢罗123456789"}},
+            }),
+            json!({
+                "event_id": "e4",
+                "actor_type": "customer",
+                "actor_id": "王恒tttttytttyyyhu",
+                "message_type": "read",
+                "text": "产业带",
+                "payload": {"source": {"receiver_nick": "cntaobao谢罗123456789"}},
+            }),
+        ];
+
+        apply_message_presentation(&mut items);
+
+        assert!(items[0]["display_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[买家已付款]"));
+        assert!(!items[0]["display_text"]
+            .as_str()
+            .unwrap()
+            .contains("wangx://"));
+        assert_eq!(items[1]["actor_type"], json!("agent"));
+        assert_eq!(items[2]["message_type"], json!("internal"));
+        assert_eq!(items[3]["message_type"], json!("internal"));
+        assert_eq!(items[3]["display_text"], json!("产业带"));
+    }
+
+    #[test]
+    fn legacy_repair_fixes_operator_buyer_and_internal_notice() {
+        let mut conn = Connection::open_in_memory().expect("memory db");
+        conn.execute_batch(
+            "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, buyer_id TEXT);
+             CREATE TABLE session_messages(
+                 event_id TEXT PRIMARY KEY, session_id TEXT, actor_type TEXT, actor_id TEXT,
+                 message_type TEXT, text TEXT, payload_json TEXT
+             );",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO sessions(session_id, buyer_id) VALUES ('s1', '谢罗123456789')",
+            [],
+        )
+        .expect("session");
+        let rows = [
+            (
+                "e1",
+                "customer",
+                "王恒tttttytttyyyhu",
+                "text",
+                "哪种床垫严丝合缝",
+                r#"{"source":{"receiver_nick":"cntaobao谢罗123456789:七月"}}"#,
+            ),
+            (
+                "e2",
+                "customer",
+                "谢罗123456789",
+                "text",
+                "箱框结构的床是有2个抽屉储物功能的",
+                r#"{"source":{"receiver_nick":"cntaobao王恒tttttytttyyyhu"}}"#,
+            ),
+            (
+                "e3",
+                "customer",
+                "王恒tttttytttyyyhu",
+                "text",
+                "买家正在向您提出退换货、催派件、修改收件信息、核实物流状态等要求，若因您未经用户授权擅自将消费者个人信息复制到公开群组上导致数据泄露事件发生，您将因此承担数据泄露的法律责任，平台也有权追究您的责任！",
+                r#"{"source":{"receiver_nick":"cntaobao谢罗123456789"}}"#,
+            ),
+        ];
+        for (event_id, actor_type, actor_id, message_type, text, payload) in rows {
+            conn.execute(
+                "INSERT INTO session_messages VALUES (?1,'s1',?2,?3,?4,?5,?6)",
+                params![event_id, actor_type, actor_id, message_type, text, payload],
+            )
+            .expect("message");
+        }
+
+        repair_legacy_messages(&mut conn).expect("repair");
+
+        let buyer: String = conn
+            .query_row(
+                "SELECT buyer_id FROM sessions WHERE session_id='s1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("buyer");
+        assert_eq!(buyer, "王恒tttttytttyyyhu");
+        let e2_actor: String = conn
+            .query_row(
+                "SELECT actor_type FROM session_messages WHERE event_id='e2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("actor");
+        assert_eq!(e2_actor, "agent");
+        let e3_type: String = conn
+            .query_row(
+                "SELECT message_type FROM session_messages WHERE event_id='e3'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("type");
+        assert_eq!(e3_type, "internal");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, 1);
+    }
 }

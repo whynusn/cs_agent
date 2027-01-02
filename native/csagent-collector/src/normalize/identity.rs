@@ -13,6 +13,56 @@ pub fn scan_buffer(config: &mut CollectorConfig, buffer: &[u8]) {
     if let Some(user_id) = find_latest_login_uid(buffer) {
         config.operator_user_id = user_id;
     }
+    learn_staff_aliases(config, buffer);
+}
+
+fn learn_staff_aliases(config: &mut CollectorConfig, buffer: &[u8]) {
+    let mut learned = 0usize;
+    for needle in [b"sender_nick".as_slice(), b"receiver_nick".as_slice()] {
+        for index in memchr::memmem::find_iter(buffer, needle) {
+            if learned >= 128 {
+                return;
+            }
+            let after = &buffer[index + needle.len()..];
+            let Some(nick) = decode_msgpack_string_at(after) else {
+                continue;
+            };
+            if nick.contains([':', '：']) {
+                crate::normalize::msgpack_events::learn_operator_alias_from_nick(
+                    config,
+                    Some(&nick),
+                );
+                learned += 1;
+            }
+        }
+    }
+}
+
+fn decode_msgpack_string_at(bytes: &[u8]) -> Option<String> {
+    let first = *bytes.first()?;
+    let (length, offset) = match first {
+        0xa0..=0xbf => ((first & 0x1f) as usize, 1usize),
+        0xd9 => (*bytes.get(1)? as usize, 2usize),
+        0xda => (
+            u16::from_be_bytes([*bytes.get(1)?, *bytes.get(2)?]) as usize,
+            3usize,
+        ),
+        0xdb => (
+            u32::from_be_bytes([
+                *bytes.get(1)?,
+                *bytes.get(2)?,
+                *bytes.get(3)?,
+                *bytes.get(4)?,
+            ]) as usize,
+            5usize,
+        ),
+        _ => return None,
+    };
+    if length == 0 || length > 160 {
+        return None;
+    }
+    let data = bytes.get(offset..offset.checked_add(length)?)?;
+    String::from_utf8(data.to_vec()).ok()
 }
 
 /// Discover the operator account from a Qianniu window title such as
@@ -164,5 +214,23 @@ mod tests {
         let mut config = CollectorConfig::from_env();
         from_window_title(&mut config, "tb940472610424:达芬奇-接待中心");
         assert_eq!(config.operator_account, "tb940472610424");
+    }
+
+    #[test]
+    fn learns_staff_nick_alias_before_message_parsing() {
+        let mut config = CollectorConfig::from_env();
+        let nick = "cntaobao谢罗123456789:七月";
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"sender_nick");
+        buffer.push(0xd9);
+        buffer.push(nick.len() as u8);
+        buffer.extend_from_slice(nick.as_bytes());
+
+        scan_buffer(&mut config, &buffer);
+
+        assert!(config
+            .operator_aliases
+            .iter()
+            .any(|alias| alias == "谢罗123456789"));
     }
 }

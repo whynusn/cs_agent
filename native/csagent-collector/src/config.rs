@@ -22,6 +22,7 @@ pub struct CollectorConfig {
     pub shop_id: String,
     pub operator_account: String,
     pub operator_user_id: String,
+    pub operator_aliases: Vec<String>,
     /// Seller id embedded in Qianniu conversation ids (`<buyer>.1-<seller>.1#...`).
     pub seller_id: String,
     /// Per-account or per-seller shop mappings from `[shops]` / `CS_AGENT_SHOP_MAP`.
@@ -86,6 +87,7 @@ impl CollectorConfig {
             shop_id: "unknown-shop".to_string(),
             operator_account: user_name(),
             operator_user_id: String::new(),
+            operator_aliases: Vec::new(),
             seller_id: String::new(),
             shop_mappings: Vec::new(),
 

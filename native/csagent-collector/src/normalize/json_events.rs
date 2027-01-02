@@ -1,14 +1,17 @@
 //! JSON-like Qianniu record parser found directly in process memory.
 
-use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
+use csagent_proto::{
+    is_platform_notice, normalize_message_text, Actor, MessageContent, PlatformEvent,
+    PlatformEventPayload,
+};
 
 use crate::config::CollectorConfig;
 use crate::normalize::attachments::attachments_from_json_text;
-use crate::normalize::msgpack_events::is_operator_identity;
+use crate::normalize::msgpack_events::{is_operator_identity, learn_operator_alias_from_nick};
 
 /// Parse a JSON-like chat record located around `offset`.
 pub fn parse_json_like(
-    config: &CollectorConfig,
+    config: &mut CollectorConfig,
     buffer: &[u8],
     offset: usize,
     end: usize,
@@ -30,8 +33,8 @@ pub fn parse_json_like(
     if mid.trim().is_empty() {
         return None;
     }
-    let content =
-        extract_string_field(&chunk, &["content", "text", "message", "msg"]).unwrap_or_default();
+    let mut content =
+        extract_content_text(&chunk, &["content", "text", "message", "msg"]).unwrap_or_default();
     let sid = extract_string_field(&chunk, &["sid", "sessionId"]);
     let cid = extract_string_field(&chunk, &["cid", "conversationId", "conversation_id"]);
     let buyer_field = extract_string_field(
@@ -40,6 +43,8 @@ pub fn parse_json_like(
     );
     let sender_field = extract_string_field(&chunk, &["sender", "fromUser", "from"]);
     let receiver_field = extract_string_field(&chunk, &["receiver", "toUser", "to"]);
+    learn_operator_alias_from_nick(config, sender_field.as_deref());
+    learn_operator_alias_from_nick(config, receiver_field.as_deref());
     let sender_target = extract_string_field(
         &chunk,
         &[
@@ -71,7 +76,7 @@ pub fn parse_json_like(
         || content.trim().is_empty();
     let attachments =
         attachments_from_json_text(&chunk, &mid, include_generic_attachment, image_like);
-    let message_type = if attachments.is_empty() {
+    let mut message_type = if attachments.is_empty() {
         message_type
     } else if content.trim().is_empty()
         && (message_type.is_empty() || message_type.eq_ignore_ascii_case("text"))
@@ -88,7 +93,20 @@ pub fn parse_json_like(
     } else {
         message_type
     };
-    let time_value = extract_string_field(
+    if content.trim().is_empty() && attachments.is_empty() {
+        if message_type.is_empty() || message_type.eq_ignore_ascii_case("text") {
+            content = extract_fallback_content(&chunk);
+        }
+        if content.trim().is_empty() {
+            return None;
+        }
+    }
+    if message_type.eq_ignore_ascii_case("read")
+        || (message_type.eq_ignore_ascii_case("text") && is_platform_notice(&content))
+    {
+        message_type = "internal".to_string();
+    }
+    let time_value = extract_scalar_field(
         &chunk,
         &[
             "occurredAt",
@@ -244,44 +262,176 @@ fn decode_chunk(buffer: &[u8], start: usize, stop: usize, utf16: bool) -> String
 pub fn extract_string_field(text: &str, names: &[&str]) -> Option<String> {
     for name in names {
         let needle = format!("\"{name}\"");
-        let mut field_pos = text.find(&needle);
-        while let Some(position) = field_pos {
+        let mut search = 0usize;
+        while let Some(relative) = text[search..].find(&needle) {
+            let position = search + relative;
             let after_field = position + needle.len();
-            if let Some(colon) = text[after_field..].find(':') {
-                let colon = after_field + colon;
-                if colon - position <= needle.len() + 8 {
-                    if let Some(value) = quoted_string(&text[colon + 1..]) {
-                        return Some(value);
-                    }
-                }
+            search = after_field;
+            let after = &text[after_field..];
+            let trimmed = after.trim_start();
+            if !trimmed.starts_with(':') {
+                continue;
             }
-            field_pos = text[after_field..]
-                .find(&needle)
-                .map(|found| after_field + found);
+            if let Some(value) = quoted_string(&trimmed[1..]) {
+                return Some(value);
+            }
         }
     }
     None
 }
 
+fn extract_scalar_field(text: &str, names: &[&str]) -> Option<String> {
+    for name in names {
+        let needle = format!("\"{name}\"");
+        let mut search = 0usize;
+        while let Some(relative) = text[search..].find(&needle) {
+            let position = search + relative;
+            let after_field = position + needle.len();
+            search = after_field;
+            let after = &text[after_field..];
+            let trimmed = after.trim_start();
+            if !trimmed.starts_with(':') {
+                continue;
+            }
+            let value_text = trimmed[1..].trim_start();
+            if value_text.starts_with('"') {
+                if let Some(value) = quoted_string(value_text) {
+                    return Some(value);
+                }
+                continue;
+            }
+            let token = value_text
+                .chars()
+                .take_while(|character| {
+                    !character.is_whitespace() && !matches!(*character, ',' | '}' | ']')
+                })
+                .collect::<String>();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+fn extract_fallback_content(text: &str) -> String {
+    for names in [
+        &["title", "summary", "description", "desc", "cnName"][..],
+        &["buyerNick", "buyer_nick", "buyerId", "buyerUID"][..],
+    ] {
+        if let Some(value) = extract_string_field(text, names) {
+            let normalized = normalize_message_text(&value);
+            if !normalized.is_empty() {
+                return normalized;
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_content_text(text: &str, names: &[&str]) -> Option<String> {
+    for name in names {
+        let needle = format!("\"{name}\"");
+        let mut search = 0usize;
+        while let Some(relative) = text[search..].find(&needle) {
+            let position = search + relative;
+            let after_field = position + needle.len();
+            search = after_field;
+            let after = &text[after_field..];
+            let trimmed = after.trim_start();
+            if !trimmed.starts_with(':') {
+                continue;
+            }
+            let value_text = trimmed[1..].trim_start();
+            if value_text.starts_with('"') {
+                let Some(raw) = quoted_string(value_text) else {
+                    continue;
+                };
+                let normalized = normalize_message_text(&raw);
+                if !normalized.is_empty() {
+                    return Some(normalized);
+                }
+                continue;
+            }
+            if value_text.starts_with('{') || value_text.starts_with('[') {
+                if let Some(value) = parse_leading_json_value(value_text) {
+                    if let Some(normalized) = json_value_to_message_text(&value) {
+                        if !normalized.is_empty() {
+                            return Some(normalized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_leading_json_value(text: &str) -> Option<serde_json::Value> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+    stream.next()?.ok()
+}
+
+fn json_value_to_message_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => {
+            let normalized = normalize_message_text(text);
+            (!normalized.is_empty()).then_some(normalized)
+        }
+        serde_json::Value::Array(items) => {
+            let parts = items
+                .iter()
+                .filter_map(json_value_to_message_text)
+                .collect::<Vec<_>>();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        serde_json::Value::Object(_) => {
+            let serialized = serde_json::to_string(value).ok()?;
+            let normalized = normalize_message_text(&serialized);
+            (!normalized.is_empty()).then_some(normalized)
+        }
+        _ => None,
+    }
+}
+
 fn quoted_string(text: &str) -> Option<String> {
-    let quote = text.find('"')?;
-    let bytes = text.as_bytes();
-    let mut end = quote + 1;
-    while end < bytes.len() {
-        if bytes[end] == b'\\' {
-            end += 2;
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('"') {
+        return None;
+    }
+    let mut escaped = false;
+    for (index, character) in trimmed.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
             continue;
         }
-        if bytes[end] == b'"' {
-            return Some(text[quote + 1..end].to_string());
+        if character == '\\' {
+            escaped = true;
+            continue;
         }
-        end += 1;
+        if character == '"' {
+            let literal = &trimmed[..index + 1];
+            return Some(
+                serde_json::from_str::<String>(literal)
+                    .unwrap_or_else(|_| trimmed[1..index].to_string()),
+            );
+        }
     }
     None
 }
 
 fn parse_time_ms(value: &str) -> Option<u64> {
-    let parsed: i64 = value.trim().parse().ok()?;
+    let trimmed = value.trim().trim_matches('"');
+    if let Ok(parsed) = trimmed.parse::<i64>() {
+        return normalize_timestamp(parsed);
+    }
+    if let Ok(parsed) = trimmed.parse::<f64>() {
+        return normalize_timestamp(parsed as i64);
+    }
+    None
+}
+
+fn normalize_timestamp(parsed: i64) -> Option<u64> {
     if parsed > 1_000_000_000_000 {
         Some(parsed as u64)
     } else if parsed > 1_000_000_000 {
@@ -335,7 +485,7 @@ mod tests {
         let offset = text.find(r#""mid""#).expect("signature");
 
         let event = parse_json_like(
-            &config,
+            &mut config,
             text.as_bytes(),
             offset,
             text.len(),
@@ -362,7 +512,7 @@ mod tests {
         let offset = text.find(r#""mid""#).expect("signature");
 
         let event = parse_json_like(
-            &config,
+            &mut config,
             text.as_bytes(),
             offset,
             text.len(),
@@ -396,7 +546,7 @@ mod tests {
         config.operator_user_id = "tbshop".into();
 
         let event = parse_json_like(
-            &config,
+            &mut config,
             text.as_bytes(),
             offset,
             text.len(),
@@ -424,7 +574,7 @@ mod tests {
         let offset = text.find(r#""mid""#).expect("signature");
 
         let event = parse_json_like(
-            &config,
+            &mut config,
             text.as_bytes(),
             offset,
             text.len(),
@@ -437,6 +587,169 @@ mod tests {
         assert_eq!(
             event.payload.conversation_id.as_deref(),
             Some("2218407736478.1-2223362706600.1#11001@cntaobao")
+        );
+    }
+
+    #[test]
+    fn extracts_numeric_timestamp_instead_of_scan_time() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-time","content":"你好","sid":"conv-1","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &mut config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+
+        assert_eq!(event.occurred_at, "2026-11-15T00:58:47.469Z");
+    }
+
+    #[test]
+    fn formats_escaped_card_content_in_json_record() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-card","msgType":"text","content":"{\"cnName\":\"卖家已发货\",\"content\":[\"买家ID: nd33363\",\"金额: 509.00元\"]}","sid":"conv-card","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &mut config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+        let message = event.payload.message.as_ref().expect("message");
+
+        assert_eq!(
+            message.text,
+            "[卖家已发货]\n买家ID: nd33363\n金额: 509.00元"
+        );
+        assert!(!message.text.contains("bizId"));
+    }
+
+    #[test]
+    fn preserves_read_receipts_with_text_and_drops_only_empty_records() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        let read_with_text = r#"x{"mid":"m-read","msgType":"read","content":"产业带","sid":"conv-1","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#;
+        let offset = read_with_text.find(r#""mid""#).expect("signature");
+        let event = parse_json_like(
+            &mut config,
+            read_with_text.as_bytes(),
+            offset,
+            read_with_text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("read note should be preserved");
+        let message = event.payload.message.as_ref().expect("message");
+        assert_eq!(message.message_type, "internal");
+        assert_eq!(message.text, "产业带");
+
+        let fallback_title = r#"x{"mid":"m-title","msgType":"text","content":"","title":"订单备注提醒","sid":"conv-1","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#;
+        let offset = fallback_title.find(r#""mid""#).expect("signature");
+        let event = parse_json_like(
+            &mut config,
+            fallback_title.as_bytes(),
+            offset,
+            fallback_title.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("title fallback should be parsed");
+        assert_eq!(
+            event.payload.message.as_ref().expect("message").text,
+            "订单备注提醒"
+        );
+
+        for text in [
+            r#"x{"mid":"m-read-empty","msgType":"read","content":"","sid":"conv-1","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#,
+            r#"x{"mid":"m-empty","msgType":"text","content":"","sid":"conv-1","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#,
+        ] {
+            let offset = text.find(r#""mid""#).expect("signature");
+            assert!(parse_json_like(
+                &mut config,
+                text.as_bytes(),
+                offset,
+                text.len(),
+                false,
+                0x1000,
+                false,
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn learns_staff_alias_for_json_direction() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-op","content":"大部分市区县城里都是包送货安装的","sid":"conv-op","sender":"cntaobao谢罗123456789:七月","receiver":"cntaobaoqq扯淡青春","timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &mut config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+
+        assert!(event.is_operator_message());
+        assert_eq!(event.payload.buyer_id.as_deref(), Some("qq扯淡青春"));
+    }
+
+    #[test]
+    fn marks_platform_prompt_as_internal_from_json_record() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-notice","msgType":"text","content":"请做好用户接待，及时解决问题，2分钟后系统会发送买家评价卡片。","sid":"conv-notice","sender":"2218407736478","receiver":"tb940472610424","timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &mut config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+
+        assert_eq!(
+            event
+                .payload
+                .message
+                .as_ref()
+                .expect("message")
+                .message_type,
+            "internal"
         );
     }
 }

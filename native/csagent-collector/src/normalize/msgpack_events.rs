@@ -1,6 +1,9 @@
 //! Convert Qianniu MessagePack observations into canonical platform events.
 
-use csagent_proto::{Actor, MessageContent, PlatformEvent, PlatformEventPayload};
+use csagent_proto::{
+    is_platform_notice, normalize_message_text, Actor, MessageContent, PlatformEvent,
+    PlatformEventPayload,
+};
 
 use crate::config::CollectorConfig;
 use crate::normalize::attachments::attachments_from_msgpack;
@@ -8,7 +11,7 @@ use crate::normalize::msgpack::{self, Value};
 
 /// Parse one Qianniu chat MessagePack record.
 pub fn parse_message_pack(
-    config: &CollectorConfig,
+    config: &mut CollectorConfig,
     buffer: &[u8],
     offset: usize,
     end: usize,
@@ -28,11 +31,12 @@ pub fn parse_message_pack(
 
     let content_root = body.get(&Value::Int(6))?;
     let content_map = content_root.get(&Value::Int(2)).unwrap_or(content_root);
-    let text = content_map
-        .get(&Value::Int(1))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let text = normalize_message_text(
+        content_map
+            .get(&Value::Int(1))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
     let attachments = attachments_from_msgpack(content_root, &message_id);
     if text.trim().is_empty() && attachments.is_empty() {
         return None;
@@ -47,6 +51,8 @@ pub fn parse_message_pack(
         } else {
             "file"
         }
+    } else if is_platform_notice(&text) {
+        "internal"
     } else {
         "text"
     };
@@ -67,6 +73,8 @@ pub fn parse_message_pack(
         .or_else(|| string_field(&push_metadata, "sender_nick"));
     let receiver_nick = string_field(&metadata, "receiver_nick")
         .or_else(|| string_field(&push_metadata, "receiver_nick"));
+    learn_operator_alias_from_nick(config, sender_nick.as_deref());
+    learn_operator_alias_from_nick(config, receiver_nick.as_deref());
     let sender_target = first_non_empty([
         target_id(&metadata, &["sender", "fromUser", "from"]),
         target_id(&push_metadata, &["sender", "fromUser", "from"]),
@@ -111,6 +119,7 @@ pub fn parse_message_pack(
         "memory_address": format!("{address:016x}"),
         "sender_target_id": sender_target,
         "receiver_target_id": receiver_target,
+        "sender_nick": sender_nick,
         "receiver_nick": receiver_nick,
         "buyer_id": buyer,
         "direction": if outgoing { "out" } else { "in" },
@@ -237,6 +246,13 @@ pub(crate) fn is_operator_identity(value: &str, config: &CollectorConfig) -> boo
     {
         return true;
     }
+    if config
+        .operator_aliases
+        .iter()
+        .any(|alias| candidate.eq_ignore_ascii_case(alias))
+    {
+        return true;
+    }
     if !config.operator_user_id.is_empty() {
         if candidate == config.operator_user_id {
             return true;
@@ -246,6 +262,33 @@ pub(crate) fn is_operator_identity(value: &str, config: &CollectorConfig) -> boo
         }
     }
     false
+}
+
+/// Learn the operator's base nickname from a Qianniu staff nickname such as
+/// `cntaobao谢罗123456789:七月`. The suffix after the colon identifies a
+/// sub-account and is a reliable signal that the other side is the operator.
+pub(crate) fn learn_operator_alias_from_nick(config: &mut CollectorConfig, raw_nick: Option<&str>) {
+    let Some(raw_nick) = raw_nick else {
+        return;
+    };
+    let trimmed = raw_nick.trim();
+    let Some(colon) = trimmed.find([':', '：']) else {
+        return;
+    };
+    let base = trimmed[..colon].trim();
+    let base = base.strip_prefix("cntaobao").unwrap_or(base).trim();
+    if base.len() < 2
+        || base.len() > 64
+        || base.chars().any(char::is_whitespace)
+        || base.eq_ignore_ascii_case(&config.operator_account)
+        || config
+            .operator_aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(base))
+    {
+        return;
+    }
+    config.operator_aliases.push(base.to_string());
 }
 
 #[cfg(test)]
@@ -375,10 +418,10 @@ mod tests {
 
     #[test]
     fn parses_outgoing_target_ids_and_roles() {
-        let config = config();
+        let mut config = config();
         let buffer = payload();
 
-        let event = parse_message_pack(&config, &buffer, 0, buffer.len(), 0x7f110000)
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
             .expect("event should parse");
 
         assert_eq!(event.event_id, "qn-1794704327469001");
@@ -396,7 +439,7 @@ mod tests {
 
     #[test]
     fn parses_image_only_message_with_sanitized_attachment() {
-        let config = config();
+        let mut config = config();
         let content = map(vec![
             (Value::Int(1), string("")),
             (Value::Int(2), metadata()),
@@ -414,7 +457,7 @@ mod tests {
         ]);
         let buffer = payload_with_content(content);
 
-        let event = parse_message_pack(&config, &buffer, 0, buffer.len(), 0x7f110000)
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
             .expect("image event should parse");
         let message = event.payload.message.as_ref().expect("message");
         assert_eq!(message.message_type, "image");
@@ -433,7 +476,7 @@ mod tests {
 
     #[test]
     fn rejects_image_only_message_with_unsafe_attachment_uri() {
-        let config = config();
+        let mut config = config();
         let content = map(vec![
             (Value::Int(1), string("")),
             (Value::Int(2), metadata()),
@@ -447,7 +490,7 @@ mod tests {
         ]);
         let buffer = payload_with_content(content);
 
-        assert!(parse_message_pack(&config, &buffer, 0, buffer.len(), 0x7f110000).is_none());
+        assert!(parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000).is_none());
     }
 
     #[test]
@@ -460,6 +503,65 @@ mod tests {
             clean_ali_id(Some("cntaobaotb123")).as_deref(),
             Some("tb123")
         );
+    }
+
+    #[test]
+    fn learns_staff_alias_and_marks_operator_reply_as_outgoing() {
+        let mut config = config();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        let metadata = map(vec![
+            (string("sender_nick"), string("cntaobao谢罗123456789:七月")),
+            (string("receiver_nick"), string("cntaobaoqq扯淡青春")),
+        ]);
+        let content = map(vec![
+            (Value::Int(1), string("大部分市区县城里都是包送货安装的")),
+            (Value::Int(2), metadata),
+        ]);
+        let buffer = payload_with_content(content);
+
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("operator event should parse");
+
+        assert!(event.is_operator_message());
+        assert_eq!(event.payload.buyer_id.as_deref(), Some("qq扯淡青春"));
+        assert_eq!(event.payload.account_id.as_deref(), Some("ZhangYue"));
+        let source = event.payload.source.unwrap();
+        assert_eq!(source["direction"], "out");
+
+        let metadata = map(vec![
+            (string("sender_nick"), string("cntaobao谢罗123456789")),
+            (
+                string("receiver_nick"),
+                string("cntaobao王恒tttttytttyyyhu"),
+            ),
+        ]);
+        let content = map(vec![
+            (Value::Int(1), string("箱框结构的床是有2个抽屉储物功能的")),
+            (Value::Int(2), metadata),
+        ]);
+        let buffer = payload_with_content(content);
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("learned alias event should parse");
+        assert!(event.is_operator_message());
+    }
+
+    #[test]
+    fn marks_platform_ai_prompt_as_internal_notice() {
+        let mut config = config();
+        let text = "买家正在向您提出退换货、催派件、修改收件信息、核实物流状态等要求，若因您未经用户授权擅自将消费者个人信息复制到公开群组上导致数据泄露事件发生，您将因此承担数据泄露的法律责任，平台也有权追究您的责任！";
+        let content = map(vec![
+            (Value::Int(1), string(text)),
+            (Value::Int(2), metadata()),
+        ]);
+        let buffer = payload_with_content(content);
+
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("notice event should parse");
+
+        let message = event.payload.message.as_ref().expect("message");
+        assert_eq!(message.message_type, "internal");
+        assert_eq!(message.text, text);
     }
 
     #[test]
