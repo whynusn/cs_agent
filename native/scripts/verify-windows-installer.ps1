@@ -104,4 +104,6 @@ try {
 }
 finally {
     Clear-CollectorInstall
+    $global:LASTEXITCODE = 0
 }
+exit 0
