@@ -38,11 +38,11 @@ signature_text =
 json_parser_enabled = true
 fast_interval_ms = 250
 slow_interval_ms = 2000
-# Full memory recovery scan interval; between full scans only hot windows are scanned.
-full_interval_ms = 30000
+# Full memory recovery scan interval; between full scans only hot/warm windows are scanned.
+full_interval_ms = 60000
 fast_hold_ms = 30000
 max_chunk_bytes = 8388608
-max_hot_window_bytes = 4194304
+max_hot_window_bytes = 524288
 max_events_per_full_scan = 2000
 max_seen_events = 100000
 

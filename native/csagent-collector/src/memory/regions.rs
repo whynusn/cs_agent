@@ -300,19 +300,35 @@ pub(super) fn hot_window(
     hits: &RegionHits,
     config: &CollectorConfig,
 ) -> Option<(usize, usize)> {
+    const PAGE: usize = 64 * 1024;
+    const PADDING: usize = 256 * 1024;
+    let max_window = config.max_hot_window_bytes.max(PAGE);
     if hits.hits == 0 {
-        return Some((base, size.min(config.max_hot_window_bytes)));
+        let length = size.min(max_window);
+        return (length > 0).then_some((base, length));
     }
     let relative_minimum = hits.minimum_address.saturating_sub(base as u64) as usize;
-    let relative_maximum = hits.maximum_address.saturating_sub(base as u64) as usize;
-    let mut start = (relative_minimum / MIB).saturating_sub(1) * MIB;
-    let mut end = ((relative_maximum / MIB) + 2).saturating_mul(MIB).min(size);
-    if end <= start {
-        start = 0;
-        end = size.min(config.max_hot_window_bytes);
+    let relative_maximum = hits
+        .maximum_address
+        .saturating_sub(base as u64)
+        .min(size.saturating_sub(1)) as usize;
+    let mut start = relative_minimum.saturating_sub(PADDING);
+    let mut end = relative_maximum.saturating_add(PADDING).min(size);
+    if end.saturating_sub(start) > max_window {
+        let center = relative_minimum + (relative_maximum - relative_minimum) / 2;
+        start = center.saturating_sub(max_window / 2);
+        end = start.saturating_add(max_window).min(size);
+        start = end.saturating_sub(max_window);
     }
-    if end.saturating_sub(start) > config.max_hot_window_bytes {
-        end = start + config.max_hot_window_bytes;
+    start = (start / PAGE) * PAGE;
+    end = end.div_ceil(PAGE) * PAGE;
+    end = end.min(size);
+    if end.saturating_sub(start) > max_window {
+        end = (start + max_window).min(size);
+    }
+    if end <= start {
+        start = relative_minimum.saturating_sub(PADDING);
+        end = (start + max_window).min(size);
     }
     if end <= start {
         return None;

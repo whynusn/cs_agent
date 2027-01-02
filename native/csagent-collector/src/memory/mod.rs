@@ -48,6 +48,7 @@ pub struct ProcessSnapshot {
     pub status: String,
     pub regions: usize,
     pub hot_windows: usize,
+    pub warm_windows: usize,
     pub scanned_bytes: u64,
     pub events: usize,
 }
@@ -56,13 +57,32 @@ pub struct ProcessSnapshot {
 /// heap regions, so one window is not enough; keep the strongest few.
 #[cfg(windows)]
 const MAX_HOT_REGIONS: usize = 6;
+#[cfg(windows)]
+const MAX_WARM_REGIONS: usize = 12;
+#[cfg(windows)]
+const WARM_SCANS_PER_CYCLE: usize = 2;
+#[cfg(windows)]
+const REGION_CHECK_INTERVAL_MS: u64 = 1_000;
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanKind {
+    Full,
+    Hot,
+    Warm,
+    Fresh,
+}
 
 #[cfg(windows)]
 struct ProcessState {
     config: CollectorConfig,
     page_hashes: HashMap<usize, u64>,
+    known_regions: HashMap<usize, usize>,
+    last_region_check: Instant,
     last_full_scan: Instant,
     hot_regions: Vec<(usize, usize)>,
+    warm_regions: Vec<(usize, usize)>,
+    warm_cursor: usize,
     last_status: String,
     last_regions: usize,
     last_scanned_bytes: u64,
@@ -75,8 +95,12 @@ impl ProcessState {
         Self {
             config,
             page_hashes: HashMap::new(),
+            known_regions: HashMap::new(),
+            last_region_check: Instant::now() - std::time::Duration::from_secs(60),
             last_full_scan: Instant::now() - std::time::Duration::from_secs(3600),
             hot_regions: Vec::new(),
+            warm_regions: Vec::new(),
+            warm_cursor: 0,
             last_status: "starting".to_string(),
             last_regions: 0,
             last_scanned_bytes: 0,
@@ -87,6 +111,43 @@ impl ProcessState {
     fn should_force_full(&self, full_scan_interval_ms: u64) -> bool {
         self.hot_regions.is_empty()
             || self.last_full_scan.elapsed().as_millis() as u64 >= full_scan_interval_ms
+    }
+
+    fn refresh_regions(&mut self, region_list: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut fresh = Vec::new();
+        let mut seen = HashMap::with_capacity(region_list.len());
+        for &(base, size) in region_list {
+            seen.insert(base, size);
+            match self.known_regions.get(&base) {
+                Some(&known) if known == size => {}
+                _ => fresh.push((base, size)),
+            }
+        }
+        self.known_regions = seen;
+        fresh
+    }
+
+    fn add_warm_region(&mut self, window: (usize, usize)) {
+        if self.hot_regions.contains(&window) || self.warm_regions.contains(&window) {
+            return;
+        }
+        if self.warm_regions.len() >= MAX_WARM_REGIONS {
+            self.warm_regions.remove(0);
+        }
+        self.warm_regions.push(window);
+    }
+
+    fn promote_hot_region(&mut self, window: (usize, usize)) {
+        self.warm_regions.retain(|candidate| candidate != &window);
+        if self.hot_regions.contains(&window) {
+            return;
+        }
+        if self.hot_regions.len() >= MAX_HOT_REGIONS {
+            if let Some(evicted) = self.hot_regions.pop() {
+                self.add_warm_region(evicted);
+            }
+        }
+        self.hot_regions.insert(0, window);
     }
 
     fn apply_identity_mapping(&mut self, base: &CollectorConfig) {
@@ -182,6 +243,7 @@ impl MemoryCollector {
                 status: state.last_status.clone(),
                 regions: state.last_regions,
                 hot_windows: state.hot_regions.len(),
+                warm_windows: state.warm_regions.len(),
                 scanned_bytes: state.last_scanned_bytes,
                 events: state.last_events,
             })
@@ -217,6 +279,7 @@ impl MemoryCollector {
 
         let mut all_events = Vec::new();
         let mut status_parts = Vec::new();
+        let mut any_full_scan = false;
         for (handle, process_id) in targets {
             let state = self
                 .processes
@@ -224,17 +287,68 @@ impl MemoryCollector {
                 .or_insert_with(|| ProcessState::new(base.clone()));
             state.apply_identity_mapping(base);
             let full_scan = force_full || state.should_force_full(base.full_scan_interval_ms);
-            let region_list = if full_scan {
-                regions(&handle)
+            any_full_scan |= full_scan;
+
+            let (region_list, fresh_regions) = if full_scan {
+                let all_regions = regions(&handle);
+                let _ = state.refresh_regions(&all_regions);
+                state.last_region_check = Instant::now();
+                (all_regions, Vec::new())
+            } else if state.last_region_check.elapsed().as_millis() as u64
+                >= REGION_CHECK_INTERVAL_MS
+            {
+                let all_regions = regions(&handle);
+                let fresh = state.refresh_regions(&all_regions);
+                state.last_region_check = Instant::now();
+                (Vec::new(), fresh)
             } else {
-                state.hot_regions.clone()
+                (Vec::new(), Vec::new())
             };
+
+            let mut scan_entries: Vec<(usize, usize, ScanKind)> = Vec::new();
+            if full_scan {
+                for &(base_address, size) in &region_list {
+                    scan_entries.push((base_address, size, ScanKind::Full));
+                }
+            } else {
+                for &(base_address, size) in &state.hot_regions {
+                    scan_entries.push((base_address, size, ScanKind::Hot));
+                }
+                if !state.warm_regions.is_empty() {
+                    let count = state.warm_regions.len().min(WARM_SCANS_PER_CYCLE);
+                    let total = state.warm_regions.len();
+                    for offset in 0..count {
+                        let index = (state.warm_cursor + offset) % total;
+                        let (base_address, size) = state.warm_regions[index];
+                        if !scan_entries
+                            .iter()
+                            .any(|(candidate_base, candidate_size, _)| {
+                                *candidate_base == base_address && *candidate_size == size
+                            })
+                        {
+                            scan_entries.push((base_address, size, ScanKind::Warm));
+                        }
+                    }
+                    state.warm_cursor = (state.warm_cursor + count) % total.max(1);
+                }
+                for &(base_address, size) in &fresh_regions {
+                    if !scan_entries
+                        .iter()
+                        .any(|(candidate_base, candidate_size, _)| {
+                            *candidate_base == base_address && *candidate_size == size
+                        })
+                    {
+                        scan_entries.push((base_address, size, ScanKind::Fresh));
+                    }
+                }
+            }
 
             let mut process_events = Vec::new();
             let mut scanned_bytes = 0u64;
             let mut candidates: Vec<(usize, usize, RegionHits)> = Vec::new();
+            let mut promoted_candidates: Vec<(usize, usize, RegionHits)> = Vec::new();
             let mut first_scanned: Option<(usize, usize)> = None;
-            for &(base_address, size) in &region_list {
+            for &(base_address, size, kind) in &scan_entries {
                 let before = process_events.len();
                 let scanned = read_and_scan(
                     &mut state.config,
@@ -247,7 +361,13 @@ impl MemoryCollector {
                     &mut scanned_bytes,
                 );
                 if let Some(hits) = region_hits(&process_events[before..], base_address as u64) {
-                    candidates.push((base_address, size, hits));
+                    match kind {
+                        ScanKind::Full => candidates.push((base_address, size, hits)),
+                        ScanKind::Warm | ScanKind::Fresh => {
+                            promoted_candidates.push((base_address, size, hits))
+                        }
+                        ScanKind::Hot => {}
+                    }
                 }
                 if scanned && first_scanned.is_none() {
                     first_scanned = Some((base_address, size));
@@ -266,17 +386,23 @@ impl MemoryCollector {
                         .then(right.2.hits.cmp(&left.2.hits))
                         .then(right.1.cmp(&left.1))
                 });
-                let mut windows: Vec<(usize, usize)> = Vec::new();
-                for (base_address, size, hits) in candidates.iter().take(MAX_HOT_REGIONS) {
+                let mut hot_windows: Vec<(usize, usize)> = Vec::new();
+                let mut warm_windows: Vec<(usize, usize)> = Vec::new();
+                for (base_address, size, hits) in &candidates {
                     if let Some(window) = hot_window(*base_address, *size, hits, &state.config) {
-                        if !windows.contains(&window) {
-                            windows.push(window);
+                        if hot_windows.len() < MAX_HOT_REGIONS && !hot_windows.contains(&window) {
+                            hot_windows.push(window);
+                        } else if hot_windows.len() >= MAX_HOT_REGIONS
+                            && !warm_windows.contains(&window)
+                            && warm_windows.len() < MAX_WARM_REGIONS
+                        {
+                            warm_windows.push(window);
                         }
                     }
                 }
-                if windows.is_empty() {
-                    windows = state.hot_regions.clone();
-                    if windows.is_empty() {
+                if hot_windows.is_empty() {
+                    hot_windows = state.hot_regions.clone();
+                    if hot_windows.is_empty() {
                         if let Some((base_address, size)) = first_scanned {
                             if let Some(window) = hot_window(
                                 base_address,
@@ -284,35 +410,68 @@ impl MemoryCollector {
                                 &RegionHits::default(),
                                 &state.config,
                             ) {
-                                windows.push(window);
+                                hot_windows.push(window);
                             }
                         }
                     }
                 } else {
                     for window in state.hot_regions.clone() {
-                        if windows.len() >= MAX_HOT_REGIONS {
+                        if hot_windows.len() >= MAX_HOT_REGIONS {
                             break;
                         }
-                        if !windows.contains(&window) {
-                            windows.push(window);
+                        if !hot_windows.contains(&window) {
+                            hot_windows.push(window);
                         }
                     }
                 }
-                state.hot_regions = windows;
+                for window in state.hot_regions.clone() {
+                    if !hot_windows.contains(&window)
+                        && !warm_windows.contains(&window)
+                        && warm_windows.len() < MAX_WARM_REGIONS
+                    {
+                        warm_windows.push(window);
+                    }
+                }
+                for window in state.warm_regions.clone() {
+                    if !hot_windows.contains(&window)
+                        && !warm_windows.contains(&window)
+                        && warm_windows.len() < MAX_WARM_REGIONS
+                    {
+                        warm_windows.push(window);
+                    }
+                }
+                state.hot_regions = hot_windows;
+                state.warm_regions = warm_windows;
+                state.warm_cursor = 0;
                 state.last_full_scan = Instant::now();
+            } else {
+                promoted_candidates.sort_by(|left, right| {
+                    right
+                        .2
+                        .maximum_sequence
+                        .cmp(&left.2.maximum_sequence)
+                        .then(right.2.hits.cmp(&left.2.hits))
+                        .then(right.1.cmp(&left.1))
+                });
+                for (base_address, size, hits) in promoted_candidates {
+                    if let Some(window) = hot_window(base_address, size, &hits, &state.config) {
+                        state.promote_hot_region(window);
+                    }
+                }
             }
 
             state.apply_event_shop_mapping(base, &mut process_events);
-            state.last_regions = region_list.len();
+            state.last_regions = scan_entries.len();
             state.last_scanned_bytes = scanned_bytes;
             state.last_events = process_events.len();
             state.last_status = format!(
-                "{} pid={} regions={} scanned_kb={} hot_windows={} events={} shop={} account={}",
+                "{} pid={} regions={} scanned_kb={} hot_windows={} warm_windows={} events={} shop={} account={}",
                 if full_scan { "full" } else { "hot" },
                 process_id,
                 state.last_regions,
                 scanned_bytes / 1024,
                 state.hot_regions.len(),
+                state.warm_regions.len(),
                 process_events.len(),
                 state.config.shop_id,
                 state.config.operator_account
@@ -329,7 +488,7 @@ impl MemoryCollector {
             status_parts.len(),
             status_parts.join(" | ")
         );
-        metrics::global().record_scan(force_full);
+        metrics::global().record_scan(any_full_scan);
         all_events
     }
 }
