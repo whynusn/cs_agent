@@ -8,13 +8,19 @@ use serde_json::json;
 
 use crate::config::{machine_name, CollectorConfig};
 use crate::logging;
-use crate::memory::{MemoryCollector, RendererCollector};
+use crate::memory::{MemoryCollector, ProcessSnapshot, RendererCollector};
 use crate::metrics;
 use crate::normalize::dedup::SeenCache;
 use crate::outbox::Sender;
 use crate::outbox::{EventQueue, OutboxStore};
 use crate::single_instance::SingleInstance;
 use crate::triggers::{FileWatcher, TriggerSignal, UdpWatcher, UiaWatcher};
+
+#[derive(Default)]
+struct MemoryTelemetry {
+    status: String,
+    snapshots: Vec<ProcessSnapshot>,
+}
 
 /// Long-running native collector application.
 pub struct CollectorApp {
@@ -24,7 +30,9 @@ pub struct CollectorApp {
     outbox: Arc<OutboxStore>,
     queue: Arc<EventQueue>,
     memory: Arc<Mutex<MemoryCollector>>,
+    memory_telemetry: Arc<Mutex<MemoryTelemetry>>,
     renderer: Arc<Mutex<RendererCollector>>,
+    renderer_status_cache: Arc<Mutex<String>>,
     uia_status: Arc<Mutex<String>>,
     uia: Option<UiaWatcher>,
     file: Option<FileWatcher>,
@@ -46,7 +54,12 @@ impl CollectorApp {
         let seen = Arc::new(SeenCache::new(config.max_seen_events));
         let queue = Arc::new(EventQueue::new(outbox.clone()));
         let memory = Arc::new(Mutex::new(MemoryCollector::new(seen.clone())));
+        let memory_telemetry = Arc::new(Mutex::new(MemoryTelemetry {
+            status: "starting".to_string(),
+            snapshots: Vec::new(),
+        }));
         let renderer = Arc::new(Mutex::new(RendererCollector::new(seen.clone())));
+        let renderer_status_cache = Arc::new(Mutex::new("starting".to_string()));
         let trigger = Arc::new(TriggerSignal::default());
         let shared_config = Arc::new(Mutex::new(config.clone()));
         let uia = UiaWatcher::new(shared_config.clone(), trigger.clone());
@@ -62,7 +75,9 @@ impl CollectorApp {
             outbox,
             queue,
             memory,
+            memory_telemetry,
             renderer,
+            renderer_status_cache,
             uia_status,
             uia,
             file,
@@ -143,6 +158,7 @@ impl CollectorApp {
 
         let scan_config = self.config.clone();
         let scan_memory = self.memory.clone();
+        let scan_telemetry = self.memory_telemetry.clone();
         let scan_queue = self.queue.clone();
         let scan_trigger = self.trigger.clone();
         let scan_running = self.running.clone();
@@ -153,6 +169,7 @@ impl CollectorApp {
                     scan_loop(
                         scan_config,
                         scan_memory,
+                        scan_telemetry,
                         scan_queue,
                         scan_trigger,
                         scan_running,
@@ -175,6 +192,7 @@ impl CollectorApp {
 
         let renderer_config = self.config.clone();
         let renderer_collector = self.renderer.clone();
+        let renderer_status = self.renderer_status_cache.clone();
         let renderer_queue = self.queue.clone();
         let renderer_running = self.running.clone();
         self.workers.push(
@@ -184,6 +202,7 @@ impl CollectorApp {
                     renderer_loop(
                         renderer_config,
                         renderer_collector,
+                        renderer_status,
                         renderer_queue,
                         renderer_running,
                     )
@@ -192,8 +211,8 @@ impl CollectorApp {
         );
 
         let heartbeat_config = self.config.clone();
-        let heartbeat_memory = self.memory.clone();
-        let heartbeat_renderer = self.renderer.clone();
+        let heartbeat_memory_telemetry = self.memory_telemetry.clone();
+        let heartbeat_renderer_status = self.renderer_status_cache.clone();
         let heartbeat_queue = self.queue.clone();
         let heartbeat_outbox = self.outbox.clone();
         let heartbeat_uia = self.uia_status.clone();
@@ -205,8 +224,8 @@ impl CollectorApp {
                 .spawn(move || {
                     heartbeat_loop(
                         heartbeat_config,
-                        heartbeat_memory,
-                        heartbeat_renderer,
+                        heartbeat_memory_telemetry,
+                        heartbeat_renderer_status,
                         heartbeat_queue,
                         heartbeat_outbox,
                         heartbeat_uia,
@@ -265,6 +284,7 @@ impl CollectorApp {
 fn scan_loop(
     config: Arc<Mutex<CollectorConfig>>,
     memory: Arc<Mutex<MemoryCollector>>,
+    telemetry: Arc<Mutex<MemoryTelemetry>>,
     queue: Arc<EventQueue>,
     trigger: Arc<TriggerSignal>,
     running: Arc<AtomicBool>,
@@ -278,7 +298,7 @@ fn scan_loop(
     let mut last_throttle_log = Instant::now() - Duration::from_secs(10);
 
     while running.load(Ordering::SeqCst) {
-        let mut snapshot = config
+        let snapshot = config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -318,23 +338,19 @@ fn scan_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .should_force_full(snapshot.full_scan_interval_ms);
-        let events = memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scan_once(&mut snapshot, force_full);
-
-        // Identity discovery mutates the scan snapshot; promote it to the shared
-        // configuration so heartbeat and later events use the latest account/UID.
-        {
-            let mut shared = config
+        if let Ok(mut current) = telemetry.lock() {
+            current.status = "scanning".to_string();
+        }
+        let (events, status, snapshots) = {
+            let mut collector = memory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if shared.operator_account != snapshot.operator_account {
-                shared.operator_account = snapshot.operator_account.clone();
-            }
-            if shared.operator_user_id != snapshot.operator_user_id {
-                shared.operator_user_id = snapshot.operator_user_id.clone();
-            }
+            let events = collector.scan_once(&snapshot, force_full);
+            (events, collector.status(), collector.snapshots())
+        };
+        if let Ok(mut current) = telemetry.lock() {
+            current.status = status;
+            current.snapshots = snapshots;
         }
 
         if !events.is_empty() {
@@ -365,6 +381,7 @@ fn scan_loop(
 fn renderer_loop(
     config: Arc<Mutex<CollectorConfig>>,
     renderer: Arc<Mutex<RendererCollector>>,
+    status_cache: Arc<Mutex<String>>,
     queue: Arc<EventQueue>,
     running: Arc<AtomicBool>,
 ) {
@@ -401,10 +418,21 @@ fn renderer_loop(
         }
 
         let started = Instant::now();
-        let events = renderer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scan_once(&snapshot);
+        if let Ok(mut current) = status_cache.lock() {
+            current.clear();
+            current.push_str("scanning");
+        }
+        let (events, renderer_status) = {
+            let mut collector = renderer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let events = collector.scan_once(&snapshot);
+            (events, collector.status().to_string())
+        };
+        if let Ok(mut current) = status_cache.lock() {
+            current.clear();
+            current.push_str(&renderer_status);
+        }
         if !events.is_empty() {
             let count = events.len();
             for event in events {
@@ -427,32 +455,76 @@ fn renderer_loop(
 
 fn post_loop(queue: Arc<EventQueue>, sender: Sender, running: Arc<AtomicBool>) {
     while running.load(Ordering::SeqCst) {
-        let Some(event) = queue.try_dequeue() else {
+        let Some(first) = queue.try_dequeue() else {
             if sleep_interruptible(&running, 100) {
                 return;
             }
             continue;
         };
-        let source = event_source(&event);
-        match sender.send(std::slice::from_ref(&event)) {
-            Ok(_) => {
-                queue.delete(&event.event_id);
-                logging::info(
-                    "event.posted",
-                    &[("event_id", &event.event_id), ("source", &source)],
-                );
+        let max_events = sender.batch_max_events();
+        let mut batch = vec![first];
+        if max_events > 1 {
+            let deadline = Instant::now() + Duration::from_millis(sender.batch_max_wait_ms());
+            loop {
+                let more = queue.try_dequeue_batch(max_events - batch.len());
+                if !more.is_empty() {
+                    batch.extend(more);
+                    if batch.len() >= max_events {
+                        break;
+                    }
+                    continue;
+                }
+                if Instant::now() >= deadline || sleep_interruptible(&running, 2) {
+                    break;
+                }
+            }
+        }
+        match sender.send_batch(&batch) {
+            Ok(response) => {
+                let rejected_ids: std::collections::HashSet<&str> = response
+                    .rejected
+                    .iter()
+                    .map(|item| item.event_id.as_str())
+                    .collect();
+                for event in &batch {
+                    if rejected_ids.contains(event.event_id.as_str()) {
+                        logging::warn(
+                            "event.rejected",
+                            &[
+                                ("event_id", &event.event_id),
+                                ("source", &event_source(event)),
+                                ("batch_size", &batch.len().to_string()),
+                            ],
+                        );
+                        continue;
+                    }
+                    queue.delete(&event.event_id);
+                    logging::info(
+                        "event.posted",
+                        &[
+                            ("event_id", &event.event_id),
+                            ("source", &event_source(event)),
+                            ("batch_size", &batch.len().to_string()),
+                        ],
+                    );
+                }
             }
             Err(error) => {
                 metrics::global().record_post_retry();
-                logging::warn(
-                    "event.post_failed",
-                    &[
-                        ("event_id", &event.event_id),
-                        ("source", &source),
-                        ("error", &error.to_string()),
-                    ],
-                );
-                queue.requeue(event);
+                for event in &batch {
+                    logging::warn(
+                        "event.post_failed",
+                        &[
+                            ("event_id", &event.event_id),
+                            ("source", &event_source(event)),
+                            ("batch_size", &batch.len().to_string()),
+                            ("error", &error.to_string()),
+                        ],
+                    );
+                }
+                for event in batch {
+                    queue.requeue(event);
+                }
                 if sleep_interruptible(&running, sender.retry_delay_ms()) {
                     return;
                 }
@@ -464,8 +536,8 @@ fn post_loop(queue: Arc<EventQueue>, sender: Sender, running: Arc<AtomicBool>) {
 #[allow(clippy::too_many_arguments)]
 fn heartbeat_loop(
     config: Arc<Mutex<CollectorConfig>>,
-    memory: Arc<Mutex<MemoryCollector>>,
-    renderer: Arc<Mutex<RendererCollector>>,
+    memory_telemetry: Arc<Mutex<MemoryTelemetry>>,
+    renderer_status_cache: Arc<Mutex<String>>,
     queue: Arc<EventQueue>,
     outbox: Arc<OutboxStore>,
     uia_status: Arc<Mutex<String>>,
@@ -477,25 +549,51 @@ fn heartbeat_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let memory_status = memory
+        let (memory_status, processes) = match memory_telemetry.lock() {
+            Ok(guard) => (guard.status.clone(), guard.snapshots.clone()),
+            Err(_) => ("unavailable".to_string(), Vec::new()),
+        };
+        let renderer_status = renderer_status_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status()
-            .to_string();
-        let renderer_status = renderer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status()
-            .to_string();
+            .map(|status| status.clone())
+            .unwrap_or_else(|_| "unavailable".to_string());
         let uia = uia_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let outbox_stats = outbox.stats();
+        let mut operator_accounts: Vec<String> = processes
+            .iter()
+            .map(|process| process.operator_account.trim().to_string())
+            .filter(|account| !account.is_empty())
+            .collect();
+        operator_accounts.sort();
+        operator_accounts.dedup();
+        let mut shop_ids: Vec<String> = processes
+            .iter()
+            .map(|process| process.shop_id.trim().to_string())
+            .filter(|shop| !shop.is_empty() && !shop.eq_ignore_ascii_case("unknown-shop"))
+            .collect();
+        shop_ids.sort();
+        shop_ids.dedup();
+        let primary_shop = if shop_ids.len() == 1 {
+            shop_ids[0].clone()
+        } else {
+            snapshot.shop_id.clone()
+        };
+        let primary_account = if operator_accounts.len() == 1 {
+            operator_accounts[0].clone()
+        } else {
+            snapshot.operator_account.clone()
+        };
         let body = json!({
             "collector_id": snapshot.collector_id,
-            "shop_id": snapshot.shop_id,
-            "operator_account": snapshot.operator_account,
+            "shop_id": primary_shop,
+            "shop_ids": shop_ids,
+            "operator_account": primary_account,
+            "operator_accounts": operator_accounts,
+            "process_count": processes.len(),
+            "processes": processes,
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
             "hostname": machine_name(),
@@ -547,4 +645,160 @@ fn event_source(event: &csagent_proto::PlatformEvent) -> String {
         .and_then(|value| value.as_str())
         .unwrap_or("unknown")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csagent_proto::{
+        Actor, EventBatchRequest, EventBatchResponse, MessageContent, PlatformEvent,
+        PlatformEventPayload,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn event(id: &str) -> PlatformEvent {
+        PlatformEvent {
+            schema_version: csagent_proto::PROTOCOL_VERSION.to_string(),
+            event_id: id.to_string(),
+            message_type: "platform.message.created".to_string(),
+            producer: "csagent-native-collector".to_string(),
+            producer_instance: "test".to_string(),
+            trace_id: None,
+            causation_id: None,
+            occurred_at: "2026-01-01T00:00:00.000Z".to_string(),
+            sent_at: "2026-01-01T00:00:00.000Z".to_string(),
+            sequence: 1,
+            idempotency_key: id.to_string(),
+            payload: PlatformEventPayload {
+                platform: "taobao".to_string(),
+                shop_id: "shop-1".to_string(),
+                account_id: Some("op-1".to_string()),
+                buyer_id: None,
+                customer_profile: None,
+                conversation_id: Some("conv-1".to_string()),
+                actor: Some(Actor {
+                    actor_type: "customer".to_string(),
+                    id: "buyer-1".to_string(),
+                }),
+                message: Some(MessageContent {
+                    source_message_id: id.to_string(),
+                    message_type: "text".to_string(),
+                    text: "hello".to_string(),
+                    attachments: None,
+                }),
+                order: None,
+                logistics: None,
+                source: None,
+            },
+        }
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).expect("read request");
+            assert!(read > 0, "connection closed before headers");
+            raw.extend_from_slice(&buffer[..read]);
+            if let Some(index) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).expect("read body");
+            assert!(read > 0, "connection closed before body");
+            raw.extend_from_slice(&buffer[..read]);
+        }
+        raw[header_end..header_end + content_length].to_vec()
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "csagent-app-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn post_loop_sends_queued_events_as_one_batch_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().expect("local addr");
+        let (batch_tx, batch_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let body = read_request(&mut stream);
+            let request: EventBatchRequest = serde_json::from_slice(&body).expect("batch request");
+            let accepted: Vec<String> = request
+                .events
+                .iter()
+                .map(|item| item.event_id.clone())
+                .collect();
+            let response = EventBatchResponse {
+                batch_id: "batch-test".to_string(),
+                accepted,
+                duplicates: Vec::new(),
+                rejected: Vec::new(),
+                server_time: "2026-01-01T00:00:00.000Z".to_string(),
+            };
+            let response_body = serde_json::to_vec(&response).expect("response serializes");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            )
+            .expect("write headers");
+            stream.write_all(&response_body).expect("write body");
+            batch_tx.send(request).expect("send parsed batch");
+        });
+
+        let root = temp_dir("batch-post");
+        let outbox = Arc::new(OutboxStore::new(&root, 10, 1024 * 1024));
+        let queue = Arc::new(EventQueue::new(outbox.clone()));
+        for id in ["evt-1", "evt-2", "evt-3"] {
+            queue.enqueue_persisted(event(id));
+        }
+        let mut config = CollectorConfig::load(&[]);
+        config.server_url = format!("http://{address}");
+        config.collector_token = "test-token".to_string();
+        config.shop_id = "shop-1".to_string();
+        config.http_timeout_ms = 2_000;
+        config.post_batch_max_events = 50;
+        config.post_batch_max_wait_ms = 0;
+        let sender = Sender::new(config, outbox.clone());
+        let running = Arc::new(AtomicBool::new(true));
+        let post_running = running.clone();
+        let post_queue = queue.clone();
+        let worker = std::thread::spawn(move || post_loop(post_queue, sender, post_running));
+
+        let batch = batch_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch reaches mock server");
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .map(|item| item.event_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["evt-1", "evt-2", "evt-3"]
+        );
+        server.join().expect("mock server exits");
+        running.store(false, Ordering::SeqCst);
+        worker.join().expect("post loop exits");
+        assert_eq!(outbox.stats().files, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

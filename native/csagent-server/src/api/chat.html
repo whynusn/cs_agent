@@ -1,0 +1,973 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CS Agent · 客户消息</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f3f5f8;
+      --panel: #ffffff;
+      --line: #e5eaf1;
+      --line-strong: #d7dee8;
+      --text: #1f2937;
+      --muted: #7b8798;
+      --blue: #1677ff;
+      --blue-soft: #e9f2ff;
+      --bubble-agent: #1677ff;
+      --bubble-customer: #ffffff;
+      --shadow: 0 8px 24px rgba(31, 41, 55, 0.08);
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 14px;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input { font: inherit; }
+    button { cursor: pointer; }
+    .topbar {
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 0 22px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .brand-mark {
+      width: 32px; height: 32px; border-radius: 9px;
+      display: grid; place-items: center;
+      color: #fff; font-size: 13px; font-weight: 800;
+      background: linear-gradient(135deg, #1677ff, #49a0ff);
+      box-shadow: 0 4px 12px rgba(22, 119, 255, 0.25);
+    }
+    .brand-title { font-size: 15px; font-weight: 700; letter-spacing: 0.01em; white-space: nowrap; }
+    .brand-sub { color: var(--muted); font-size: 11px; margin-left: 4px; white-space: nowrap; }
+    .top-actions { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .readonly-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 999px;
+      color: #536174; background: #f1f4f8; border: 1px solid var(--line);
+      font-size: 11px; white-space: nowrap;
+    }
+    .readonly-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: #2bb673; }
+    .ghost-btn {
+      border: 1px solid var(--line-strong); background: #fff; color: #425066;
+      border-radius: 8px; padding: 6px 11px; font-size: 12px; white-space: nowrap;
+    }
+    .ghost-btn:hover { background: #f7f9fc; }
+    .ghost-btn:disabled { opacity: .55; cursor: default; }
+    .sync-note { color: var(--muted); font-size: 11px; white-space: nowrap; }
+    .im-shell {
+      height: calc(100vh - 56px);
+      display: flex;
+      min-height: 0;
+    }
+    .customer-pane {
+      width: 340px; flex: 0 0 340px;
+      display: flex; flex-direction: column;
+      background: var(--panel);
+      border-right: 1px solid var(--line);
+      min-height: 0;
+    }
+    .customer-pane-head { padding: 14px 14px 10px; border-bottom: 1px solid var(--line); }
+    .search-wrap { position: relative; }
+    .search-wrap svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: #9aa6b6; width: 15px; height: 15px; }
+    .search-input {
+      width: 100%; height: 36px; padding: 0 12px 0 32px;
+      border: 1px solid var(--line); border-radius: 9px;
+      background: #f7f9fc; color: var(--text); outline: none;
+    }
+    .search-input:focus { border-color: #9cc4ff; background: #fff; box-shadow: 0 0 0 3px rgba(22, 119, 255, .08); }
+    .customer-meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; padding: 10px 4px 0; }
+    .kind-tabs { display: flex; gap: 4px; margin-top: 10px; padding: 3px; background: #f1f4f8; border-radius: 9px; }
+    .kind-tab {
+      flex: 1; border: 0; background: transparent; color: #64748b;
+      border-radius: 7px; padding: 6px 4px; font-size: 11px; white-space: nowrap;
+    }
+    .kind-tab.active { background: #fff; color: #1559c4; font-weight: 600; box-shadow: 0 1px 2px rgba(31, 41, 55, .08); }
+    .platform-badge {
+      display: inline-block; margin-left: 5px; padding: 1px 5px; border-radius: 999px;
+      background: #fff1dc; color: #b45309; font-size: 9px; font-weight: 600; vertical-align: middle;
+    }
+    .customer-list { flex: 1; overflow-y: auto; padding: 8px; min-height: 0; }
+    .customer-item {
+      width: 100%; border: 0; background: transparent; text-align: left;
+      display: flex; align-items: flex-start; gap: 11px;
+      padding: 10px; border-radius: 10px; color: inherit;
+    }
+    .customer-item:hover { background: #f5f8fc; }
+    .customer-item.active { background: var(--blue-soft); }
+    .avatar {
+      width: 40px; height: 40px; flex: 0 0 40px; border-radius: 12px;
+      display: grid; place-items: center; color: #fff; font-size: 15px; font-weight: 700;
+      user-select: none;
+    }
+    .customer-main { flex: 1; min-width: 0; }
+    .customer-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .customer-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .customer-time { color: #98a3b2; font-size: 10px; flex: 0 0 auto; }
+    .customer-preview { color: var(--muted); font-size: 12px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .customer-sub { display: flex; align-items: center; gap: 6px; margin-top: 5px; color: #98a3b2; font-size: 10px; }
+    .count-badge {
+      min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px;
+      display: inline-grid; place-items: center;
+      background: #edf1f6; color: #64748b; font-size: 10px; font-weight: 600;
+    }
+    .customer-item.active .count-badge { background: #cfe3ff; color: #1559c4; }
+    .chat-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #f7f9fc; min-height: 0; }
+    .chat-head { background: var(--panel); border-bottom: 1px solid var(--line); padding: 14px 22px 0; }
+    .chat-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .chat-title { font-size: 16px; font-weight: 700; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-subtitle { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .session-tabs { display: flex; gap: 6px; overflow-x: auto; padding: 13px 0 0; scrollbar-width: none; }
+    .session-tabs::-webkit-scrollbar { display: none; }
+    .session-tab {
+      border: 0; background: transparent; color: #68758a;
+      border-bottom: 2px solid transparent; padding: 7px 10px 10px;
+      font-size: 12px; white-space: nowrap; max-width: 240px;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .session-tab:hover { color: #27364a; }
+    .session-tab.active { color: var(--blue); border-bottom-color: var(--blue); font-weight: 600; }
+    .messages { flex: 1; overflow-y: auto; padding: 18px 26px 24px; min-height: 0; }
+    .date-separator { display: flex; align-items: center; gap: 10px; color: #9aa6b6; font-size: 11px; margin: 14px 0 16px; }
+    .date-separator::before, .date-separator::after { content: ""; height: 1px; background: #e1e7ef; flex: 1; }
+    .message-row { display: flex; align-items: flex-start; gap: 9px; margin: 12px 0; }
+    .message-row.agent { flex-direction: row-reverse; }
+    .message-avatar {
+      width: 30px; height: 30px; flex: 0 0 30px; border-radius: 9px;
+      display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff;
+    }
+    .message-body { max-width: min(68%, 640px); display: flex; flex-direction: column; align-items: flex-start; }
+    .message-row.agent .message-body { align-items: flex-end; }
+    .message-sender { color: #93a0b1; font-size: 10px; margin: 0 4px 4px; }
+    .message-bubble {
+      padding: 9px 12px; border-radius: 4px 12px 12px 12px;
+      background: var(--bubble-customer); border: 1px solid #e3e9f1;
+      color: #263445; line-height: 1.55; font-size: 13px;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+      box-shadow: 0 1px 2px rgba(31, 41, 55, .03);
+    }
+    .message-row.agent .message-bubble {
+      border-radius: 12px 4px 12px 12px;
+      background: var(--bubble-agent); border-color: var(--bubble-agent); color: #fff;
+    }
+    .message-row.platform .message-bubble { background: #fff8ec; border-color: #f3d6a6; }
+    .message-row.platform .message-sender { color: #b45309; font-weight: 600; }
+    .message-time { color: #a0aaba; font-size: 10px; margin: 4px 4px 0; }
+    .system-row { display: flex; justify-content: center; margin: 10px 0; }
+    .system-pill { color: #7c899b; background: #edf1f6; border-radius: 14px; padding: 4px 12px; font-size: 11px; line-height: 1.5; max-width: min(78%, 620px); white-space: pre-wrap; overflow-wrap: anywhere; text-align: center; }
+    .notice-row { display: flex; margin: 10px 0; }
+    .notice-card {
+      max-width: min(80%, 700px); background: #f1f4f8; border: 1px solid #e1e7ef;
+      border-radius: 10px; padding: 8px 11px; color: #4a586b;
+      font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .notice-time { color: #98a3b2; font-size: 10px; margin-bottom: 3px; }
+    .attachment-line { margin-top: 6px; font-size: 11px; opacity: .85; }
+    .attachment-line a { color: inherit; text-decoration: underline; }
+    .image-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .message-bubble > .image-attachments:first-child { margin-top: 0; }
+    .image-attachment { display: block; line-height: 0; }
+    .message-image {
+      display: block; max-width: min(240px, 100%); max-height: 280px;
+      border-radius: 8px; border: 1px solid rgba(15, 23, 42, .08);
+      background: #fff; object-fit: cover;
+    }
+    .notice-card .message-image { max-width: 220px; max-height: 240px; }
+    .empty-state {
+      height: 100%; min-height: 260px; display: grid; place-items: center; align-content: center;
+      gap: 8px; color: #96a2b2; text-align: center; padding: 24px;
+    }
+    .empty-state strong { color: #5f6d80; font-size: 14px; }
+    .empty-state span { font-size: 12px; }
+    .readonly-footer {
+      height: 42px; flex: 0 0 42px; display: flex; align-items: center; justify-content: center;
+      gap: 7px; border-top: 1px solid var(--line); background: var(--panel);
+      color: #8a96a7; font-size: 11px;
+    }
+    .error-banner {
+      margin: 10px 12px 0; padding: 9px 11px; border-radius: 8px;
+      color: #a83a4a; background: #fff1f3; border: 1px solid #ffd5dc; font-size: 12px; line-height: 1.45;
+    }
+    .loading-veil { opacity: .55; pointer-events: none; }
+    .gate {
+      position: fixed; inset: 0; z-index: 20;
+      display: grid; place-items: center; padding: 24px;
+      background: rgba(23, 35, 52, 0.45); backdrop-filter: blur(5px);
+    }
+    .gate.hidden { display: none; }
+    .gate-card {
+      width: min(420px, 100%); background: #fff; border-radius: 16px;
+      box-shadow: 0 24px 64px rgba(15, 28, 46, .25); padding: 26px;
+    }
+    .gate-card h1 { margin: 0; font-size: 18px; }
+    .gate-card p { color: #7b8798; font-size: 12px; line-height: 1.65; margin: 9px 0 18px; }
+    .gate-card label { display: grid; gap: 7px; color: #536174; font-size: 12px; }
+    .gate-card label + label { margin-top: 12px; }
+    .user-badge { color: #4f5f75; background: #f1f4f8; border: 1px solid var(--line); border-radius: 999px; padding: 5px 10px; font-size: 11px; white-space: nowrap; }
+    .gate-card input {
+      width: 100%; height: 40px; border: 1px solid var(--line-strong); border-radius: 9px;
+      padding: 0 11px; outline: none;
+    }
+    .gate-card input:focus { border-color: #9cc4ff; box-shadow: 0 0 0 3px rgba(22, 119, 255, .08); }
+    .gate-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+    .primary-btn { border: 0; border-radius: 9px; background: var(--blue); color: #fff; padding: 9px 18px; font-weight: 600; }
+    .primary-btn:hover { background: #0d63e6; }
+    .gate-error { color: #b33a4b; font-size: 12px; margin-top: 11px; min-height: 17px; }
+    .toast {
+      position: fixed; right: 18px; bottom: 18px; z-index: 30;
+      background: #223044; color: #fff; padding: 9px 13px; border-radius: 9px;
+      font-size: 12px; box-shadow: var(--shadow); opacity: 0; transform: translateY(5px);
+      transition: .2s ease; pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    @media (max-width: 820px) {
+      .brand-sub, .sync-note { display: none; }
+      .customer-pane { width: 270px; flex-basis: 270px; }
+      .messages { padding: 14px 14px 20px; }
+      .message-body { max-width: 82%; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">CS</div>
+      <div>
+        <span class="brand-title">CS Agent</span>
+        <span class="brand-sub">客户消息 · 只读视图</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="readonly-pill"><span class="dot"></span>只读模式 · 不支持发送</span>
+      <span class="sync-note" id="sync-note">等待连接</span>
+      <span class="user-badge" id="current-user" style="display:none;"></span>
+      <button class="ghost-btn" id="refresh-btn" type="button">刷新</button>
+      <button class="ghost-btn" id="change-password-btn" type="button">修改密码</button>
+      <button class="ghost-btn" id="logout-btn" type="button">退出登录</button>
+    </div>
+  </header>
+
+  <main class="im-shell">
+    <aside class="customer-pane">
+      <div class="customer-pane-head">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+          <input id="customer-search" class="search-input" type="search" placeholder="搜索客户 / 平台小二 / 通知" autocomplete="off" />
+        </div>
+        <div class="kind-tabs" id="kind-tabs">
+          <button class="kind-tab active" type="button" data-kind="chat">客户会话</button>
+          <button class="kind-tab" type="button" data-kind="platform">平台小二</button>
+          <button class="kind-tab" type="button" data-kind="notice">通知与备注</button>
+        </div>
+        <div class="customer-meta">
+          <span id="customer-count">客户 0</span>
+          <span>按最近消息排序</span>
+        </div>
+      </div>
+      <div class="customer-list" id="customer-list">
+        <div class="empty-state"><strong>暂无客户</strong><span>等待采集器上报消息</span></div>
+      </div>
+    </aside>
+
+    <section class="chat-pane">
+      <div class="chat-head" id="chat-head" style="display:none;">
+        <div class="chat-title-row">
+          <div style="min-width:0;">
+            <h2 class="chat-title" id="chat-title"></h2>
+            <div class="chat-subtitle" id="chat-subtitle"></div>
+          </div>
+        </div>
+        <div class="session-tabs" id="session-tabs"></div>
+      </div>
+      <div class="messages" id="messages">
+        <div class="empty-state">
+          <strong>选择左侧客户查看会话</strong>
+          <span>消息来自千牛当前已加载到内存的内容，历史未加载消息无法保证完整采集</span>
+        </div>
+      </div>
+      <footer class="readonly-footer">只读消息视图 · 当前不提供发送框和发送操作</footer>
+    </section>
+  </main>
+
+  <div class="gate hidden" id="gate">
+    <form class="gate-card" id="gate-form">
+      <h1>进入只读消息台</h1>
+      <p>请输入管理员账号和密码。登录成功后由服务端设置 HttpOnly 会话 Cookie，页面脚本无法读取密码或会话凭证。</p>
+      <label for="username-input">管理员账号
+        <input id="username-input" type="text" autocomplete="username" placeholder="管理员账号" value="admin" required />
+      </label>
+      <label for="password-input">密码
+        <input id="password-input" type="password" autocomplete="current-password" placeholder="输入登录密码" required />
+      </label>
+      <div class="gate-error" id="gate-error"></div>
+      <div class="gate-actions">
+        <button class="primary-btn" type="submit">进入消息台</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="gate hidden" id="change-password-modal">
+    <form class="gate-card" id="change-password-form">
+      <h1>修改密码</h1>
+      <p>修改成功后当前登录保持有效，其他已登录会话会被注销。</p>
+      <label for="current-password">当前密码
+        <input id="current-password" type="password" autocomplete="current-password" placeholder="输入当前密码" required />
+      </label>
+      <label for="new-password">新密码
+        <input id="new-password" type="password" autocomplete="new-password" minlength="6" placeholder="至少 6 位" required />
+      </label>
+      <label for="confirm-password">确认新密码
+        <input id="confirm-password" type="password" autocomplete="new-password" minlength="6" placeholder="再次输入新密码" required />
+      </label>
+      <div class="gate-error" id="change-password-error"></div>
+      <div class="gate-actions">
+        <button class="ghost-btn" type="button" id="cancel-change-password">取消</button>
+        <button class="primary-btn" type="submit">保存新密码</button>
+      </div>
+    </form>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (() => {
+      const state = {
+        authenticated: false,
+        username: '',
+        customers: [],
+        kindCounts: { chat: 0, platform: 0, notice: 0 },
+        activeKind: 'chat',
+        selectedCustomerId: null,
+        selectedSessionId: null,
+        customer: null,
+        sessions: [],
+        messages: [],
+        search: '',
+        loading: false,
+        refreshing: false,
+        lastUpdated: null,
+      };
+      const $ = (id) => document.getElementById(id);
+      const listEl = $('customer-list');
+      const messagesEl = $('messages');
+      const chatHeadEl = $('chat-head');
+      const kindTabsEl = $('kind-tabs');
+      const searchEl = $('customer-search');
+      const gateEl = $('gate');
+      const gateErrorEl = $('gate-error');
+      const toastEl = $('toast');
+      let searchTimer = null;
+      let toastTimer = null;
+
+      function escapeHtml(value) {
+        return String(value ?? '')
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;')
+          .replaceAll("'", '&#039;');
+      }
+
+      function toast(message) {
+        toastEl.textContent = message;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+      }
+
+      function hashHue(text) {
+        let hash = 0;
+        for (let i = 0; i < text.length; i += 1) hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+        return Math.abs(hash) % 360;
+      }
+
+      function avatarStyle(name) {
+        const hue = hashHue(String(name || '?'));
+        return 'background:linear-gradient(135deg,hsl(' + hue + ' 62% 56%),hsl(' + ((hue + 28) % 360) + ' 68% 48%))';
+      }
+
+      function avatarText(name) {
+        const value = String(name || '?').trim();
+        return value ? value.slice(0, 1).toUpperCase() : '?';
+      }
+
+      function parseTime(value) {
+        if (!value) return null;
+        const date = new Date(value);
+        return Number.isNaN(date.getTime()) ? null : date;
+      }
+
+      function pad(value) { return String(value).padStart(2, '0'); }
+
+      function formatClock(value) {
+        const date = parseTime(value);
+        if (!date) return '';
+        const now = new Date();
+        const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+        if (sameDay) return pad(date.getHours()) + ':' + pad(date.getMinutes());
+        return pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+      }
+
+      function formatDay(value) {
+        const date = parseTime(value);
+        if (!date) return '';
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+      }
+
+      function formatMessageTime(value) {
+        const date = parseTime(value);
+        if (!date) return '';
+        return pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+      }
+
+      function messageTypeLabel(type) {
+        switch (type) {
+          case 'image': return '[图片]';
+          case 'file': return '[文件]';
+          case 'read': return '[已读回执]';
+          case 'sender': return '[系统消息]';
+          case 'internal': return '[系统记录]';
+          default: return '';
+        }
+      }
+
+      async function apiFetch(path, init) {
+        const response = await fetch(path, {
+          ...init,
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (response.status === 401) {
+          const error = new Error('登录已失效，请重新输入访问密码');
+          error.auth = true;
+          throw error;
+        }
+        if (!response.ok) throw new Error(payload.error || ('请求失败：' + response.status));
+        return payload;
+      }
+
+      function updateUserBadge() {
+        const badge = $('current-user');
+        if (state.username) {
+          badge.textContent = '管理员 · ' + state.username;
+          badge.style.display = 'inline-flex';
+        } else {
+          badge.textContent = '';
+          badge.style.display = 'none';
+        }
+      }
+
+      function showGate(message) {
+        gateEl.classList.remove('hidden');
+        gateErrorEl.textContent = message || '';
+        $('username-input').value = state.username || 'admin';
+        $('password-input').value = '';
+        $('password-input').focus();
+      }
+
+      function hideGate() { gateEl.classList.add('hidden'); }
+
+      function handleAuthError() {
+        state.authenticated = false;
+        state.username = '';
+        $('change-password-modal').classList.add('hidden');
+        updateUserBadge();
+        showGate('登录已失效，请重新输入管理员账号和密码。');
+      }
+
+      function updateSyncNote() {
+        if (state.refreshing) {
+          $('sync-note').textContent = '同步中…';
+        } else if (state.lastUpdated) {
+          $('sync-note').textContent = '已同步 ' + formatClock(state.lastUpdated) + ' · 每 5 秒刷新';
+        } else {
+          $('sync-note').textContent = '等待连接';
+        }
+      }
+
+      function kindLabel(kind) {
+        if (kind === 'platform') return '平台小二';
+        if (kind === 'notice') return '通知与备注';
+        return '客户会话';
+      }
+
+      function renderKindTabs() {
+        kindTabsEl.querySelectorAll('[data-kind]').forEach((button) => {
+          const kind = button.dataset.kind;
+          button.textContent = kindLabel(kind) + ' (' + (state.kindCounts[kind] || 0) + ')';
+          button.classList.toggle('active', kind === state.activeKind);
+        });
+      }
+
+      function applyCustomerList(allCustomers) {
+        state.kindCounts = {
+          chat: allCustomers.filter((item) => (item.kind || 'chat') === 'chat').length,
+          platform: allCustomers.filter((item) => item.kind === 'platform').length,
+          notice: allCustomers.filter((item) => item.kind === 'notice').length,
+        };
+        state.customers = allCustomers.filter((item) => (item.kind || 'chat') === state.activeKind);
+      }
+
+      function renderCustomerList() {
+        const isNotice = state.activeKind === 'notice';
+        const isPlatform = state.activeKind === 'platform';
+        $('customer-count').textContent = (isNotice ? '通知/备注 ' : (isPlatform ? '平台小二 ' : '客户 ')) + state.customers.length;
+        renderKindTabs();
+        if (!state.customers.length) {
+          const emptyHtml = isNotice
+            ? '<div class="empty-state"><strong>暂无通知或备注</strong><span>这里会显示解析出的系统通知、订单备注和标签记录</span></div>'
+            : (isPlatform
+              ? '<div class="empty-state"><strong>暂无平台小二会话</strong><span>这里会显示淘宝小二、平台售后等官方账号的会话</span></div>'
+              : '<div class="empty-state"><strong>暂无匹配客户</strong><span>换个关键词，或等待新消息入库</span></div>');
+          listEl.innerHTML = emptyHtml;
+          return;
+        }
+        listEl.innerHTML = state.customers.map((customer) => {
+          const active = customer.customer_id === state.selectedCustomerId;
+          const sessionBadge = customer.session_count > 1 ? ' · ' + customer.session_count + ' 个会话' : '';
+          const countLabel = customer.kind === 'notice' ? ' 条记录' : ' 条消息';
+          const platformBadge = customer.kind === 'platform' ? '<span class="platform-badge">淘宝小二</span>' : '';
+          return '<button class="customer-item' + (active ? ' active' : '') + '" type="button" data-customer-id="' + escapeHtml(customer.customer_id) + '">' +
+            '<span class="avatar" style="' + avatarStyle(customer.customer_id) + '">' + escapeHtml(avatarText(customer.display_name || customer.customer_id)) + '</span>' +
+            '<span class="customer-main">' +
+              '<span class="customer-line"><span class="customer-name">' + escapeHtml(customer.display_name || customer.customer_id) + platformBadge + '</span>' +
+              '<span class="customer-time">' + escapeHtml(formatClock(customer.last_message_at || customer.last_session_at)) + '</span></span>' +
+              '<span class="customer-preview">' + escapeHtml(customer.last_message_preview || (isNotice ? '暂无备注内容' : '暂无消息')) + '</span>' +
+              '<span class="customer-sub"><span>' + escapeHtml(customer.message_count || 0) + escapeHtml(countLabel) + escapeHtml(sessionBadge) + '</span></span>' +
+            '</span>' +
+          '</button>';
+        }).join('');
+        listEl.querySelectorAll('[data-customer-id]').forEach((button) => {
+          button.addEventListener('click', () => {
+            const id = button.dataset.customerId;
+            if (!id) return;
+            state.selectedCustomerId = id;
+            state.selectedSessionId = null;
+            renderCustomerList();
+            loadConversation(false);
+          });
+        });
+      }
+
+      function renderChatHeader() {
+        const customer = state.customer;
+        if (!customer) {
+          chatHeadEl.style.display = 'none';
+          return;
+        }
+        chatHeadEl.style.display = 'block';
+        const titlePrefix = customer.kind === 'notice' ? '通知/备注 · ' : (customer.kind === 'platform' ? '平台小二 · ' : '');
+        $('chat-title').textContent = titlePrefix + (customer.display_name || customer.customer_id);
+        const subtitleParts = [
+          (customer.message_count || 0) + (customer.kind === 'notice' ? ' 条记录' : ' 条消息'),
+          (customer.session_count || state.sessions.length || 0) + ' 个会话',
+        ];
+        if (customer.last_message_at) subtitleParts.push('最近消息 ' + formatClock(customer.last_message_at));
+        $('chat-subtitle').textContent = subtitleParts.join(' · ');
+        const tabs = [];
+        tabs.push('<button class="session-tab' + (state.selectedSessionId === null ? ' active' : '') + '" type="button" data-session-id="">全部会话</button>');
+        state.sessions.forEach((session, index) => {
+          const active = state.selectedSessionId === session.session_id;
+          const label = '会话 ' + (index + 1) + ' · ' + (session.conversation_id || session.session_id);
+          tabs.push('<button class="session-tab' + (active ? ' active' : '') + '" type="button" title="' + escapeHtml(session.conversation_id || session.session_id) + '" data-session-id="' + escapeHtml(session.session_id) + '">' + escapeHtml(label) + '</button>');
+        });
+        $('session-tabs').innerHTML = tabs.join('');
+        $('session-tabs').querySelectorAll('[data-session-id]').forEach((button) => {
+          button.addEventListener('click', () => {
+            state.selectedSessionId = button.dataset.sessionId || null;
+            renderChatHeader();
+            loadConversation(false);
+          });
+        });
+      }
+
+      function messageDisplayText(message) {
+        const value = message && message.display_text != null ? message.display_text : (message && message.text);
+        return String(value || '').trim();
+      }
+
+      function isVisibleMessage(message) {
+        const messageType = (message && message.message_type) || 'text';
+        const text = messageDisplayText(message);
+        const attachments = Array.isArray(message && message.attachments) ? message.attachments : [];
+        if (messageType === 'read' || messageType === 'sender' || messageType === 'internal') {
+          return text.length > 0 || attachments.length > 0;
+        }
+        if (!text && !attachments.length && messageType !== 'image' && messageType !== 'file') return false;
+        return true;
+      }
+
+      function attachmentUrl(attachment) {
+        return attachment && typeof attachment.uri === 'string'
+          ? attachment.uri
+          : (attachment && typeof attachment.url === 'string' ? attachment.url : '');
+      }
+
+      function isImageAttachment(attachment) {
+        const type = String((attachment && (attachment.content_type || attachment.mime_type)) || '').toLowerCase();
+        if (type.startsWith('image/')) return true;
+        const url = attachmentUrl(attachment).split('?')[0].toLowerCase();
+        return /\.(png|jpe?g|gif|webp|bmp)$/.test(url);
+      }
+
+      function attachmentHtmlFor(attachments) {
+        if (!attachments.length) return '';
+        const images = [];
+        const links = [];
+        attachments.slice(0, 4).forEach((attachment) => {
+          const url = attachmentUrl(attachment);
+          const label = (attachment && (attachment.file_name || attachment.mime_type || attachment.content_type || attachment.attachment_id)) || '附件';
+          if (/^https?:\/\//i.test(url) && isImageAttachment(attachment)) {
+            images.push('<a class="image-attachment" href="' + escapeHtml(url) + '" target="_blank" rel="noreferrer">' +
+              '<img class="message-image" src="' + escapeHtml(url) + '" alt="图片" loading="lazy" referrerpolicy="no-referrer"></a>');
+          } else if (/^https?:\/\//i.test(url)) {
+            links.push('<a href="' + escapeHtml(url) + '" target="_blank" rel="noreferrer">' + escapeHtml(label) + '</a>');
+          } else {
+            links.push(escapeHtml(label));
+          }
+        });
+        const imageHtml = images.length ? '<div class="image-attachments">' + images.join('') + '</div>' : '';
+        const linkHtml = links.length ? '<div class="attachment-line">附件：' + links.join('、') + '</div>' : '';
+        return imageHtml + linkHtml;
+      }
+
+      function renderMessage(message) {
+        const actorType = message.actor_type || '';
+        const messageType = message.message_type || 'text';
+        const text = messageDisplayText(message);
+        const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+        const attachmentHtml = attachmentHtmlFor(attachments);
+        const hasImageAttachment = attachments.some(isImageAttachment);
+        if (state.customer && state.customer.kind === 'notice') {
+          const bodyText = text || (hasImageAttachment ? '' : messageTypeLabel(messageType));
+          if (!bodyText && !attachmentHtml) return '';
+          return '<div class="notice-row"><div class="notice-card"><div class="notice-time">' +
+            escapeHtml(formatMessageTime(message.occurred_at)) + '</div>' +
+            escapeHtml(bodyText) + attachmentHtml + '</div></div>';
+        }
+        if (messageType === 'read') {
+          if (!text && !attachmentHtml) return '';
+          return '<div class="system-row"><span class="system-pill">' + escapeHtml(text || '[已读]') + attachmentHtml + '</span></div>';
+        }
+        if (messageType === 'sender' || messageType === 'internal') {
+          if (!text && !attachmentHtml) return '';
+          const prefix = messageType === 'internal' ? '[千牛提示] ' : '';
+          return '<div class="system-row"><span class="system-pill">' + escapeHtml(prefix + text) + attachmentHtml + '</span></div>';
+        }
+        const outgoing = actorType === 'agent';
+        const isPlatform = actorType === 'platform';
+        const fallback = messageTypeLabel(messageType);
+        const bodyText = text || (hasImageAttachment ? '' : fallback);
+        if (!bodyText && !attachmentHtml) return '';
+        const rowClass = outgoing ? 'agent' : (isPlatform ? 'platform' : 'customer');
+        const avatarStyleValue = outgoing
+          ? avatarStyle('客服')
+          : (isPlatform ? 'background:linear-gradient(135deg,#f59e0b,#d97706)' : avatarStyle(message.actor_id || state.selectedCustomerId || '客'));
+        const avatarLabel = outgoing ? '客' : (isPlatform ? '淘' : avatarText(message.actor_id || state.customer?.display_name || '客'));
+        const senderLabel = outgoing ? '客服' : (isPlatform ? '淘宝小二' : '客户');
+        return '<div class="message-row ' + rowClass + '">' +
+          '<span class="message-avatar" style="' + avatarStyleValue + '">' + escapeHtml(avatarLabel) + '</span>' +
+          '<div class="message-body">' +
+            '<span class="message-sender">' + senderLabel + '</span>' +
+            '<div class="message-bubble">' + escapeHtml(bodyText) + attachmentHtml + '</div>' +
+            '<span class="message-time">' + escapeHtml(formatMessageTime(message.occurred_at)) + '</span>' +
+          '</div>' +
+        '</div>';
+      }
+
+      function renderMessages(options = {}) {
+        const keepScroll = options.keepScroll !== false;
+        const wasNearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 90;
+        const previousScroll = messagesEl.scrollTop;
+        if (!state.selectedCustomerId) {
+          messagesEl.innerHTML = '<div class="empty-state"><strong>选择左侧客户查看会话</strong><span>消息来自千牛当前已加载到内存的内容，历史未加载消息无法保证完整采集</span></div>';
+          return;
+        }
+        const visibleMessages = state.messages.filter(isVisibleMessage);
+        if (!visibleMessages.length) {
+          const isNotice = state.customer && state.customer.kind === 'notice';
+          messagesEl.innerHTML = '<div class="empty-state"><strong>暂无' + (isNotice ? '记录' : '消息') + '</strong><span>' +
+            (isNotice ? '当前没有可显示的通知或备注内容' : '该客户当前没有可显示的会话消息') + '</span></div>';
+          return;
+        }
+        const parts = [];
+        let lastDay = '';
+        for (const message of visibleMessages) {
+          const day = formatDay(message.occurred_at);
+          if (day && day !== lastDay) {
+            lastDay = day;
+            parts.push('<div class="date-separator">' + escapeHtml(day) + '</div>');
+          }
+          parts.push(renderMessage(message));
+        }
+        messagesEl.innerHTML = parts.join('');
+        if (!keepScroll || wasNearBottom) {
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+        } else {
+          messagesEl.scrollTop = previousScroll;
+        }
+      }
+
+      async function loadCustomers(options = {}) {
+        const query = state.search.trim();
+        const path = '/v1/customers?limit=500' + (query ? '&q=' + encodeURIComponent(query) : '');
+        const payload = await apiFetch(path);
+        const allCustomers = Array.isArray(payload.items) ? payload.items : [];
+        applyCustomerList(allCustomers);
+        if (state.selectedCustomerId && !state.customers.some((item) => item.customer_id === state.selectedCustomerId)) {
+          if (!query) {
+            state.selectedCustomerId = null;
+            state.selectedSessionId = null;
+            state.customer = null;
+            state.sessions = [];
+            state.messages = [];
+            renderChatHeader();
+            renderMessages();
+          }
+        }
+        if (!state.selectedCustomerId && state.customers.length && !query) {
+          state.selectedCustomerId = state.customers[0].customer_id;
+          state.selectedSessionId = null;
+        }
+        renderCustomerList();
+        if (options.selectFirst || !state.customer) {
+          if (state.selectedCustomerId) await loadConversation(options.silent === true);
+        }
+      }
+
+      async function loadConversation(silent) {
+        const customerId = state.selectedCustomerId;
+        if (!customerId) return;
+        const params = new URLSearchParams();
+        params.set('customer_id', customerId);
+        if (state.selectedSessionId) params.set('session_id', state.selectedSessionId);
+        params.set('limit', '500');
+        const payload = await apiFetch('/v1/messages?' + params.toString());
+        if (state.selectedCustomerId !== customerId) return;
+        state.customer = payload.customer || null;
+        state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+        state.messages = Array.isArray(payload.items) ? payload.items : [];
+        if (state.selectedSessionId && !state.sessions.some((session) => session.session_id === state.selectedSessionId)) {
+          state.selectedSessionId = null;
+        }
+        renderChatHeader();
+        renderMessages({ keepScroll: silent !== false });
+      }
+
+      async function refreshAll(options = {}) {
+        if (!state.authenticated || state.loading) return;
+        state.loading = true;
+        state.refreshing = true;
+        updateSyncNote();
+        const refreshButton = $('refresh-btn');
+        refreshButton.disabled = true;
+        try {
+          await loadCustomers({ selectFirst: !state.selectedCustomerId, silent: true });
+          if (state.selectedCustomerId) {
+            await loadConversation(true);
+          }
+          state.lastUpdated = new Date().toISOString();
+        } catch (error) {
+          if (error && error.auth) {
+            handleAuthError();
+            return;
+          }
+          toast(error instanceof Error ? error.message : '加载失败');
+        } finally {
+          state.loading = false;
+          state.refreshing = false;
+          refreshButton.disabled = false;
+          updateSyncNote();
+        }
+      }
+
+      searchEl.addEventListener('input', () => {
+        state.search = searchEl.value;
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(async () => {
+          try {
+            const payload = await apiFetch('/v1/customers?limit=500' + (state.search.trim() ? '&q=' + encodeURIComponent(state.search.trim()) : ''));
+            applyCustomerList(Array.isArray(payload.items) ? payload.items : []);
+            renderCustomerList();
+          } catch (error) {
+            if (error && error.auth) handleAuthError();
+          }
+        }, 220);
+      });
+
+      $('refresh-btn').addEventListener('click', () => {
+        if (!state.authenticated) { showGate(); return; }
+        refreshAll({ manual: true });
+      });
+      $('logout-btn').addEventListener('click', async () => {
+        try {
+          await apiFetch('/v1/auth/logout', { method: 'POST' });
+        } catch (error) {
+          // The local view is cleared even if the server session already expired.
+        }
+        state.authenticated = false;
+        state.username = '';
+        state.customers = [];
+        state.customer = null;
+        state.sessions = [];
+        state.messages = [];
+        state.selectedCustomerId = null;
+        state.selectedSessionId = null;
+        state.lastUpdated = null;
+        $('change-password-modal').classList.add('hidden');
+        updateUserBadge();
+        renderCustomerList();
+        renderChatHeader();
+        renderMessages();
+        updateSyncNote();
+        showGate();
+      });
+      $('gate-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const username = $('username-input').value.trim();
+        const password = $('password-input').value.trim();
+        if (!username || !password) {
+          gateErrorEl.textContent = '请输入管理员账号和密码。';
+          return;
+        }
+        gateErrorEl.textContent = '';
+        try {
+          const response = await fetch('/v1/auth/login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password }),
+          });
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            gateErrorEl.textContent = response.status === 401
+              ? '账号或密码错误，请重新输入。'
+              : (payload.error || '登录失败');
+            return;
+          }
+          state.authenticated = true;
+          state.username = payload.username || username;
+          updateUserBadge();
+          hideGate();
+          await refreshAll({ manual: true });
+        } catch (error) {
+          gateErrorEl.textContent = error instanceof Error ? error.message : '连接失败';
+        }
+      });
+
+      $('change-password-btn').addEventListener('click', () => {
+        $('change-password-error').textContent = '';
+        $('current-password').value = '';
+        $('new-password').value = '';
+        $('confirm-password').value = '';
+        $('change-password-modal').classList.remove('hidden');
+        $('current-password').focus();
+      });
+      $('cancel-change-password').addEventListener('click', () => {
+        $('change-password-modal').classList.add('hidden');
+      });
+      $('change-password-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const currentPassword = $('current-password').value;
+        const newPassword = $('new-password').value;
+        const confirmPassword = $('confirm-password').value;
+        const errorEl = $('change-password-error');
+        errorEl.textContent = '';
+        if (newPassword.length < 6) {
+          errorEl.textContent = '新密码至少需要 6 位。';
+          return;
+        }
+        if (newPassword !== confirmPassword) {
+          errorEl.textContent = '两次输入的新密码不一致。';
+          return;
+        }
+        if (newPassword === currentPassword) {
+          errorEl.textContent = '新密码不能与当前密码相同。';
+          return;
+        }
+        try {
+          const response = await fetch('/v1/auth/change-password', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+          });
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            if (response.status === 401 && payload.error === 'current password is invalid') {
+              errorEl.textContent = '当前密码不正确。';
+            } else if (response.status === 401) {
+              $('change-password-modal').classList.add('hidden');
+              handleAuthError();
+            } else {
+              errorEl.textContent = payload.error || '修改密码失败';
+            }
+            return;
+          }
+          $('change-password-modal').classList.add('hidden');
+          toast('密码修改成功');
+        } catch (error) {
+          errorEl.textContent = error instanceof Error ? error.message : '修改密码失败';
+        }
+      });
+
+      kindTabsEl.querySelectorAll('[data-kind]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const kind = button.dataset.kind || 'chat';
+          if (kind === state.activeKind) return;
+          state.activeKind = kind;
+          state.selectedCustomerId = null;
+          state.selectedSessionId = null;
+          state.customer = null;
+          state.sessions = [];
+          state.messages = [];
+          renderKindTabs();
+          renderChatHeader();
+          renderMessages();
+          loadCustomers({ selectFirst: true, silent: true }).catch((error) => {
+            if (error && error.auth) handleAuthError();
+            else toast(error instanceof Error ? error.message : '加载失败');
+          });
+        });
+      });
+
+      async function checkAuthAndStart() {
+        try {
+          const status = await apiFetch('/v1/auth/status');
+          state.authenticated = Boolean(status.authenticated);
+          state.username = status.username || '';
+          updateUserBadge();
+          if (state.authenticated) {
+            hideGate();
+            await refreshAll({ manual: true });
+            return;
+          }
+          showGate();
+        } catch (error) {
+          showGate(error instanceof Error ? error.message : '无法连接服务端');
+        }
+      }
+
+      checkAuthAndStart();
+      setInterval(() => {
+        if (state.authenticated && !state.loading && document.visibilityState === 'visible') refreshAll();
+      }, 5000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && state.authenticated && !state.loading) refreshAll();
+      });
+    })();
+  </script>
+</body>
+</html>

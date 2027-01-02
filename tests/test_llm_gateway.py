@@ -1,9 +1,12 @@
+import asyncio
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from cs_agent.llm.gateway import LLMGateway
 from cs_agent.main import app
+from cs_agent.storage.sqlite import SQLiteStore
 
 
 def _endpoint(endpoint_id: str, *, priority: int, status: int, name: str | None = None) -> dict:
@@ -66,6 +69,30 @@ def test_gateway_routes_by_priority_and_falls_back_to_next_endpoint(monkeypatch)
     assert states["good"]["state"] == "closed"
     audit = list(reversed(store.list_llm_calls(limit=10)))
     assert [item["endpoint_id"] for item in audit[:3]] == ["bad", "good", "good"]
+
+
+def test_gateway_reuses_one_http_client_within_event_loop(tmp_path, monkeypatch):
+    created: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    class MockClient(httpx.AsyncClient):
+        def __init__(self, **kwargs: object) -> None:
+            created.append(1)
+            super().__init__(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr("cs_agent.llm.gateway.httpx.AsyncClient", MockClient)
+    store = SQLiteStore(tmp_path / "shared-client.sqlite3")
+    store.save_llm_endpoint(_endpoint("shared", priority=1, status=200))
+    gateway = LLMGateway(store)
+
+    async def scenario() -> None:
+        assert await gateway.complete(system="s", user="one") == "ok"
+        assert await gateway.complete(system="s", user="two") == "ok"
+
+    asyncio.run(scenario())
+    assert len(created) == 1
 
 
 def test_llm_endpoint_crud_and_health_api():

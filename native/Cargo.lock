@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "csagent-agent"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "csagent-proto",
  "rusqlite",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "csagent-collector"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "csagent-proto",
  "memchr",
@@ -137,12 +137,28 @@ dependencies = [
 
 [[package]]
 name = "csagent-proto"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "base64",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "csagent-server"
+version = "0.1.5"
+dependencies = [
+ "base64",
+ "csagent-proto",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tungstenite",
+ "ureq",
  "uuid",
 ]
 

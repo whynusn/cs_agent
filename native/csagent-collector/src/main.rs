@@ -23,7 +23,9 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let config = config::CollectorConfig::load(&arguments);
     let mut application = CollectorApp::new(config);
+    logging::install_panic_hook();
     if !application.try_acquire_single_instance() {
+        logging::warn("single_instance.busy", &[]);
         std::process::exit(1);
     }
     application.load_persisted_events();

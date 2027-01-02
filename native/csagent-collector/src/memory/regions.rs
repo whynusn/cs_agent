@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use csagent_proto::PlatformEvent;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -15,7 +15,9 @@ use windows::Win32::System::Memory::{
     PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+};
 
 use crate::config::CollectorConfig;
 use crate::normalize::dedup::SeenCache;
@@ -23,7 +25,8 @@ use crate::normalize::dedup::SeenCache;
 use super::patterns::scan_buffer;
 
 const MIB: usize = 1024 * 1024;
-const MAX_REGION_BYTES: usize = 1024 * MIB;
+const MAX_RENDERER_REGION_BYTES: usize = 1024 * MIB;
+const MAX_MEMORY_REGION_BYTES: usize = 8 * MIB;
 /// Real Qianniu chat records live in sub-megabyte private heap regions
 /// (measured 184-296 KB on the VM); a 1 MB floor silently skips them.
 const MIN_REGION_BYTES: usize = 64 * 1024;
@@ -147,8 +150,40 @@ pub(super) fn process_working_set(handle: &HANDLE) -> u64 {
     }
 }
 
+pub(super) fn process_cpu_time(handle: &HANDLE) -> u64 {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        if GetProcessTimes(*handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+            let kernel_ticks =
+                ((kernel.dwHighDateTime as u64) << 32) | u64::from(kernel.dwLowDateTime);
+            let user_ticks = ((user.dwHighDateTime as u64) << 32) | u64::from(user.dwLowDateTime);
+            kernel_ticks.saturating_add(user_ticks)
+        } else {
+            0
+        }
+    }
+}
+
 pub(super) fn regions(handle: &HANDLE) -> Vec<(usize, usize)> {
-    let mut result = Vec::new();
+    regions_with_max(handle, MAX_RENDERER_REGION_BYTES)
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RegionEnumeration {
+    pub(super) regions: Vec<(usize, usize)>,
+    pub(super) skipped_regions: usize,
+    pub(super) skipped_bytes: u64,
+}
+
+pub(super) fn regions_with_max(handle: &HANDLE, max_region_bytes: usize) -> Vec<(usize, usize)> {
+    regions_with_stats(handle, max_region_bytes).regions
+}
+
+pub(super) fn regions_with_stats(handle: &HANDLE, max_region_bytes: usize) -> RegionEnumeration {
+    let mut result = RegionEnumeration::default();
     let mut address = 0x10000usize;
     unsafe {
         while address < 0x0000_7fff_ffff_ffff {
@@ -167,8 +202,13 @@ pub(super) fn regions(handle: &HANDLE) -> Vec<(usize, usize)> {
             if size == 0 {
                 break;
             }
-            if is_readable_private(&info) && size >= MIN_REGION_BYTES && size <= MAX_REGION_BYTES {
-                result.push((base, size));
+            if is_readable_private(&info) && size >= MIN_REGION_BYTES {
+                if size <= max_region_bytes {
+                    result.regions.push((base, size));
+                } else {
+                    result.skipped_regions += 1;
+                    result.skipped_bytes = result.skipped_bytes.saturating_add(size as u64);
+                }
             }
             address = base.saturating_add(size);
             if address <= 0x10000 {
@@ -201,7 +241,6 @@ pub(super) fn read_and_scan(
     handle: &HANDLE,
     base: usize,
     size: usize,
-    full_scan: bool,
     events: &mut Vec<PlatformEvent>,
     scanned_bytes: &mut u64,
 ) -> bool {
@@ -230,10 +269,26 @@ pub(super) fn read_and_scan(
         *scanned_bytes += valid as u64;
         let chunk_key = base + offset;
         let hash = page_hash(&buffer[..valid]);
-        if full_scan || page_hashes.get(&chunk_key) != Some(&hash) {
+        if page_hashes.get(&chunk_key) != Some(&hash) {
             page_hashes.insert(chunk_key, hash);
-            scan_buffer(config, seen, &buffer[..valid], chunk_key as u64, events);
-            scanned = true;
+            if might_contain_scan_data(&buffer[..valid], &config.signature_text) {
+                let before_events = events.len();
+                let scan_started = std::time::Instant::now();
+                scan_buffer(config, seen, &buffer[..valid], chunk_key as u64, events);
+                let elapsed_ms = scan_started.elapsed().as_millis() as u64;
+                if elapsed_ms >= 1_000 {
+                    crate::logging::warn(
+                        "memory.slow_chunk_scan",
+                        &[
+                            ("address", &format!("{chunk_key:016x}")),
+                            ("bytes", &valid.to_string()),
+                            ("elapsed_ms", &elapsed_ms.to_string()),
+                            ("new_events", &(events.len() - before_events).to_string()),
+                        ],
+                    );
+                }
+                scanned = true;
+            }
         }
         let advance = valid.saturating_sub(overlap);
         offset += advance;
@@ -242,6 +297,29 @@ pub(super) fn read_and_scan(
         }
     }
     scanned
+}
+
+fn might_contain_scan_data(buffer: &[u8], signature: &str) -> bool {
+    let signature = signature.trim();
+    if !signature.is_empty() && memchr::memmem::find(buffer, signature.as_bytes()).is_some() {
+        return true;
+    }
+    const MARKERS: [&[u8]; 10] = [
+        b".PNM",
+        b".\0P\0N\0M\0",
+        b"@cntaobao",
+        br#""mid""#,
+        br#""orderId""#,
+        b"tradeSimpleList",
+        b"longNick",
+        b"qn_login_records",
+        b"sender_nick",
+        b"receiver_nick",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| memchr::memmem::find(buffer, marker).is_some())
+        || memchr::memmem::find(buffer, &super::patterns::MESSAGE_PACK_SIGNATURE).is_some()
 }
 
 pub(super) fn region_hits(events: &[PlatformEvent], region_base: u64) -> Option<RegionHits> {
@@ -282,19 +360,35 @@ pub(super) fn hot_window(
     hits: &RegionHits,
     config: &CollectorConfig,
 ) -> Option<(usize, usize)> {
+    const PAGE: usize = 64 * 1024;
+    const PADDING: usize = 256 * 1024;
+    let max_window = config.max_hot_window_bytes.max(PAGE);
     if hits.hits == 0 {
-        return Some((base, size.min(config.max_hot_window_bytes)));
+        let length = size.min(max_window);
+        return (length > 0).then_some((base, length));
     }
     let relative_minimum = hits.minimum_address.saturating_sub(base as u64) as usize;
-    let relative_maximum = hits.maximum_address.saturating_sub(base as u64) as usize;
-    let mut start = (relative_minimum / MIB).saturating_sub(1) * MIB;
-    let mut end = ((relative_maximum / MIB) + 2).saturating_mul(MIB).min(size);
-    if end <= start {
-        start = 0;
-        end = size.min(config.max_hot_window_bytes);
+    let relative_maximum = hits
+        .maximum_address
+        .saturating_sub(base as u64)
+        .min(size.saturating_sub(1) as u64) as usize;
+    let mut start = relative_minimum.saturating_sub(PADDING);
+    let mut end = relative_maximum.saturating_add(PADDING).min(size);
+    if end.saturating_sub(start) > max_window {
+        let center = relative_minimum + (relative_maximum - relative_minimum) / 2;
+        start = center.saturating_sub(max_window / 2);
+        end = start.saturating_add(max_window).min(size);
+        start = end.saturating_sub(max_window);
     }
-    if end.saturating_sub(start) > config.max_hot_window_bytes {
-        end = start + config.max_hot_window_bytes;
+    start = (start / PAGE) * PAGE;
+    end = end.div_ceil(PAGE) * PAGE;
+    end = end.min(size);
+    if end.saturating_sub(start) > max_window {
+        end = (start + max_window).min(size);
+    }
+    if end <= start {
+        start = relative_minimum.saturating_sub(PADDING);
+        end = (start + max_window).min(size);
     }
     if end <= start {
         return None;
@@ -302,7 +396,7 @@ pub(super) fn hot_window(
     Some((base + start, end - start))
 }
 
-fn page_hash(bytes: &[u8]) -> u64 {
+pub(super) fn page_hash(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
         hash ^= u64::from(*byte);

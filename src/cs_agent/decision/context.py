@@ -451,6 +451,17 @@ def fit_prompt_context(context: dict[str, Any], max_chars: int) -> dict[str, Any
     return context
 
 
+def _needs_history_context(message: str) -> bool:
+    """Include recent customer turns for short or referential follow-ups."""
+
+    text = (message or "").strip()
+    if not text or detect_topic(text) is None:
+        return True
+    if len(text) <= 12:
+        return True
+    return any(cue in text for cue in ("那", "这个", "那个", "它", "上次", "还是", "呢"))
+
+
 def retrieval_query(
     message: str,
     history: list[DecisionHistoryItem] | None,
@@ -471,7 +482,7 @@ def retrieval_query(
             continue
         if actor_type == "customer" and text:
             customer_texts.append(text)
-    if detect_topic(message) is None:
+    if _needs_history_context(message):
         for text in customer_texts[-3:]:
             if text not in parts:
                 parts.append(text)

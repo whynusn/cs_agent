@@ -50,15 +50,34 @@ fn connect_loop(context: RelayContext) {
     }
 }
 
+fn build_ws_request(
+    base_url: &str,
+    token: &str,
+    cursor: u64,
+) -> Result<tungstenite::http::Request<()>, String> {
+    use tungstenite::client::IntoClientRequest;
+
+    let url = format!("{base_url}/v1/overlay/ws?last_cursor={cursor}");
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|error| error.to_string())?;
+    if !token.is_empty() {
+        let value =
+            tungstenite::http::HeaderValue::from_str(token).map_err(|error| error.to_string())?;
+        request.headers_mut().insert("x-overlay-token", value);
+    }
+    Ok(request)
+}
+
 fn connect_and_serve(context: &RelayContext) -> Result<Duration, String> {
-    let url = format!(
-        "{}/v1/overlay/ws?token={}&last_cursor={}",
-        context.ws_base_url,
-        super::percent_encode(&context.overlay_token),
-        context.store.last_push_cursor()
-    );
+    let request = build_ws_request(
+        &context.ws_base_url,
+        &context.overlay_token,
+        context.store.last_push_cursor(),
+    )?;
     let (mut websocket, _response) =
-        tungstenite::connect(&url).map_err(|error| error.to_string())?;
+        tungstenite::connect(request).map_err(|error| error.to_string())?;
     if let MaybeTlsStream::Plain(tcp) = websocket.get_ref() {
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(READ_POLL_MS)));
     }
@@ -240,7 +259,34 @@ fn handle_text(context: &RelayContext, websocket: &mut WsStream, text: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::focus_change_state;
+    use super::{build_ws_request, focus_change_state};
+
+    #[test]
+    fn ws_request_uses_header_token_instead_of_query_string() {
+        let request =
+            build_ws_request("ws://127.0.0.1:8000", "secret token", 42).expect("ws request builds");
+        assert_eq!(
+            request.uri().to_string(),
+            "ws://127.0.0.1:8000/v1/overlay/ws?last_cursor=42"
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("x-overlay-token")
+                .and_then(|value| value.to_str().ok()),
+            Some("secret token")
+        );
+    }
+
+    #[test]
+    fn ws_request_omits_header_when_token_is_empty() {
+        let request = build_ws_request("ws://127.0.0.1:8000", "", 0).expect("ws request builds");
+        assert!(request.headers().get("x-overlay-token").is_none());
+        assert_eq!(
+            request.uri().to_string(),
+            "ws://127.0.0.1:8000/v1/overlay/ws?last_cursor=0"
+        );
+    }
 
     #[test]
     fn focus_change_state_maps_all_transitions() {

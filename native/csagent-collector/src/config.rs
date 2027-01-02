@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use csagent_proto::PlatformEvent;
+
 /// Tunable collector settings; low-memory profiles use smaller buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectorConfig {
@@ -20,14 +22,22 @@ pub struct CollectorConfig {
     pub shop_id: String,
     pub operator_account: String,
     pub operator_user_id: String,
+    pub operator_aliases: Vec<String>,
+    /// Seller ids observed in Qianniu conversation ids; multi-account clients can
+    /// expose several seller ids in the same process.
+    pub operator_seller_ids: Vec<String>,
     /// Seller id embedded in Qianniu conversation ids (`<buyer>.1-<seller>.1#...`).
     pub seller_id: String,
+    /// Per-account or per-seller shop mappings from `[shops]` / `CS_AGENT_SHOP_MAP`.
+    pub shop_mappings: Vec<(String, String)>,
 
     pub memory_enabled: bool,
     pub process_names: Vec<String>,
     pub renderer_enabled: bool,
     pub renderer_process_names: Vec<String>,
     pub renderer_scan_interval_ms: u64,
+    pub renderer_max_processes: usize,
+    pub memory_max_processes: usize,
     pub signature_text: String,
     pub json_parser_enabled: bool,
     pub fast_interval_ms: u64,
@@ -53,6 +63,8 @@ pub struct CollectorConfig {
     pub http_timeout_ms: u64,
     pub heartbeat_interval_ms: u64,
     pub retry_delay_ms: u64,
+    pub post_batch_max_events: usize,
+    pub post_batch_max_wait_ms: u64,
     pub max_pending_events: usize,
     pub max_outbox_files: usize,
     pub max_outbox_bytes: u64,
@@ -79,7 +91,10 @@ impl CollectorConfig {
             shop_id: "unknown-shop".to_string(),
             operator_account: user_name(),
             operator_user_id: String::new(),
+            operator_aliases: Vec::new(),
+            operator_seller_ids: Vec::new(),
             seller_id: String::new(),
+            shop_mappings: Vec::new(),
 
             memory_enabled: true,
             process_names: vec![
@@ -91,15 +106,17 @@ impl CollectorConfig {
             renderer_enabled: true,
             renderer_process_names: vec!["AliRender".to_string()],
             renderer_scan_interval_ms: 15_000,
+            renderer_max_processes: 1,
+            memory_max_processes: 6,
             signature_text: "QNLKMSG".to_string(),
             json_parser_enabled: true,
             fast_interval_ms: 250,
-            slow_interval_ms: 5_000,
-            full_scan_interval_ms: 15_000,
+            slow_interval_ms: 2_000,
+            full_scan_interval_ms: 60_000,
             fast_hold_ms: 30_000,
             max_chunk_bytes: 8 * 1024 * 1024,
-            max_hot_window_bytes: 4 * 1024 * 1024,
-            max_events_per_scan: 2_000,
+            max_hot_window_bytes: 512 * 1024,
+            max_events_per_scan: 5_000,
             max_seen_events: 100_000,
             debug_dump_empty: false,
 
@@ -116,6 +133,8 @@ impl CollectorConfig {
             http_timeout_ms: 8_000,
             heartbeat_interval_ms: 30_000,
             retry_delay_ms: 2_000,
+            post_batch_max_events: 50,
+            post_batch_max_wait_ms: 25,
             max_pending_events: 5_000,
             max_outbox_files: 20_000,
             max_outbox_bytes: 256 * 1024 * 1024,
@@ -128,6 +147,7 @@ impl CollectorConfig {
         let env_operator = env_string("CS_AGENT_OPERATOR_ACCOUNT", "");
         let env_operator_user_id = env_string("CS_AGENT_OPERATOR_USER_ID", "");
         let env_seller_id = env_string("CS_AGENT_SELLER_ID", "");
+        let env_shop_map = env_string("CS_AGENT_SHOP_MAP", "");
         let env_instance = env_string("CS_AGENT_PRODUCER_INSTANCE", "");
 
         config.server_url = get_string(&map, "server.url", &config.server_url)
@@ -153,6 +173,7 @@ impl CollectorConfig {
             (!env_seller_id.is_empty()).then_some(env_seller_id.clone()),
             Some(config.seller_id.clone()),
         ]);
+        config.shop_mappings = parse_shop_mappings(&map, &env_shop_map);
         config.producer_instance = first_non_empty_option([
             map_value(&map, "collector.instance"),
             (!env_instance.is_empty()).then_some(env_instance.clone()),
@@ -174,6 +195,14 @@ impl CollectorConfig {
             config.renderer_scan_interval_ms,
         )
         .max(250);
+        config.renderer_max_processes = get_number(
+            &map,
+            "memory.renderer_max_processes",
+            config.renderer_max_processes,
+        )
+        .clamp(1, 2);
+        config.memory_max_processes =
+            get_number(&map, "memory.max_processes", config.memory_max_processes).clamp(1, 64);
         config.signature_text = get_string(&map, "memory.signature_text", &config.signature_text);
         config.json_parser_enabled = get_bool(
             &map,
@@ -239,6 +268,28 @@ impl CollectorConfig {
         .max(5_000);
         config.retry_delay_ms =
             get_number(&map, "server.retry_delay_ms", config.retry_delay_ms).max(250);
+        config.post_batch_max_events = get_number(
+            &map,
+            "server.batch_max_events",
+            config.post_batch_max_events as u64,
+        )
+        .clamp(1, 500) as usize;
+        config.post_batch_max_events = env_number(
+            "CS_AGENT_POST_BATCH_MAX_EVENTS",
+            config.post_batch_max_events as u64,
+        )
+        .clamp(1, 500) as usize;
+        config.post_batch_max_wait_ms = get_number(
+            &map,
+            "server.batch_max_wait_ms",
+            config.post_batch_max_wait_ms,
+        )
+        .min(1_000);
+        config.post_batch_max_wait_ms = env_number(
+            "CS_AGENT_POST_BATCH_MAX_WAIT_MS",
+            config.post_batch_max_wait_ms,
+        )
+        .min(1_000);
         config.max_pending_events =
             get_number(&map, "outbox.max_pending_events", config.max_pending_events).max(1);
         config.max_outbox_files =
@@ -282,6 +333,160 @@ impl CollectorConfig {
             let name = name.trim().to_ascii_lowercase();
             image == name || image == format!("{name}.exe")
         })
+    }
+
+    /// Fallback shop configured in `[collector] shop_id`, ignoring the
+    /// placeholder value used when the server token decides the shop.
+    pub fn configured_shop_id(&self) -> Option<&str> {
+        let shop = self.shop_id.trim();
+        if shop.is_empty() || shop.eq_ignore_ascii_case("unknown-shop") {
+            None
+        } else {
+            Some(shop)
+        }
+    }
+
+    /// Learn a numeric seller id observed in a Qianniu conversation id.
+    /// Multi-account clients can expose multiple seller ids in one process.
+    pub fn learn_operator_seller_id(&mut self, raw: &str) -> bool {
+        let seller = raw.trim();
+        if seller.len() < 6
+            || seller.len() > 32
+            || !seller.chars().all(|character| character.is_ascii_digit())
+        {
+            return false;
+        }
+        if self.seller_id.trim().is_empty() {
+            self.seller_id = seller.to_string();
+        }
+        if seller == self.seller_id.trim()
+            || self.operator_seller_ids.iter().any(|known| known == seller)
+        {
+            return true;
+        }
+        if self.operator_seller_ids.len() >= 64 {
+            self.operator_seller_ids.remove(0);
+        }
+        self.operator_seller_ids.push(seller.to_string());
+        true
+    }
+
+    /// Whether a value is a seller id observed in conversation ids.
+    pub fn is_known_seller_id(&self, candidate: &str) -> bool {
+        let candidate = candidate.trim();
+        !candidate.is_empty()
+            && (candidate == self.seller_id.trim()
+                || self
+                    .operator_seller_ids
+                    .iter()
+                    .any(|known| known == candidate))
+    }
+
+    /// Resolve a shop from an operator account or seller id mapping.
+    pub fn resolve_shop_for_identity(&self, account: &str, seller_id: &str) -> Option<String> {
+        let account = account.trim();
+        let seller_id = seller_id.trim();
+        for (key, shop) in &self.shop_mappings {
+            let key = key.trim();
+            if let Some(expected_seller) = key.strip_prefix("seller:") {
+                if !seller_id.is_empty() && expected_seller.trim() == seller_id {
+                    return Some(shop.clone());
+                }
+            } else if let Some(expected_account) = key.strip_prefix("account:") {
+                if !account.is_empty() && expected_account.trim().eq_ignore_ascii_case(account) {
+                    return Some(shop.clone());
+                }
+            } else if !key.contains(':') && !account.is_empty() && key.eq_ignore_ascii_case(account)
+            {
+                return Some(shop.clone());
+            }
+        }
+        None
+    }
+
+    /// Resolve the shop for one event using its account and conversation id.
+    pub fn resolve_shop_for_event(&self, event: &PlatformEvent) -> Option<String> {
+        let account = event
+            .payload
+            .account_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&self.operator_account);
+        let seller_id = event
+            .payload
+            .conversation_id
+            .as_deref()
+            .and_then(seller_id_from_conversation_id)
+            .unwrap_or_else(|| self.seller_id.clone());
+        self.resolve_shop_for_identity(account, &seller_id)
+    }
+
+    /// Resolve the shop for an account/conversation pair.
+    pub fn resolve_shop_for_conversation(
+        &self,
+        account: &str,
+        conversation_id: Option<&str>,
+    ) -> Option<String> {
+        let seller_id = conversation_id
+            .and_then(seller_id_from_conversation_id)
+            .unwrap_or_else(|| self.seller_id.clone());
+        self.resolve_shop_for_identity(account, &seller_id)
+    }
+}
+
+fn parse_shop_mappings(map: &HashMap<String, String>, env_map: &str) -> Vec<(String, String)> {
+    let mut mappings: Vec<(String, String)> = Vec::new();
+    let mut push = |raw_key: &str, raw_shop: &str| {
+        let shop = raw_shop.trim();
+        if shop.is_empty() {
+            return;
+        }
+        let raw_key = raw_key.trim().to_ascii_lowercase();
+        if raw_key.is_empty() {
+            return;
+        }
+        let key = if let Some(account) = raw_key.strip_prefix("account:") {
+            format!("account:{}", account.trim())
+        } else if let Some(seller) = raw_key.strip_prefix("seller:") {
+            format!("seller:{}", seller.trim())
+        } else {
+            raw_key
+        };
+        if let Some(existing) = mappings.iter_mut().find(|(item, _)| item == &key) {
+            existing.1 = shop.to_string();
+        } else {
+            mappings.push((key, shop.to_string()));
+        }
+    };
+    for (key, shop) in map {
+        if let Some(raw_key) = key.strip_prefix("shops.") {
+            push(raw_key, shop);
+        }
+    }
+    for entry in env_map.split([',', ';', '\n']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((key, shop)) = entry.split_once('=') {
+            push(key, shop);
+        }
+    }
+    mappings
+}
+
+/// Extract the numeric seller id from a Qianniu conversation id such as
+/// `<buyer>.1-<seller>.1#11001@cntaobao`.
+pub fn seller_id_from_conversation_id(conversation_id: &str) -> Option<String> {
+    let marker = ".1-";
+    let start = conversation_id.find(marker)? + marker.len();
+    let rest = &conversation_id[start..];
+    let end = rest.find(".1#")?;
+    let candidate = &rest[..end];
+    if candidate.len() >= 6 && candidate.chars().all(|ch| ch.is_ascii_digit()) {
+        Some(candidate.to_string())
+    } else {
+        None
     }
 }
 
@@ -467,6 +672,20 @@ mod tests {
     }
 
     #[test]
+    fn batch_settings_have_bounded_defaults_and_ini_overrides() {
+        let defaults = CollectorConfig::from_env();
+        assert_eq!(defaults.post_batch_max_events, 50);
+        assert_eq!(defaults.post_batch_max_wait_ms, 25);
+
+        let path = write_ini("[server]\nbatch_max_events = 12\nbatch_max_wait_ms = 7\n");
+        let args = vec!["-c".to_string(), path.to_string_lossy().into_owned()];
+        let config = CollectorConfig::load(&args);
+        assert_eq!(config.post_batch_max_events, 12);
+        assert_eq!(config.post_batch_max_wait_ms, 7);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn parses_csharp_compatible_ini_sections() {
         let path = write_ini(
             "# comment\n[server]\nurl = http://127.0.0.1:9000/\ntoken = secret\ntimeout_ms = 3000\n\n[collector]\nid = vm-test\nshop_id = shop-123\noperator_account = op-1\n\n[memory]\nfast_interval_ms = 120\nmax_events_per_full_scan = 33\nrenderer_enabled = false\nrenderer_process_names = AliRender,CustomRender\nrenderer_scan_interval_ms = 1500\n\n[uia]\nenabled = false\n\n[udp]\nenabled = true\nport = 9443\n\n[log]\ndirectory = /tmp/csagent-test-logs\n",
@@ -497,6 +716,40 @@ mod tests {
                 .join("outbox")
                 .to_string_lossy()
                 .as_ref()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_shop_mappings_and_optional_shop_id() {
+        let path = write_ini(
+            "[collector]\nshop_id =\noperator_account =\n\n[shops]\naccount:Tb940472610424 = 391610546\nseller:2218407736478 = 391610546\nseller:3333333333333 = 999999\n",
+        );
+        let args = vec!["-c".to_string(), path.to_string_lossy().into_owned()];
+        let config = CollectorConfig::load(&args);
+        assert_eq!(config.configured_shop_id(), None);
+        assert_eq!(
+            config
+                .resolve_shop_for_identity("tb940472610424", "")
+                .as_deref(),
+            Some("391610546")
+        );
+        assert_eq!(
+            config
+                .resolve_shop_for_identity("other-account", "2218407736478")
+                .as_deref(),
+            Some("391610546")
+        );
+        assert_eq!(
+            config
+                .resolve_shop_for_identity("other-account", "3333333333333")
+                .as_deref(),
+            Some("999999")
+        );
+        assert_eq!(
+            seller_id_from_conversation_id("2220000000002.1-2218407736478.1#11001@cntaobao")
+                .as_deref(),
+            Some("2218407736478")
         );
         let _ = std::fs::remove_file(&path);
     }

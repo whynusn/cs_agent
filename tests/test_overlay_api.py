@@ -95,6 +95,30 @@ def test_overlay_recent_cache_and_websocket_sync_reconcile_missing_pushes():
         assert complete["sent_pushes"] == 2
 
 
+def test_overlay_token_accepts_header_with_query_fallback(monkeypatch):
+    monkeypatch.setenv("CS_AGENT_OVERLAY_TOKEN", "overlay-secret")
+    client = TestClient(app)
+
+    denied = client.get("/v1/overlay/pushes")
+    assert denied.status_code == 401
+    header_http = client.get("/v1/overlay/pushes", headers={"X-Overlay-Token": "overlay-secret"})
+    assert header_http.status_code == 200
+    bearer_http = client.get(
+        "/v1/overlay/pushes", headers={"Authorization": "Bearer overlay-secret"}
+    )
+    assert bearer_http.status_code == 200
+    query_http = client.get("/v1/overlay/pushes?token=overlay-secret")
+    assert query_http.status_code == 200
+
+    with client.websocket_connect(
+        f"/v1/overlay/ws?last_cursor={runtime.store.max_push_cursor()}",
+        headers={"X-Overlay-Token": "overlay-secret"},
+    ) as websocket:
+        websocket.send_json({"type": "ping"})
+        pong = websocket.receive_json()
+        assert pong["type"] == "pong"
+
+
 def test_overlay_push_sequence_uses_monotonic_counter_after_cleanup():
     session_id = f"counter-session-{uuid4().hex}"
     session_key = f"v1/qianniu/{session_id}"

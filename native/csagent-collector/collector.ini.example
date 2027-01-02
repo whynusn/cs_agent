@@ -15,9 +15,16 @@ max_bytes = 268435456
 
 [collector]
 id =
-shop_id = unknown-shop
+# Optional fallback shop id. Leave blank when the server collector token
+# is bound to a shop; the server fills the shop from the token.
+shop_id =
 operator_account =
 platform = taobao
+
+[shops]
+# Optional per-account or per-seller shop mapping for multi-shop machines:
+# account:tb940472610424 = 391610546
+# seller:2218407736478 = 391610546
 
 [memory]
 enabled = true
@@ -25,15 +32,20 @@ process_names = Qianniu,qianniu,AliWorkbench,QianniuLikeTarget64
 renderer_enabled = true
 renderer_process_names = AliRender
 renderer_scan_interval_ms = 15000
+# Only renderer processes active since the previous scan are scanned.
+renderer_max_processes = 1
+# Limit memory target processes per cycle (largest working sets first).
+max_processes = 6
 signature_text =
 json_parser_enabled = true
 fast_interval_ms = 250
-slow_interval_ms = 5000
-full_interval_ms = 15000
+slow_interval_ms = 2000
+# Full memory recovery scan interval; between full scans only hot/warm windows are scanned.
+full_interval_ms = 60000
 fast_hold_ms = 30000
 max_chunk_bytes = 8388608
-max_hot_window_bytes = 4194304
-max_events_per_full_scan = 2000
+max_hot_window_bytes = 524288
+max_events_per_full_scan = 5000
 max_seen_events = 100000
 
 [uia]

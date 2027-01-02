@@ -57,7 +57,31 @@ class LLMGateway:
         self._semaphores: dict[str, asyncio.Semaphore] = {}
         self._semaphore_limits: dict[str, int] = {}
         self._in_flight: dict[str, int] = defaultdict(int)
+        self._clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._client_lock = threading.Lock()
         self.last_model_name: str | None = None
+
+    def _http_client(self) -> httpx.AsyncClient:
+        """Return one shared AsyncClient per running event loop."""
+
+        loop = asyncio.get_running_loop()
+        with self._client_lock:
+            client = self._clients.get(loop)
+            if client is None or client.is_closed:
+                client = httpx.AsyncClient()
+                self._clients[loop] = client
+            return client
+
+    async def aclose(self) -> None:
+        """Close the pooled client bound to the current event loop."""
+
+        loop = asyncio.get_running_loop()
+        with self._client_lock:
+            client = self._clients.pop(loop, None)
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     def _semaphore_for(self, endpoint: dict[str, Any]) -> asyncio.Semaphore:
         """Return a per-endpoint semaphore that tracks configured concurrency."""
@@ -306,10 +330,11 @@ class LLMGateway:
             if use_tools:
                 payload["tools"] = use_tools
             timeout_ms = int(endpoint.get("timeout_ms", 8000))
-            async with httpx.AsyncClient(timeout=max(timeout_ms, 1) / 1000) as client:
-                response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                return response.json()
+            response = await self._http_client().post(
+                url, json=payload, headers=headers, timeout=max(timeout_ms, 1) / 1000
+            )
+            response.raise_for_status()
+            return response.json()
 
         try:
             body = await post_with(tools)
@@ -420,10 +445,9 @@ class LLMGateway:
             }
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         timeout_ms = int(endpoint.get("timeout_ms", 8000))
-        async with (
-            httpx.AsyncClient(timeout=max(timeout_ms, 1) / 1000) as client,
-            client.stream("POST", url, json=payload, headers=headers) as response,
-        ):
+        async with self._http_client().stream(
+            "POST", url, json=payload, headers=headers, timeout=max(timeout_ms, 1) / 1000
+        ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     stripped = line.strip()
@@ -478,10 +502,11 @@ class LLMGateway:
             }
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         timeout_ms = int(endpoint.get("timeout_ms", 8000))
-        async with httpx.AsyncClient(timeout=max(timeout_ms, 1) / 1000) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            response.raise_for_status()
-            body = response.json()
+        response = await self._http_client().post(
+            url, json=payload, headers=headers, timeout=max(timeout_ms, 1) / 1000
+        )
+        response.raise_for_status()
+        body = response.json()
         if provider == "ollama":
             content = ((body.get("message") or {}).get("content") or "").strip()
         else:

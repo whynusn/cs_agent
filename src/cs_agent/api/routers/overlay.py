@@ -24,7 +24,7 @@ async def list_overlay_pushes(
 ) -> dict[str, object]:
     """Poll pending overlay pushes; useful as a WebSocket fallback."""
 
-    authorize_overlay(token)
+    authorize_overlay(token, request.headers)
     items = store.list_overlay_pushes(session_key, after_sequence, limit)
     return {
         "items": [item["payload"] for item in items],
@@ -47,7 +47,7 @@ async def recent_overlay_cache(
     correctness is still reconciled by per-session push sequences and revisions.
     """
 
-    authorize_overlay(token)
+    authorize_overlay(token, request.headers)
     items = store.list_recent_session_cache(limit)
     return {
         "items": items,
@@ -60,12 +60,13 @@ async def recent_overlay_cache(
 async def overlay_push_action(
     push_id: str,
     payload: dict[str, object],
+    request: Request,
     token: str | None = Query(default=None),
     store: SQLiteStore = Depends(get_store),
 ) -> dict[str, object]:
     """Record an overlay action over HTTP; the WebSocket path is optional."""
 
-    authorize_overlay(token)
+    authorize_overlay(token, request.headers)
     action = str(payload.get("action") or "").strip()
     if action not in {"copy", "edit", "confirm", "dismiss", "report"}:
         raise HTTPException(status_code=422, detail="action must be copy, edit, confirm, dismiss or report")

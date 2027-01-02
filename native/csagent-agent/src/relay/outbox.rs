@@ -3,26 +3,55 @@
 //! Mirrors the collector outbox: one JSON file per item, written via a
 //! `.tmp` + rename so a crash never leaves a truncated record behind.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[derive(Debug, Default)]
+struct OutboxState {
+    index: VecDeque<PathBuf>,
+}
+
 /// Bounded file-per-item outbox used by the relay uplink.
+///
+/// The on-disk files stay the source of truth for crash safety, while an
+/// in-memory FIFO index keeps `pop_oldest` O(1) instead of rescanning the
+/// directory on every delivery attempt.
 #[derive(Debug)]
 pub struct RelayOutbox {
     directory: PathBuf,
     max_files: usize,
-    lock: Mutex<()>,
+    state: Mutex<OutboxState>,
 }
 
 impl RelayOutbox {
-    /// Create (and scan) the outbox directory.
+    /// Create the outbox and index any persisted items oldest-first.
     pub fn new(directory: impl Into<PathBuf>, max_files: usize) -> Self {
         let directory = directory.into();
         let _ = std::fs::create_dir_all(&directory);
+        let mut indexed: Vec<(PathBuf, std::time::SystemTime)> = std::fs::read_dir(&directory)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension().and_then(|value| value.to_str()) == Some("json")
+                    })
+                    .map(|path| {
+                        let modified = std::fs::metadata(&path)
+                            .and_then(|metadata| metadata.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        (path, modified)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        indexed.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        let index = indexed.into_iter().map(|(path, _)| path).collect();
         Self {
             directory,
             max_files: max_files.max(1),
-            lock: Mutex::new(()),
+            state: Mutex::new(OutboxState { index }),
         }
     }
 
@@ -31,13 +60,16 @@ impl RelayOutbox {
         let Ok(payload) = serde_json::to_vec(value) else {
             return;
         };
-        let _guard = self
-            .lock
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.item_path(&payload);
         if path.exists() {
             return;
+        }
+        if let Some(position) = state.index.iter().position(|item| item == &path) {
+            state.index.remove(position);
         }
         let temp = path.with_file_name(format!(
             "{}.tmp",
@@ -53,29 +85,47 @@ impl RelayOutbox {
             let _ = std::fs::remove_file(&temp);
             return;
         }
-        self.enforce_limits();
+        state.index.push_back(path);
+        self.enforce_limits(&mut state);
     }
 
     /// Return the oldest pending payload together with its file path.
+    ///
+    /// The item remains at the front of the index until `delete` or
+    /// `dead_letter` is called, so a failed delivery retries the same item.
     pub fn pop_oldest(&self) -> Option<(PathBuf, serde_json::Value)> {
-        let (path, bytes) = self.oldest_file()?;
-        let value = serde_json::from_slice(&bytes).ok()?;
-        Some((path, value))
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let path = state.index.front()?.clone();
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    state.index.pop_front();
+                    continue;
+                }
+            };
+            let value = serde_json::from_slice(&bytes).ok()?;
+            return Some((path, value));
+        }
     }
 
     /// Delete a successfully delivered item.
     pub fn delete(&self, path: &Path) {
-        let _guard = self
-            .lock
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = std::fs::remove_file(path);
+        state.index.retain(|item| item != path);
     }
 
     /// Move an undeliverable item (rejected by the server) out of the queue.
     pub fn dead_letter(&self, path: &Path, status: u16) {
-        let _guard = self
-            .lock
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.directory.join("dead-letter");
@@ -92,59 +142,42 @@ impl RelayOutbox {
                 .unwrap_or_default()
         ));
         let _ = std::fs::rename(path, destination);
+        state.index.retain(|item| item != path);
     }
 
     /// Number of pending items.
     pub fn len(&self) -> usize {
-        self.pending_files().len()
-    }
-
-    fn pending_files(&self) -> Vec<(PathBuf, std::time::SystemTime)> {
-        let Ok(entries) = std::fs::read_dir(&self.directory) else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
-            .map(|path| {
-                let modified = std::fs::metadata(&path)
-                    .and_then(|metadata| metadata.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                (path, modified)
-            })
-            .collect()
-    }
-
-    fn oldest_file(&self) -> Option<(PathBuf, Vec<u8>)> {
-        let _guard = self
-            .lock
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut files = self.pending_files();
-        files.sort_by_key(|(_, modified)| *modified);
-        let (path, _) = files.into_iter().next()?;
-        let bytes = std::fs::read(&path).ok()?;
-        Some((path, bytes))
+        state.index.retain(|path| path.exists());
+        state.index.len()
     }
 
-    fn enforce_limits(&self) {
-        let mut files = self.pending_files();
-        if files.len() <= self.max_files {
+    fn enforce_limits(&self, state: &mut OutboxState) {
+        if state.index.len() <= self.max_files {
             return;
         }
         let overflow = self.directory.join("overflow");
         if std::fs::create_dir_all(&overflow).is_err() {
             return;
         }
-        files.sort_by_key(|(_, modified)| *modified);
-        let excess = files.len() - self.max_files;
-        for (path, _) in files.into_iter().take(excess) {
+        while state.index.len() > self.max_files {
+            let Some(path) = state.index.pop_front() else {
+                break;
+            };
+            if !path.exists() {
+                continue;
+            }
             let destination = overflow.join(
                 path.file_name()
                     .unwrap_or_else(|| std::ffi::OsStr::new("item.json")),
             );
-            let _ = std::fs::rename(&path, destination);
+            if std::fs::rename(&path, &destination).is_err() {
+                state.index.push_back(path);
+                break;
+            }
         }
     }
 
@@ -199,6 +232,77 @@ mod tests {
         assert_eq!(outbox.len(), 1);
         let (_, value) = outbox.pop_oldest().expect("second");
         assert_eq!(value["batch_id"], "b2");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pop_oldest_stays_at_front_until_deleted() {
+        let root = temp_dir("retry");
+        let outbox = RelayOutbox::new(&root, 10);
+        outbox.push(&json!({"batch_id": "b1"}));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        outbox.push(&json!({"batch_id": "b2"}));
+
+        let (first_path, first_value) = outbox.pop_oldest().expect("oldest");
+        assert_eq!(first_value["batch_id"], "b1");
+        let (again_path, again_value) = outbox.pop_oldest().expect("still oldest");
+        assert_eq!(again_path, first_path);
+        assert_eq!(again_value["batch_id"], "b1");
+        outbox.delete(&first_path);
+        let (_, second_value) = outbox.pop_oldest().expect("second");
+        assert_eq!(second_value["batch_id"], "b2");
+        assert_eq!(outbox.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dead_letter_and_missing_files_advance_without_rescanning_state() {
+        let root = temp_dir("advance");
+        let outbox = RelayOutbox::new(&root, 10);
+        outbox.push(&json!({"batch_id": "b1"}));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        outbox.push(&json!({"batch_id": "b2"}));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        outbox.push(&json!({"batch_id": "b3"}));
+
+        let (first_path, _) = outbox.pop_oldest().expect("oldest");
+        outbox.dead_letter(&first_path, 400);
+        let (second_path, second) = outbox.pop_oldest().expect("second");
+        assert_eq!(second["batch_id"], "b2");
+        std::fs::remove_file(&second_path).expect("simulate external cleanup");
+        let (_, third) = outbox.pop_oldest().expect("third");
+        assert_eq!(third["batch_id"], "b3");
+        assert_eq!(outbox.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn externally_removed_item_can_be_pushed_again() {
+        let root = temp_dir("repush");
+        let outbox = RelayOutbox::new(&root, 10);
+        outbox.push(&json!({"batch_id": "b1"}));
+        let (path, _) = outbox.pop_oldest().expect("oldest");
+        std::fs::remove_file(&path).expect("remove file");
+        outbox.push(&json!({"batch_id": "b1"}));
+        assert_eq!(outbox.len(), 1);
+        let (_, value) = outbox.pop_oldest().expect("repushed");
+        assert_eq!(value["batch_id"], "b1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reload_indexes_existing_files_oldest_first() {
+        let root = temp_dir("reload");
+        {
+            let outbox = RelayOutbox::new(&root, 10);
+            outbox.push(&json!({"batch_id": "b1"}));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            outbox.push(&json!({"batch_id": "b2"}));
+        }
+        let reopened = RelayOutbox::new(&root, 10);
+        assert_eq!(reopened.len(), 2);
+        let (_, first) = reopened.pop_oldest().expect("first after reopen");
+        assert_eq!(first["batch_id"], "b1");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
+from collections.abc import Mapping
 
 from fastapi import HTTPException, Request
 
@@ -44,11 +45,24 @@ def authenticate_collector(request: Request, provided_collector_id: str | None =
     return collector_id
 
 
-def authorize_overlay(token: str | None) -> None:
-    """Enforce the optional per-install overlay token."""
+def authorize_overlay(token: str | None, headers: Mapping[str, str] | None = None) -> None:
+    """Enforce the optional per-install overlay token.
+
+    Prefer `X-Overlay-Token` or `Authorization: Bearer` headers so tokens stay
+    out of URLs; keep the query parameter for browser WebSocket clients.
+    """
 
     expected = (os.getenv("CS_AGENT_OVERLAY_TOKEN") or "").strip()
-    if expected and not secrets.compare_digest(token or "", expected):
+    if not expected:
+        return
+    supplied = (token or "").strip()
+    if not supplied and headers is not None:
+        supplied = (headers.get("x-overlay-token") or "").strip()
+        if not supplied:
+            authorization = (headers.get("authorization") or "").strip()
+            if authorization.lower().startswith("bearer "):
+                supplied = authorization[7:].strip()
+    if not secrets.compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="overlay token is invalid")
 
 
