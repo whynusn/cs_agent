@@ -28,7 +28,11 @@ $taskName = "CS Agent Qianniu Collector"
 
 function Invoke-Installer {
     param([string]$Path, [string[]]$Arguments)
-    $process = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru -Wait
+    $process = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru
+    if (-not $process.WaitForExit(300000)) {
+        try { $process.Kill() } catch { }
+        throw "Installer '$Path' timed out"
+    }
     if ($process.ExitCode -ne 0) {
         throw "Installer '$Path' exited with code $($process.ExitCode)"
     }
@@ -86,6 +90,10 @@ try {
     }
     Write-Host "Silent uninstall"
     Invoke-Installer -Path $uninstaller -Arguments @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Test-Path -LiteralPath $exePath) -and ((Get-Date) -lt $deadline)) {
+        Start-Sleep -Milliseconds 500
+    }
     if (Test-Path -LiteralPath $exePath) {
         throw "Collector exe still present after uninstall"
     }
