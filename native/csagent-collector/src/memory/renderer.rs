@@ -18,7 +18,9 @@ use crate::normalize::order_cards::{scan_order_cards, OrderCardScanner};
 #[cfg(windows)]
 use super::patterns::{scan_chat_buffer, MESSAGE_PACK_SIGNATURE};
 #[cfg(windows)]
-use super::regions::{open_matching_processes, process_cpu_time, process_working_set, regions};
+use super::regions::{
+    open_matching_processes, page_hash, process_cpu_time, process_working_set, regions,
+};
 #[cfg(windows)]
 use windows::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
@@ -34,6 +36,7 @@ pub struct RendererCollector {
     scanner: OrderCardScanner,
     last_status: String,
     last_cpu: HashMap<u32, u64>,
+    page_hashes: HashMap<(u32, usize), u64>,
 }
 
 #[cfg(windows)]
@@ -45,6 +48,7 @@ impl RendererCollector {
             scanner: OrderCardScanner::new(),
             last_status: "starting".to_string(),
             last_cpu: HashMap::new(),
+            page_hashes: HashMap::new(),
         }
     }
 
@@ -79,6 +83,8 @@ impl RendererCollector {
             enriched.push((handle, process_id, cpu_time, working_set));
         }
         self.last_cpu.retain(|pid, _| current_pids.contains(pid));
+        self.page_hashes
+            .retain(|(pid, _), _| current_pids.contains(pid));
         if self.last_cpu.is_empty() {
             for (handle, process_id, cpu_time, _) in enriched {
                 self.last_cpu.insert(process_id, cpu_time);
@@ -152,23 +158,28 @@ impl RendererCollector {
                     scanned_bytes += valid as u64;
                     let chunk_base = base + offset;
                     let chunk = &buffer[..valid];
-                    scan_order_cards(
-                        config,
-                        &self.seen,
-                        chunk,
-                        chunk_base as u64,
-                        process_id,
-                        &mut self.scanner,
-                        &mut events,
-                    );
-                    if might_contain_chat(chunk) {
-                        scan_chat_buffer(
-                            &mut chat_config,
+                    let hash = page_hash(chunk);
+                    let key = (process_id, chunk_base);
+                    if self.page_hashes.get(&key) != Some(&hash) {
+                        self.page_hashes.insert(key, hash);
+                        scan_order_cards(
+                            config,
                             &self.seen,
                             chunk,
                             chunk_base as u64,
+                            process_id,
+                            &mut self.scanner,
                             &mut events,
                         );
+                        if might_contain_chat(chunk) {
+                            scan_chat_buffer(
+                                &mut chat_config,
+                                &self.seen,
+                                chunk,
+                                chunk_base as u64,
+                                &mut events,
+                            );
+                        }
                     }
                     let advance = valid.saturating_sub(OVERLAP_BYTES);
                     offset += advance;

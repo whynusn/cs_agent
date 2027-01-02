@@ -25,8 +25,8 @@ use crate::normalize::dedup::SeenCache;
 use super::patterns::scan_buffer;
 
 const MIB: usize = 1024 * 1024;
-const MAX_RENDERER_REGION_BYTES: usize = 1024 * MIB;
-const MAX_MEMORY_REGION_BYTES: usize = 8 * MIB;
+const MAX_RENDERER_REGION_BYTES: usize = 64 * MIB;
+const MAX_MEMORY_REGION_BYTES: usize = 64 * MIB;
 /// Real Qianniu chat records live in sub-megabyte private heap regions
 /// (measured 184-296 KB on the VM); a 1 MB floor silently skips them.
 const MIN_REGION_BYTES: usize = 64 * 1024;
@@ -171,8 +171,19 @@ pub(super) fn regions(handle: &HANDLE) -> Vec<(usize, usize)> {
     regions_with_max(handle, MAX_RENDERER_REGION_BYTES)
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct RegionEnumeration {
+    pub(super) regions: Vec<(usize, usize)>,
+    pub(super) skipped_regions: usize,
+    pub(super) skipped_bytes: u64,
+}
+
 pub(super) fn regions_with_max(handle: &HANDLE, max_region_bytes: usize) -> Vec<(usize, usize)> {
-    let mut result = Vec::new();
+    regions_with_stats(handle, max_region_bytes).regions
+}
+
+pub(super) fn regions_with_stats(handle: &HANDLE, max_region_bytes: usize) -> RegionEnumeration {
+    let mut result = RegionEnumeration::default();
     let mut address = 0x10000usize;
     unsafe {
         while address < 0x0000_7fff_ffff_ffff {
@@ -191,8 +202,13 @@ pub(super) fn regions_with_max(handle: &HANDLE, max_region_bytes: usize) -> Vec<
             if size == 0 {
                 break;
             }
-            if is_readable_private(&info) && size >= MIN_REGION_BYTES && size <= max_region_bytes {
-                result.push((base, size));
+            if is_readable_private(&info) && size >= MIN_REGION_BYTES {
+                if size <= max_region_bytes {
+                    result.regions.push((base, size));
+                } else {
+                    result.skipped_regions += 1;
+                    result.skipped_bytes = result.skipped_bytes.saturating_add(size as u64);
+                }
             }
             address = base.saturating_add(size);
             if address <= 0x10000 {
@@ -341,7 +357,7 @@ pub(super) fn hot_window(
     Some((base + start, end - start))
 }
 
-fn page_hash(bytes: &[u8]) -> u64 {
+pub(super) fn page_hash(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
         hash ^= u64::from(*byte);

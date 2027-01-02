@@ -169,6 +169,9 @@ fn decode_map(
     length: usize,
     depth: usize,
 ) -> Result<Value, DecodeError> {
+    if length > buffer.len().saturating_sub(*cursor) / 2 {
+        return Err(DecodeError::UnexpectedEnd);
+    }
     let mut entries = Vec::with_capacity(length.min(64));
     for _ in 0..length {
         let (key, consumed) = decode_at(buffer, *cursor, depth)?;
@@ -186,6 +189,9 @@ fn decode_array(
     length: usize,
     depth: usize,
 ) -> Result<Value, DecodeError> {
+    if length > buffer.len().saturating_sub(*cursor) {
+        return Err(DecodeError::UnexpectedEnd);
+    }
     let mut items = Vec::with_capacity(length.min(64));
     for _ in 0..length {
         let (item, consumed) = decode_at(buffer, *cursor, depth)?;
@@ -253,6 +259,14 @@ mod tests {
             value.get(&Value::Str("abc".into())).and_then(Value::as_i64),
             Some(5)
         );
+    }
+
+    #[test]
+    fn rejects_impossible_collection_lengths_before_scanning() {
+        let buffer = [0xdf, 0xff, 0xff, 0xff, 0xff, 0x00];
+        assert!(decode(&buffer, 0).is_err());
+        let buffer = [0xdd, 0xff, 0xff, 0xff, 0xff, 0x00];
+        assert!(decode(&buffer, 0).is_err());
     }
 
     #[test]

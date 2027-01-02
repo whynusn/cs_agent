@@ -133,6 +133,8 @@ pub fn parse_message_pack(
         return None;
     }
 
+    let sender_display = display_nick(&scopes, "sender");
+    let receiver_display = display_nick(&scopes, "receiver");
     let send_hint = extract_send_hint(body, &push_metadata);
     let outgoing = match send_hint {
         Some(true) => true,
@@ -148,16 +150,22 @@ pub fn parse_message_pack(
             "text:official_customer_service"
         }
     });
+    let inbound_display = sender_display
+        .clone()
+        .filter(|value| !is_operator_identity(value, config));
+    let outbound_display = receiver_display
+        .clone()
+        .filter(|value| !is_operator_identity(value, config));
     let buyer = if outgoing {
         if !receiver_is_operator {
-            receiver.clone()
+            outbound_display.clone().unwrap_or_else(|| receiver.clone())
         } else {
             buyer_fallback
                 .clone()
                 .or_else(|| (!sender_is_operator).then(|| sender.clone()))?
         }
     } else if !sender_is_operator {
-        sender.clone()
+        inbound_display.clone().unwrap_or_else(|| sender.clone())
     } else {
         buyer_fallback
             .clone()
@@ -185,6 +193,7 @@ pub fn parse_message_pack(
     } else {
         sender_target
             .clone()
+            .or_else(|| inbound_display.clone())
             .or_else(|| Some(sender.clone()))
             .or_else(|| buyer_fallback.clone())?
     };
@@ -195,6 +204,8 @@ pub fn parse_message_pack(
         "receiver_target_id": receiver_target,
         "sender_nick": sender_nick,
         "receiver_nick": receiver_nick,
+        "sender_display_name": sender_display,
+        "receiver_display_name": receiver_display,
         "buyer_id": buyer,
         "direction": if outgoing { "out" } else { "in" },
         "push_msg_type": push_msg_type,
@@ -704,6 +715,58 @@ fn identity_nick(scopes: &[&Value], side: &str) -> Option<String> {
                 {
                     if !text.trim().is_empty() {
                         return Some(text.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn display_nick(scopes: &[&Value], side: &str) -> Option<String> {
+    let keys: &[&str] = if side == "sender" {
+        &[
+            "sender_display_name",
+            "senderDisplayName",
+            "sender_remark",
+            "senderRemark",
+            "sender_remark_name",
+            "senderRemarkName",
+            "sender_alias",
+            "senderAlias",
+            "sender_contact_name",
+            "senderContactName",
+            "from_display_name",
+            "fromDisplayName",
+            "from_remark",
+            "fromRemark",
+        ]
+    } else {
+        &[
+            "receiver_display_name",
+            "receiverDisplayName",
+            "receiver_remark",
+            "receiverRemark",
+            "receiver_remark_name",
+            "receiverRemarkName",
+            "receiver_alias",
+            "receiverAlias",
+            "receiver_contact_name",
+            "receiverContactName",
+            "to_display_name",
+            "toDisplayName",
+            "to_remark",
+            "toRemark",
+        ]
+    };
+    for scope in scopes {
+        for key in keys {
+            if let Some(value) = find_field(scope, key, 0).and_then(value_text) {
+                if let Some(cleaned) = clean_ali_id(Some(&value)) {
+                    if !cleaned.is_empty()
+                        && !cleaned.chars().all(|character| character.is_ascii_digit())
+                    {
+                        return Some(cleaned);
                     }
                 }
             }

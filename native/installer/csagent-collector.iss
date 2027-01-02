@@ -2,16 +2,16 @@
 ; Built by native/scripts/package-windows.ps1 via Inno Setup 6 (ISCC.exe).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.3"
+  #define AppVersion "0.1.4"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\csagent-native-0.1.3-win-x64"
+  #define SourceDir "..\dist\csagent-native-0.1.4-win-x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "csagent-collector-setup-0.1.3-win-x64"
+  #define OutputBaseFilename "csagent-collector-setup-0.1.4-win-x64"
 #endif
 
 [Setup]
@@ -77,6 +77,29 @@ begin
   Sleep(500);
 end;
 
+procedure MigrateConfig();
+var
+  ConfigPath: String;
+  Lines: TArrayOfString;
+  I: Integer;
+  Changed: Boolean;
+begin
+  ConfigPath := ExpandConstant('{app}\collector.ini');
+  if not LoadStringsFromFile(ConfigPath, Lines) then
+    Exit;
+  Changed := False;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    if Trim(Lines[I]) = 'renderer_max_processes = 1' then
+    begin
+      Lines[I] := 'renderer_max_processes = 4';
+      Changed := True;
+    end;
+  end;
+  if Changed then
+    SaveStringsToFile(ConfigPath, Lines, False);
+end;
+
 procedure EnsureAutoStart();
 var
   AppPath, ConfigPath, TaskParams: String;
@@ -105,7 +128,10 @@ begin
   if CurStep = ssInstall then
     StopCollector();
   if CurStep = ssPostInstall then
+  begin
+    MigrateConfig();
     EnsureAutoStart();
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

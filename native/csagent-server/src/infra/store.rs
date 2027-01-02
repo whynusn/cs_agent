@@ -2910,11 +2910,25 @@ fn ingest_one(
     }
     let _ = products_changed;
     if let Some(buyer_id) = buyer_id_update.take() {
-        if !buyer_id.trim().is_empty() {
-            tx.execute(
-                "UPDATE sessions SET buyer_id=COALESCE(NULLIF(buyer_id, ''), ?2) WHERE session_id=?1",
-                params![session_id, buyer_id],
-            )?;
+        let incoming = buyer_id.trim();
+        if !incoming.is_empty() {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT buyer_id FROM sessions WHERE session_id=?1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = current.unwrap_or_default();
+            let current = current.trim();
+            let incoming_numeric = incoming.chars().all(|character| character.is_ascii_digit());
+            if current.is_empty() || (!incoming_numeric && !current.eq_ignore_ascii_case(incoming))
+            {
+                tx.execute(
+                    "UPDATE sessions SET buyer_id=?2 WHERE session_id=?1",
+                    params![session_id, incoming],
+                )?;
+            }
         }
     }
     tx.execute(

@@ -28,7 +28,7 @@ use crate::config::seller_id_from_conversation_id;
 use crate::metrics;
 #[cfg(windows)]
 use regions::{
-    hot_window, open_matching_processes, read_and_scan, region_hits, regions_with_max, RegionHits,
+    hot_window, open_matching_processes, read_and_scan, region_hits, regions_with_stats, RegionHits,
 };
 #[cfg(windows)]
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,8 @@ pub struct ProcessSnapshot {
     pub hot_windows: usize,
     pub warm_windows: usize,
     pub scanned_bytes: u64,
+    pub skipped_regions: usize,
+    pub skipped_bytes: u64,
     pub events: usize,
 }
 
@@ -88,6 +90,8 @@ struct ProcessState {
     last_status: String,
     last_regions: usize,
     last_scanned_bytes: u64,
+    last_skipped_regions: usize,
+    last_skipped_bytes: u64,
     last_events: usize,
 }
 
@@ -106,6 +110,8 @@ impl ProcessState {
             last_status: "starting".to_string(),
             last_regions: 0,
             last_scanned_bytes: 0,
+            last_skipped_regions: 0,
+            last_skipped_bytes: 0,
             last_events: 0,
         }
     }
@@ -247,6 +253,8 @@ impl MemoryCollector {
                 hot_windows: state.hot_regions.len(),
                 warm_windows: state.warm_regions.len(),
                 scanned_bytes: state.last_scanned_bytes,
+                skipped_regions: state.last_skipped_regions,
+                skipped_bytes: state.last_skipped_bytes,
                 events: state.last_events,
             })
             .collect::<Vec<_>>();
@@ -300,15 +308,19 @@ impl MemoryCollector {
             any_full_scan |= full_scan;
 
             let (region_list, fresh_regions) = if full_scan {
-                let all_regions = regions_with_max(&handle, MAX_MEMORY_REGION_BYTES);
-                let _ = state.refresh_regions(&all_regions);
+                let enumerated = regions_with_stats(&handle, MAX_MEMORY_REGION_BYTES);
+                state.last_skipped_regions = enumerated.skipped_regions;
+                state.last_skipped_bytes = enumerated.skipped_bytes;
+                let _ = state.refresh_regions(&enumerated.regions);
                 state.last_region_check = Instant::now();
-                (all_regions, Vec::new())
+                (enumerated.regions, Vec::new())
             } else if state.last_region_check.elapsed().as_millis() as u64
                 >= REGION_CHECK_INTERVAL_MS
             {
-                let all_regions = regions_with_max(&handle, MAX_MEMORY_REGION_BYTES);
-                let fresh = state.refresh_regions(&all_regions);
+                let enumerated = regions_with_stats(&handle, MAX_MEMORY_REGION_BYTES);
+                state.last_skipped_regions = enumerated.skipped_regions;
+                state.last_skipped_bytes = enumerated.skipped_bytes;
+                let fresh = state.refresh_regions(&enumerated.regions);
                 state.last_region_check = Instant::now();
                 (Vec::new(), fresh)
             } else {
@@ -475,11 +487,13 @@ impl MemoryCollector {
             state.last_scanned_bytes = scanned_bytes;
             state.last_events = process_events.len();
             state.last_status = format!(
-                "{} pid={} regions={} scanned_kb={} hot_windows={} warm_windows={} events={} shop={} account={}",
+                "{} pid={} regions={} scanned_kb={} skipped_regions={} skipped_mb={} hot_windows={} warm_windows={} events={} shop={} account={}",
                 if full_scan { "full" } else { "hot" },
                 process_id,
                 state.last_regions,
                 scanned_bytes / 1024,
+                state.last_skipped_regions,
+                state.last_skipped_bytes / (1024 * 1024),
                 state.hot_regions.len(),
                 state.warm_regions.len(),
                 process_events.len(),

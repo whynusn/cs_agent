@@ -459,7 +459,7 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
     let mut seen = std::collections::HashSet::new();
     for index in find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 4096) {
         if seen.insert(index) {
-            positions.push((index, buffer.len()));
+            positions.push((index, buffer.len().min(index + 64 * 1024)));
         }
     }
     for index in memchr::memchr_iter(0x82, buffer) {
@@ -474,7 +474,7 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
             && buffer[index + 5] == 0x01
             && seen.insert(index)
         {
-            positions.push((index, buffer.len()));
+            positions.push((index, buffer.len().min(index + 64 * 1024)));
         }
     }
     for pattern in [&b".PNM"[..], &b"@cntaobao"[..]] {
@@ -500,7 +500,7 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
                     break;
                 }
                 if seen.insert(start) {
-                    positions.push((start, buffer.len().min(anchor + 8192)));
+                    positions.push((start, buffer.len().min(anchor + 32 * 1024)));
                 }
             }
         }
@@ -637,6 +637,35 @@ mod tests {
             &mut noise_events,
         );
         assert!(noise_events.is_empty());
+    }
+
+    #[test]
+    fn large_noisy_buffer_scans_without_pathological_decode() {
+        let mut config = CollectorConfig::from_env();
+        config.signature_text = String::new();
+        let seen = SeenCache::new(100_000);
+        let mut events = Vec::new();
+        let mut buffer = vec![0u8; 4 * 1024 * 1024];
+        let mut state = 0x1234_5678u64;
+        for byte in buffer.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state & 0xff) as u8;
+        }
+        for index in 0..512 {
+            let offset = index * 8192 + 100;
+            buffer[offset..offset + 9].copy_from_slice(b"@cntaobao");
+            buffer[offset + 40..offset + 46].copy_from_slice(&MESSAGE_PACK_SIGNATURE);
+            buffer[offset + 60..offset + 64].copy_from_slice(b".PNM");
+        }
+        let started = std::time::Instant::now();
+        scan_buffer(&mut config, &seen, &buffer, 0x1000, &mut events);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "scan took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
