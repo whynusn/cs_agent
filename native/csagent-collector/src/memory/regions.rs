@@ -311,7 +311,7 @@ pub(super) fn hot_window(
     let relative_maximum = hits
         .maximum_address
         .saturating_sub(base as u64)
-        .min(size.saturating_sub(1)) as usize;
+        .min(size.saturating_sub(1) as u64) as usize;
     let mut start = relative_minimum.saturating_sub(PADDING);
     let mut end = relative_maximum.saturating_add(PADDING).min(size);
     if end.saturating_sub(start) > max_window {
