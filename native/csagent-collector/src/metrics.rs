@@ -18,6 +18,7 @@ pub struct Metrics {
     events_discovered: AtomicU64,
     events_deduplicated: AtomicU64,
     events_enqueued: AtomicU64,
+    operator_events: AtomicU64,
     post_attempts: AtomicU64,
     post_successes: AtomicU64,
     post_failures: AtomicU64,
@@ -69,6 +70,11 @@ impl Metrics {
         self.events_deduplicated.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a discovered operator/outbound chat message.
+    pub fn record_operator_event(&self) {
+        self.operator_events.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record an event placed into the delivery queue.
     pub fn record_event_enqueued(&self) {
         self.events_enqueued.fetch_add(1, Ordering::Relaxed);
@@ -117,6 +123,7 @@ impl Metrics {
             "events_discovered": self.events_discovered.load(Ordering::Relaxed),
             "events_deduplicated": self.events_deduplicated.load(Ordering::Relaxed),
             "events_enqueued": self.events_enqueued.load(Ordering::Relaxed),
+            "operator_events": self.operator_events.load(Ordering::Relaxed),
             "post_attempts": self.post_attempts.load(Ordering::Relaxed),
             "post_successes": self.post_successes.load(Ordering::Relaxed),
             "post_failures": self.post_failures.load(Ordering::Relaxed),

@@ -58,9 +58,19 @@ pub const MESSAGE_PACK_SIGNATURE: [u8; 6] = [0x82, 0x01, 0x8b, 0x01, 0x81, 0x01]
 pub const JSON_SID_SIGNATURE: &[u8] = b"{\"sid\":\"";
 /// JSON-like records carrying a message id.
 pub const JSON_MID_SIGNATURE: &[u8] = b"\"mid\":\"";
+pub const JSON_MESSAGE_ID_SIGNATURE: &[u8] = b"\"messageId\":\"";
+pub const JSON_MSG_ID_SIGNATURE: &[u8] = b"\"msgId\":\"";
 /// The same message-id marker in UTF-16LE memory.
 pub const JSON_MID_UTF16_SIGNATURE: &[u8] = &[
     0x22, 0x00, 0x6d, 0x00, 0x69, 0x00, 0x64, 0x00, 0x22, 0x00, 0x3a, 0x00, 0x22, 0x00,
+];
+pub const JSON_MESSAGE_ID_UTF16_SIGNATURE: &[u8] = &[
+    0x22, 0x00, 0x6d, 0x00, 0x65, 0x00, 0x73, 0x00, 0x73, 0x00, 0x61, 0x00, 0x67, 0x00, 0x65, 0x00,
+    0x49, 0x00, 0x64, 0x00, 0x22, 0x00, 0x3a, 0x00, 0x22, 0x00,
+];
+pub const JSON_MSG_ID_UTF16_SIGNATURE: &[u8] = &[
+    0x22, 0x00, 0x6d, 0x00, 0x73, 0x00, 0x67, 0x00, 0x49, 0x00, 0x64, 0x00, 0x22, 0x00, 0x3a, 0x00,
+    0x22, 0x00,
 ];
 /// Candidate markers for order and logistics response objects.
 ///
@@ -177,19 +187,18 @@ pub fn scan_buffer(
         }
     }
 
-    let msgpack_positions = find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 128);
+    let msgpack_positions = find_msgpack_candidates(buffer);
     MSGPACK_CANDIDATES.fetch_add(msgpack_positions.len() as u64, Ordering::Relaxed);
-    for index in msgpack_positions {
-        if let Some(event) = parse_message_pack(
-            config,
-            buffer,
-            index,
-            buffer.len(),
-            base_address + index as u64,
-        ) {
+    for (index, limit) in msgpack_positions {
+        if let Some(event) =
+            parse_message_pack(config, buffer, index, limit, base_address + index as u64)
+        {
             if event.validate().is_ok() {
                 MSGPACK_EVENTS.fetch_add(1, Ordering::Relaxed);
                 metrics::global().record_parse_hit("memory_msgpack");
+                if event.is_operator_message() {
+                    metrics::global().record_operator_event();
+                }
                 accept_event(seen, event, events);
                 if events.len() >= config.max_events_per_scan {
                     return;
@@ -201,7 +210,11 @@ pub fn scan_buffer(
     for (pattern, utf16, require_envelope) in [
         (JSON_SID_SIGNATURE, false, true),
         (JSON_MID_SIGNATURE, false, false),
+        (JSON_MESSAGE_ID_SIGNATURE, false, false),
+        (JSON_MSG_ID_SIGNATURE, false, false),
         (JSON_MID_UTF16_SIGNATURE, true, false),
+        (JSON_MESSAGE_ID_UTF16_SIGNATURE, true, false),
+        (JSON_MSG_ID_UTF16_SIGNATURE, true, false),
     ] {
         let json_positions = find_all_limited(buffer, pattern, 512);
         JSON_CANDIDATES.fetch_add(json_positions.len() as u64, Ordering::Relaxed);
@@ -230,6 +243,82 @@ pub fn scan_buffer(
         }
         if events.len() >= config.max_events_per_scan {
             break;
+        }
+    }
+
+    if events.len() < config.max_events_per_scan {
+        let mut anchors = 0usize;
+        for anchor in find_all_limited(buffer, b".PNM", 128) {
+            if anchors >= 64 {
+                break;
+            }
+            let start = anchor.saturating_sub(256);
+            let stop = buffer.len().min(anchor + 256);
+            let window = &buffer[start..stop];
+            if !window.contains(&b'{') || !window.contains(&b'"') {
+                continue;
+            }
+            anchors += 1;
+            JSON_CANDIDATES.fetch_add(1, Ordering::Relaxed);
+            if let Some(event) = parse_json_like(
+                config,
+                buffer,
+                anchor,
+                buffer.len(),
+                false,
+                base_address + anchor as u64,
+                false,
+            ) {
+                if event.validate().is_ok() {
+                    JSON_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    metrics::global().record_parse_hit("memory_json");
+                    if event.is_operator_message() {
+                        metrics::global().record_operator_event();
+                    }
+                    accept_event(seen, event, events);
+                    if events.len() >= config.max_events_per_scan {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if events.len() < config.max_events_per_scan {
+        let mut anchors = 0usize;
+        for anchor in find_all_limited(buffer, b".\0P\0N\0M\0", 64) {
+            if anchors >= 32 {
+                break;
+            }
+            let start = anchor.saturating_sub(512);
+            let stop = buffer.len().min(anchor + 512);
+            let window = &buffer[start..stop];
+            if !window.contains(&b'{') || !window.contains(&b'"') {
+                continue;
+            }
+            anchors += 1;
+            JSON_CANDIDATES.fetch_add(1, Ordering::Relaxed);
+            if let Some(event) = parse_json_like(
+                config,
+                buffer,
+                anchor,
+                buffer.len(),
+                true,
+                base_address + anchor as u64,
+                false,
+            ) {
+                if event.validate().is_ok() {
+                    JSON_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    metrics::global().record_parse_hit("memory_json");
+                    if event.is_operator_message() {
+                        metrics::global().record_operator_event();
+                    }
+                    accept_event(seen, event, events);
+                    if events.len() >= config.max_events_per_scan {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -325,6 +414,64 @@ fn dotnet_ticks_to_rfc3339(ticks: i64) -> Option<String> {
         return None;
     }
     Some(csagent_proto::unix_millis_to_rfc3339(milliseconds as u64))
+}
+
+fn is_msgpack_map_header(byte: u8) -> bool {
+    (0x80..=0x8f).contains(&byte) || byte == 0xde || byte == 0xdf
+}
+
+fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
+    let mut positions: Vec<(usize, usize)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for index in find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 512) {
+        if seen.insert(index) {
+            positions.push((index, buffer.len()));
+        }
+    }
+    for index in memchr::memchr_iter(0x82, buffer) {
+        if positions.len() >= 1024 {
+            break;
+        }
+        if index + 6 <= buffer.len()
+            && buffer[index + 1] == 0x01
+            && is_msgpack_map_header(buffer[index + 2])
+            && buffer[index + 3] == 0x01
+            && is_msgpack_map_header(buffer[index + 4])
+            && buffer[index + 5] == 0x01
+            && seen.insert(index)
+        {
+            positions.push((index, buffer.len()));
+        }
+    }
+    for pattern in [&b".PNM"[..], &b"@cntaobao"[..]] {
+        for (anchors, anchor) in memchr::memmem::find_iter(buffer, pattern).enumerate() {
+            if anchors >= 64 || positions.len() >= 1280 {
+                break;
+            }
+            let lower = anchor.saturating_sub(512);
+            let mut starts = Vec::new();
+            for index in (lower..anchor).rev() {
+                if buffer.get(index) == Some(&0x01)
+                    && index > 0
+                    && is_msgpack_map_header(buffer[index - 1])
+                {
+                    starts.push(index - 1);
+                    if starts.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            for start in starts {
+                if positions.len() >= 1280 {
+                    break;
+                }
+                if seen.insert(start) {
+                    positions.push((start, buffer.len().min(anchor + 8192)));
+                }
+            }
+        }
+    }
+    positions
 }
 
 fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {

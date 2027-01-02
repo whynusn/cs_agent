@@ -29,7 +29,8 @@ pub fn parse_json_like(
     }
     let chunk = decode_chunk(buffer, start, stop, utf16);
 
-    let mid = extract_string_field(&chunk, &["mid", "messageId", "msgId"])?;
+    let mid = extract_string_field(&chunk, &["mid", "messageId", "msgId"])
+        .or_else(|| extract_pnm_mid(&chunk))?;
     if mid.trim().is_empty() {
         return None;
     }
@@ -41,31 +42,43 @@ pub fn parse_json_like(
         &chunk,
         &["buyerId", "buyer_id", "buyer", "unb", "fromUserId"],
     );
-    let sender_field = extract_string_field(&chunk, &["sender", "fromUser", "from"]);
-    let receiver_field = extract_string_field(&chunk, &["receiver", "toUser", "to"]);
+    let sender_identity = extract_identity_field(&chunk, &["sender", "fromUser", "from"]);
+    let receiver_identity = extract_identity_field(&chunk, &["receiver", "toUser", "to"]);
+    let sender_field = sender_identity
+        .0
+        .or_else(|| extract_string_field(&chunk, &["sender", "fromUser", "from"]));
+    let receiver_field = receiver_identity
+        .0
+        .or_else(|| extract_string_field(&chunk, &["receiver", "toUser", "to"]));
     learn_operator_alias_from_nick(config, sender_field.as_deref());
     learn_operator_alias_from_nick(config, receiver_field.as_deref());
-    let sender_target = extract_string_field(
-        &chunk,
-        &[
-            "senderTargetId",
-            "sender_target_id",
-            "senderId",
-            "sender_id",
-            "msg_sender_id",
-            "selfTargetId",
-        ],
-    );
-    let receiver_target = extract_string_field(
-        &chunk,
-        &[
-            "receiverTargetId",
-            "receiver_target_id",
-            "receiverId",
-            "receiver_id",
-            "msg_receiver_id",
-        ],
-    );
+    let sender_target = first_non_empty([
+        extract_string_field(
+            &chunk,
+            &[
+                "senderTargetId",
+                "sender_target_id",
+                "senderId",
+                "sender_id",
+                "msg_sender_id",
+                "selfTargetId",
+            ],
+        ),
+        sender_identity.1,
+    ]);
+    let receiver_target = first_non_empty([
+        extract_string_field(
+            &chunk,
+            &[
+                "receiverTargetId",
+                "receiver_target_id",
+                "receiverId",
+                "receiver_id",
+                "msg_receiver_id",
+            ],
+        ),
+        receiver_identity.1,
+    ]);
     let message_type = extract_string_field(&chunk, &["msgType", "messageType", "type"])
         .unwrap_or_else(|| "text".to_string());
     let message_type_lower = message_type.to_ascii_lowercase();
@@ -392,6 +405,102 @@ fn json_value_to_message_text(value: &serde_json::Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn extract_pnm_mid(text: &str) -> Option<String> {
+    let mut search = 0usize;
+    while let Some(relative) = text[search..].find(".PNM") {
+        let position = search + relative;
+        search = position + 4;
+        let quote = text[..position].rfind('"')?;
+        if position - quote > 160 {
+            continue;
+        }
+        let after = position + 4;
+        let end = text[after..].find('"')? + after;
+        let raw = &text[quote + 1..end];
+        if raw.contains('"') || raw.len() > 128 {
+            continue;
+        }
+        let unescaped = serde_json::from_str::<String>(&format!("\"{raw}\""))
+            .unwrap_or_else(|_| raw.to_string());
+        if unescaped.ends_with(".PNM") {
+            return Some(unescaped);
+        }
+    }
+    None
+}
+
+fn extract_identity_field(text: &str, names: &[&str]) -> (Option<String>, Option<String>) {
+    for name in names {
+        let needle = format!("\"{name}\"");
+        let mut search = 0usize;
+        while let Some(relative) = text[search..].find(&needle) {
+            let position = search + relative;
+            let after_field = position + needle.len();
+            search = after_field;
+            let after = &text[after_field..];
+            let trimmed = after.trim_start();
+            if !trimmed.starts_with(':') {
+                continue;
+            }
+            let value_text = trimmed[1..].trim_start();
+            if value_text.starts_with('"') {
+                if let Some(value) = quoted_string(value_text) {
+                    if !value.trim().is_empty() {
+                        return (Some(value), None);
+                    }
+                }
+                continue;
+            }
+            if value_text.starts_with('{') {
+                let Some(value) = parse_leading_json_value(value_text) else {
+                    continue;
+                };
+                let nick = json_field_string(
+                    &value,
+                    &[
+                        "nick",
+                        "nickName",
+                        "nickname",
+                        "displayName",
+                        "name",
+                        "targetNick",
+                        "target_nick",
+                        "userNick",
+                    ],
+                );
+                let target = json_field_string(
+                    &value,
+                    &["targetId", "target_id", "userId", "user_id", "id"],
+                );
+                if nick.is_some() || target.is_some() {
+                    return (nick, target);
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+fn json_field_string(value: &serde_json::Value, names: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    for name in names {
+        let Some(field) = object.get(*name) else {
+            continue;
+        };
+        if let Some(text) = field.as_str() {
+            if !text.trim().is_empty() {
+                return Some(text.trim().to_string());
+            }
+        }
+        if let Some(number) = field.as_i64() {
+            if number > 0 {
+                return Some(number.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn quoted_string(text: &str) -> Option<String> {
@@ -750,6 +859,36 @@ mod tests {
                 .expect("message")
                 .message_type,
             "internal"
+        );
+    }
+    #[test]
+    fn parses_outbound_json_with_identity_objects() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"1794704327470003.PNM","content":"对象形式的客服回复","sid":"conv-obj","sender":{"targetId":"2223362706600","nick":"cntaobao谢罗123456789:七月"},"receiver":{"targetId":"2218407736478","nick":"cntaobao王恒tttttytttyyyhu"},"timestamp":1794704327469}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &mut config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("event");
+
+        assert!(event.is_operator_message());
+        assert_eq!(
+            event.payload.buyer_id.as_deref(),
+            Some("王恒tttttytttyyyhu")
+        );
+        assert_eq!(
+            event.payload.message.as_ref().unwrap().text,
+            "对象形式的客服回复"
         );
     }
 }

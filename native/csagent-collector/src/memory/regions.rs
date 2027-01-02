@@ -220,7 +220,6 @@ pub(super) fn read_and_scan(
     handle: &HANDLE,
     base: usize,
     size: usize,
-    full_scan: bool,
     events: &mut Vec<PlatformEvent>,
     scanned_bytes: &mut u64,
 ) -> bool {
@@ -249,7 +248,7 @@ pub(super) fn read_and_scan(
         *scanned_bytes += valid as u64;
         let chunk_key = base + offset;
         let hash = page_hash(&buffer[..valid]);
-        if full_scan || page_hashes.get(&chunk_key) != Some(&hash) {
+        if page_hashes.get(&chunk_key) != Some(&hash) {
             page_hashes.insert(chunk_key, hash);
             scan_buffer(config, seen, &buffer[..valid], chunk_key as u64, events);
             scanned = true;

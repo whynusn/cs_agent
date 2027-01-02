@@ -7,7 +7,7 @@
 //! bounded hot window; later scans read only that window and skip unchanged
 //! pages.
 
-mod patterns;
+pub(crate) mod patterns;
 #[cfg(windows)]
 mod regions;
 mod renderer;
@@ -224,9 +224,6 @@ impl MemoryCollector {
                 .or_insert_with(|| ProcessState::new(base.clone()));
             state.apply_identity_mapping(base);
             let full_scan = force_full || state.should_force_full(base.full_scan_interval_ms);
-            if full_scan {
-                state.page_hashes.clear();
-            }
             let region_list = if full_scan {
                 regions(&handle)
             } else {
@@ -246,7 +243,6 @@ impl MemoryCollector {
                     &handle,
                     base_address,
                     size,
-                    full_scan,
                     &mut process_events,
                     &mut scanned_bytes,
                 );

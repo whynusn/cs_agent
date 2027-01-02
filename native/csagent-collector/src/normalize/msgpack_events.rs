@@ -18,26 +18,24 @@ pub fn parse_message_pack(
     address: u64,
 ) -> Option<PlatformEvent> {
     let (top, _consumed) = msgpack::decode(&buffer[offset..end], 0).ok()?;
-    let body = top.get(&Value::Int(1))?;
-    let conversation_id = body.get(&Value::Int(2))?.as_str()?.to_string();
-    let message_id = body.get(&Value::Int(3))?.as_str()?.to_string();
+    let body = select_message_body(&top)?;
+    let conversation_id = extract_conversation_id(body)?;
+    let message_id = extract_message_id(body)?;
     if message_id.is_empty() {
         return None;
     }
-    let timestamp = body.get(&Value::Int(5))?.as_i64()?;
+    let timestamp = extract_timestamp(body)?;
     if timestamp <= 1_000_000_000_000 {
         return None;
     }
 
-    let content_root = body.get(&Value::Int(6))?;
-    let content_map = content_root.get(&Value::Int(2)).unwrap_or(content_root);
-    let text = normalize_message_text(
-        content_map
-            .get(&Value::Int(1))
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    );
-    let attachments = attachments_from_msgpack(content_root, &message_id);
+    let content_root = body
+        .get(&Value::Int(6))
+        .cloned()
+        .unwrap_or_else(|| body.clone());
+    let (raw_text, content_metadata) = extract_content(&content_root);
+    let text = normalize_message_text(&raw_text);
+    let attachments = attachments_from_msgpack(&content_root, &message_id);
     if text.trim().is_empty() && attachments.is_empty() {
         return None;
     }
@@ -56,47 +54,82 @@ pub fn parse_message_pack(
     } else {
         "text"
     };
-    let metadata = content_map
-        .get(&Value::Int(2))
-        .cloned()
-        .unwrap_or(Value::Nil);
+    let metadata = if has_identity_fields(&content_metadata) {
+        content_metadata
+    } else {
+        find_identity_metadata(&content_root)
+            .or_else(|| find_identity_metadata(body))
+            .unwrap_or(content_metadata)
+    };
     let push_metadata = body.get(&Value::Int(10)).cloned().unwrap_or(Value::Nil);
 
-    let push_type = string_field(&push_metadata, "pushMsgType");
-    if let Some(push_type) = push_type.as_deref() {
-        if !push_type.is_empty() && push_type != "bc_chat" {
-            return None;
-        }
-    }
-
-    let sender_nick = string_field(&metadata, "sender_nick")
-        .or_else(|| string_field(&push_metadata, "sender_nick"));
-    let receiver_nick = string_field(&metadata, "receiver_nick")
-        .or_else(|| string_field(&push_metadata, "receiver_nick"));
+    let scopes: [&Value; 4] = [&metadata, &push_metadata, &content_root, body];
+    let sender_nick = identity_nick(&scopes, "sender");
+    let receiver_nick = identity_nick(&scopes, "receiver");
     learn_operator_alias_from_nick(config, sender_nick.as_deref());
     learn_operator_alias_from_nick(config, receiver_nick.as_deref());
-    let sender_target = first_non_empty([
-        target_id(&metadata, &["sender", "fromUser", "from"]),
-        target_id(&push_metadata, &["sender", "fromUser", "from"]),
-    ]);
-    let receiver_target = first_non_empty([
-        target_id(&metadata, &["receiver", "toUser", "to"]),
-        target_id(&push_metadata, &["receiver", "toUser", "to"]),
-    ]);
-    let sender = first_non_empty([clean_ali_id(sender_nick.as_deref()), sender_target.clone()])?;
-    let receiver = first_non_empty([
+    let sender_target = target_id_from_scopes(&scopes, &["sender", "fromUser", "from"]);
+    let receiver_target = target_id_from_scopes(&scopes, &["receiver", "toUser", "to"]);
+
+    let mut sender = first_non_empty([clean_ali_id(sender_nick.as_deref()), sender_target.clone()]);
+    let mut receiver = first_non_empty([
         clean_ali_id(receiver_nick.as_deref()),
         receiver_target.clone(),
-    ])?;
-
-    let sender_is_operator = is_operator_identity(&sender, config)
+    ]);
+    let mut sender_is_operator = sender
+        .as_deref()
+        .is_some_and(|value| is_operator_identity(value, config))
         || sender_target
             .as_deref()
             .is_some_and(|value| is_operator_identity(value, config));
-    let receiver_is_operator = is_operator_identity(&receiver, config)
+    let mut receiver_is_operator = receiver
+        .as_deref()
+        .is_some_and(|value| is_operator_identity(value, config))
         || receiver_target
             .as_deref()
             .is_some_and(|value| is_operator_identity(value, config));
+
+    let (buyer_number, seller_number) = conversation_parties(&conversation_id);
+    let operator_fallback = first_non_empty([
+        (!config.operator_account.trim().is_empty())
+            .then(|| config.operator_account.trim().to_string()),
+        (!config.operator_user_id.trim().is_empty())
+            .then(|| config.operator_user_id.trim().to_string()),
+        seller_number,
+    ]);
+    let buyer_fallback = buyer_number;
+
+    if sender.is_none() && receiver.is_none() {
+        sender = buyer_fallback.clone();
+        receiver = operator_fallback.clone();
+        sender_is_operator = false;
+        receiver_is_operator = receiver.is_some();
+    } else {
+        if sender.is_none() {
+            if receiver_is_operator {
+                sender = buyer_fallback.clone();
+                sender_is_operator = false;
+            } else {
+                sender = operator_fallback.clone();
+                sender_is_operator = sender.is_some();
+            }
+        }
+        if receiver.is_none() {
+            if sender_is_operator {
+                receiver = buyer_fallback.clone();
+                receiver_is_operator = false;
+            } else {
+                receiver = operator_fallback.clone();
+                receiver_is_operator = receiver.is_some();
+            }
+        }
+    }
+    let sender = sender?;
+    let receiver = receiver?;
+    if sender == receiver {
+        return None;
+    }
+
     let outgoing = sender_is_operator && !receiver_is_operator;
     let buyer = if outgoing {
         receiver.clone()
@@ -163,6 +196,510 @@ pub fn parse_message_pack(
             source: Some(source),
         },
     })
+}
+
+fn select_message_body(top: &Value) -> Option<&Value> {
+    if let Some(body) = top.get(&Value::Int(1)) {
+        if matches!(body, Value::Map(_)) && body_has_message_signal(body) {
+            return Some(body);
+        }
+    }
+    if matches!(top, Value::Map(_)) && body_has_message_signal(top) {
+        return Some(top);
+    }
+    find_message_body(top, 0)
+}
+
+fn find_message_body(value: &Value, depth: usize) -> Option<&Value> {
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        Value::Map(entries) => {
+            if body_has_message_signal(value) {
+                return Some(value);
+            }
+            for (_, child) in entries {
+                if let Some(found) = find_message_body(child, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(found) = find_message_body(item, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn body_has_message_signal(value: &Value) -> bool {
+    value.get(&Value::Int(3)).is_some()
+        || find_field(value, "mid", 0).is_some()
+        || find_string_matching(value, &|candidate| candidate.ends_with(".PNM"), 0).is_some()
+        || (value
+            .get(&Value::Int(2))
+            .and_then(value_text)
+            .is_some_and(|candidate| looks_like_conversation_id(&candidate))
+            && value
+                .get(&Value::Int(5))
+                .and_then(Value::as_i64)
+                .is_some_and(|timestamp| timestamp > 1_000_000_000_000))
+}
+
+fn looks_like_conversation_id(value: &str) -> bool {
+    value.contains("@cntaobao")
+        || value.contains("#11001")
+        || value.contains(".1-")
+        || value.starts_with("refundRemind_")
+        || value.starts_with("aftersales_")
+}
+
+fn extract_message_id(body: &Value) -> Option<String> {
+    if let Some(value) = body.get(&Value::Int(3)).and_then(value_text) {
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    for key in [
+        "mid",
+        "messageId",
+        "message_id",
+        "msgId",
+        "msgID",
+        "msg_id",
+        "clientMsgId",
+        "client_msg_id",
+        "sourceMessageId",
+    ] {
+        if let Some(value) = find_field(body, key, 0).and_then(value_text) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    find_string_matching(body, &|candidate| candidate.ends_with(".PNM"), 0)
+}
+
+fn extract_conversation_id(body: &Value) -> Option<String> {
+    if let Some(value) = body.get(&Value::Int(2)).and_then(value_text) {
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    for key in [
+        "conversationId",
+        "conversation_id",
+        "cid",
+        "sid",
+        "sessionId",
+        "session_id",
+    ] {
+        if let Some(value) = find_field(body, key, 0).and_then(value_text) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    find_string_matching(
+        body,
+        &|candidate| {
+            candidate.contains("@cntaobao")
+                || candidate.contains("#11001")
+                || candidate.contains(".1-")
+                || candidate.starts_with("refundRemind_")
+                || candidate.starts_with("aftersales_")
+        },
+        0,
+    )
+}
+
+fn extract_timestamp(body: &Value) -> Option<i64> {
+    if let Some(timestamp) = body
+        .get(&Value::Int(5))
+        .and_then(Value::as_i64)
+        .filter(|value| (1_000_000_000_000..=4_000_000_000_000).contains(value))
+    {
+        return Some(timestamp);
+    }
+    for key in [
+        "time",
+        "timestamp",
+        "createTime",
+        "sendTime",
+        "occurredAt",
+        "occurred_at",
+    ] {
+        if let Some(value) = find_field(body, key, 0) {
+            if let Some(timestamp) = timestamp_value(value) {
+                return Some(timestamp);
+            }
+        }
+    }
+    find_timestamp(body, 0)
+}
+
+fn timestamp_value(value: &Value) -> Option<i64> {
+    let parsed = match value {
+        Value::Int(value) => Some(*value),
+        Value::Float(value) if value.is_finite() => Some(*value as i64),
+        Value::Str(value) => value.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    (1_000_000_000_000..=4_000_000_000_000)
+        .contains(&parsed)
+        .then_some(parsed)
+}
+
+fn find_timestamp(value: &Value, depth: usize) -> Option<i64> {
+    if depth > 8 {
+        return None;
+    }
+    let mut best: Option<i64> = None;
+    match value {
+        Value::Map(entries) => {
+            for (_, child) in entries {
+                if let Some(timestamp) = timestamp_value(child) {
+                    best = Some(best.map_or(timestamp, |current| current.max(timestamp)));
+                } else if let Some(timestamp) = find_timestamp(child, depth + 1) {
+                    best = Some(best.map_or(timestamp, |current| current.max(timestamp)));
+                }
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                if let Some(timestamp) = timestamp_value(child) {
+                    best = Some(best.map_or(timestamp, |current| current.max(timestamp)));
+                } else if let Some(timestamp) = find_timestamp(child, depth + 1) {
+                    best = Some(best.map_or(timestamp, |current| current.max(timestamp)));
+                }
+            }
+        }
+        _ => {}
+    }
+    best
+}
+
+fn extract_content(root: &Value) -> (String, Value) {
+    let mut candidates = Vec::new();
+    collect_content_candidates(root, 0, &mut candidates);
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    if let Some((_, _, text, metadata)) = candidates.into_iter().next() {
+        return (text, metadata);
+    }
+    (String::new(), Value::Nil)
+}
+
+fn collect_content_candidates(
+    value: &Value,
+    depth: usize,
+    candidates: &mut Vec<(u8, usize, String, Value)>,
+) {
+    if depth > 8 || candidates.len() >= 48 {
+        return;
+    }
+    match value {
+        Value::Map(entries) => {
+            let metadata = value.get(&Value::Int(2)).cloned().unwrap_or(Value::Nil);
+            let mut text: Option<&str> = value.get(&Value::Int(1)).and_then(Value::as_str);
+            if text.is_none() {
+                for key in ["text", "content", "msg", "message"] {
+                    if let Some(found) = value
+                        .get(&Value::Str(key.to_string()))
+                        .and_then(Value::as_str)
+                    {
+                        text = Some(found);
+                        break;
+                    }
+                }
+            }
+            if let Some(text) = text {
+                let mut score = 0u8;
+                if !text.trim().is_empty() {
+                    score = score.saturating_add(2);
+                }
+                if has_identity_fields(&metadata) {
+                    score = score.saturating_add(4);
+                }
+                if value.get(&Value::Int(3)).is_some() {
+                    score = score.saturating_add(1);
+                }
+                if value.get(&Value::Int(1)).is_some() {
+                    score = score.saturating_add(1);
+                }
+                candidates.push((score, depth, text.to_string(), metadata));
+            }
+            for (_, child) in entries {
+                collect_content_candidates(child, depth + 1, candidates);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_content_candidates(child, depth + 1, candidates);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_identity_fields(value: &Value) -> bool {
+    if !matches!(value, Value::Map(_)) {
+        return false;
+    }
+    [
+        "sender_nick",
+        "receiver_nick",
+        "senderNick",
+        "receiverNick",
+        "sender",
+        "receiver",
+        "fromUser",
+        "toUser",
+        "from",
+        "to",
+    ]
+    .iter()
+    .any(|key| value.get(&Value::Str((*key).to_string())).is_some())
+}
+
+fn find_identity_metadata(value: &Value) -> Option<Value> {
+    find_identity_metadata_at(value, 0)
+}
+
+fn find_identity_metadata_at(value: &Value, depth: usize) -> Option<Value> {
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        Value::Map(entries) => {
+            if has_identity_fields(value) {
+                return Some(value.clone());
+            }
+            for (_, child) in entries {
+                if let Some(found) = find_identity_metadata_at(child, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for child in items {
+                if let Some(found) = find_identity_metadata_at(child, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_field<'a>(value: &'a Value, key: &str, depth: usize) -> Option<&'a Value> {
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        Value::Map(entries) => {
+            for (candidate, field) in entries {
+                if candidate.as_str() == Some(key) {
+                    return Some(field);
+                }
+            }
+            for (_, child) in entries {
+                if let Some(found) = find_field(child, key, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for child in items {
+                if let Some(found) = find_field(child, key, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_string_matching<F>(value: &Value, predicate: &F, depth: usize) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        Value::Str(candidate) => {
+            let trimmed = candidate.trim();
+            (!trimmed.is_empty() && predicate(trimmed)).then(|| trimmed.to_string())
+        }
+        Value::Map(entries) => {
+            for (_, child) in entries {
+                if let Some(found) = find_string_matching(child, predicate, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for child in items {
+                if let Some(found) = find_string_matching(child, predicate, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Str(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Int(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn identity_nick(scopes: &[&Value], side: &str) -> Option<String> {
+    let direct_keys: &[&str] = if side == "sender" {
+        &[
+            "sender_nick",
+            "senderNick",
+            "sender_nickname",
+            "senderName",
+            "from_nick",
+            "fromNick",
+        ]
+    } else {
+        &[
+            "receiver_nick",
+            "receiverNick",
+            "receiver_nickname",
+            "receiverName",
+            "to_nick",
+            "toNick",
+        ]
+    };
+    for scope in scopes {
+        for key in direct_keys {
+            if let Some(value) = find_field(scope, key, 0).and_then(value_text) {
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    let side_keys: &[&str] = if side == "sender" {
+        &["sender", "fromUser", "from"]
+    } else {
+        &["receiver", "toUser", "to"]
+    };
+    for scope in scopes {
+        for key in side_keys {
+            let Some(field) = find_field(scope, key, 0) else {
+                continue;
+            };
+            if let Some(text) = field.as_str() {
+                if !text.trim().is_empty() {
+                    return Some(text.trim().to_string());
+                }
+            }
+            for nick_key in [
+                "nick",
+                "nickName",
+                "nickname",
+                "displayName",
+                "name",
+                "targetNick",
+                "target_nick",
+                "userNick",
+            ] {
+                if let Some(text) = field
+                    .get(&Value::Str(nick_key.to_string()))
+                    .and_then(Value::as_str)
+                {
+                    if !text.trim().is_empty() {
+                        return Some(text.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn target_id_from_scopes(scopes: &[&Value], keys: &[&str]) -> Option<String> {
+    for scope in scopes {
+        if let Some(id) = target_id(scope, keys) {
+            return Some(id);
+        }
+        for key in keys {
+            if let Some(field) = find_field(scope, key, 0) {
+                if let Some(id) = parse_target_value(field) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_target_value(field: &Value) -> Option<String> {
+    if let Some(text) = field.as_str() {
+        if !text.trim().is_empty() {
+            return Some(text.trim().to_string());
+        }
+    }
+    if let Some(number) = field.as_i64() {
+        if number > 0 {
+            return Some(number.to_string());
+        }
+    }
+    for id_key in ["targetId", "target_id", "userId", "user_id", "id"] {
+        if let Some(id) = field.get(&Value::Str(id_key.to_string())) {
+            if let Some(text) = id.as_str() {
+                if !text.trim().is_empty() {
+                    return Some(text.trim().to_string());
+                }
+            } else if let Some(number) = id.as_i64() {
+                if number > 0 {
+                    return Some(number.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn conversation_parties(conversation_id: &str) -> (Option<String>, Option<String>) {
+    let main = conversation_id
+        .split(['#', '@'])
+        .next()
+        .unwrap_or(conversation_id);
+    let Some((buyer, rest)) = main.split_once(".1-") else {
+        return (None, None);
+    };
+    let buyer = buyer.trim();
+    let seller = rest.split('.').next().unwrap_or(rest).trim();
+    let is_numeric = |value: &str| {
+        !value.is_empty() && value.chars().all(|character| character.is_ascii_digit())
+    };
+    (
+        is_numeric(buyer).then(|| buyer.to_string()),
+        is_numeric(seller).then(|| seller.to_string()),
+    )
 }
 
 /// Remove nickname decoration and return the bare Ali account when possible.
@@ -375,6 +912,10 @@ mod tests {
                     output.extend_from_slice(&value.to_be_bytes());
                 }
             },
+            Value::Float(value) => {
+                output.push(0xcb);
+                output.extend_from_slice(&value.to_be_bytes());
+            }
             Value::Str(value) => {
                 let bytes = value.as_bytes();
                 if bytes.len() <= 31 {
@@ -573,6 +1114,149 @@ mod tests {
         assert_eq!(
             clean_ali_id(Some("cntaobaotb940472610424")),
             Some("tb940472610424".to_string())
+        );
+    }
+    #[test]
+    fn parses_alternative_outbound_content_layout_and_push_type() {
+        let mut config = config();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        let metadata = map(vec![
+            (string("sender_nick"), string("cntaobao谢罗123456789:七月")),
+            (
+                string("receiver_nick"),
+                string("cntaobao王恒tttttytttyyyhu"),
+            ),
+        ]);
+        let content_root = map(vec![
+            (Value::Int(1), string("手动回复：可以的")),
+            (Value::Int(2), metadata),
+        ]);
+        let body = map(vec![
+            (
+                Value::Int(2),
+                string("2137041532.1-3074455331.1#11001@cntaobao"),
+            ),
+            (Value::Int(3), string("1794704327470001.PNM")),
+            (Value::Int(5), Value::Float(1_794_704_327_470.0)),
+            (Value::Int(6), content_root),
+            (
+                Value::Int(10),
+                map(vec![(string("pushMsgType"), string("bc_chat_send"))]),
+            ),
+        ]);
+        let mut buffer = Vec::new();
+        encode_value(
+            &mut buffer,
+            &Value::Map(vec![
+                (Value::Int(1), body),
+                (Value::Int(2), string("extra")),
+            ]),
+        );
+
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("alternative outbound layout should parse");
+
+        assert!(event.is_operator_message());
+        assert_eq!(
+            event.payload.buyer_id.as_deref(),
+            Some("王恒tttttytttyyyhu")
+        );
+        assert_eq!(
+            event.payload.message.as_ref().unwrap().text,
+            "手动回复：可以的"
+        );
+    }
+
+    #[test]
+    fn infers_outbound_direction_from_targets_without_nicks() {
+        let mut config = config();
+        let metadata = map(vec![
+            (
+                string("sender"),
+                map(vec![(string("targetId"), string("2223362706600"))]),
+            ),
+            (
+                string("receiver"),
+                map(vec![(string("targetId"), string("2218407736478"))]),
+            ),
+        ]);
+        let content = map(vec![
+            (Value::Int(1), string("已为您备注")),
+            (Value::Int(2), metadata),
+        ]);
+        let buffer = payload_with_content(content);
+
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("target-only outbound event should parse");
+
+        assert!(event.is_operator_message());
+        assert_eq!(event.payload.buyer_id.as_deref(), Some("2218407736478"));
+    }
+
+    #[test]
+    fn falls_back_to_conversation_parties_when_identity_metadata_missing() {
+        let mut config = config();
+        let content = map(vec![
+            (Value::Int(1), string("买家侧消息")),
+            (Value::Int(2), map(vec![])),
+        ]);
+        let buffer = payload_with_content(content);
+
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("conversation fallback event should parse");
+
+        assert!(!event.is_operator_message());
+        assert_eq!(event.payload.buyer_id.as_deref(), Some("2223047093745"));
+    }
+
+    #[test]
+    fn scan_buffer_finds_variant_envelope_via_pnm_anchor() {
+        let mut config = config();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        config.signature_text = String::new();
+        let metadata = map(vec![
+            (string("sender_nick"), string("cntaobao谢罗123456789:七月")),
+            (
+                string("receiver_nick"),
+                string("cntaobao王恒tttttytttyyyhu"),
+            ),
+        ]);
+        let content_root = map(vec![
+            (Value::Int(1), string("通过锚点发现的手动回复")),
+            (Value::Int(2), metadata),
+        ]);
+        let body = map(vec![
+            (
+                Value::Int(2),
+                string("2137041532.1-3074455331.1#11001@cntaobao"),
+            ),
+            (Value::Int(3), string("1794704327470002.PNM")),
+            (Value::Int(5), Value::Int(1_794_704_327_471)),
+            (Value::Int(6), content_root),
+            (
+                Value::Int(10),
+                map(vec![(string("pushMsgType"), string("bc_chat_send"))]),
+            ),
+        ]);
+        let mut buffer = Vec::new();
+        encode_value(
+            &mut buffer,
+            &Value::Map(vec![
+                (Value::Int(1), body),
+                (Value::Int(2), string("extra")),
+            ]),
+        );
+        let seen = crate::normalize::dedup::SeenCache::new(100);
+        let mut events = Vec::new();
+        crate::memory::patterns::scan_buffer(&mut config, &seen, &buffer, 0x1000, &mut events);
+
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_operator_message());
+        assert_eq!(
+            events[0].payload.message.as_ref().unwrap().text,
+            "通过锚点发现的手动回复"
         );
     }
 }

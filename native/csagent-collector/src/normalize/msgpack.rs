@@ -6,6 +6,7 @@ pub enum Value {
     Nil,
     Bool(bool),
     Int(i64),
+    Float(f64),
     Str(String),
     Bin(Vec<u8>),
     Array(Vec<Value>),
@@ -47,6 +48,11 @@ impl Value {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(value) => Some(*value),
+            Value::Float(value)
+                if value.is_finite() && *value >= i64::MIN as f64 && *value <= i64::MAX as f64 =>
+            {
+                Some(*value as i64)
+            }
             _ => None,
         }
     }
@@ -86,6 +92,31 @@ fn decode_at(buffer: &[u8], offset: usize, depth: usize) -> Result<(Value, usize
             let length = be_u32(buffer, &mut cursor)?;
             Value::Bin(decode_bytes(buffer, &mut cursor, length as usize)?)
         }
+        0xc7 => {
+            let length = next_byte(buffer, &mut cursor)? as usize;
+            skip_ext(buffer, &mut cursor, length)?;
+            Value::Nil
+        }
+        0xc8 => {
+            let length = be_u16(buffer, &mut cursor)? as usize;
+            skip_ext(buffer, &mut cursor, length)?;
+            Value::Nil
+        }
+        0xc9 => {
+            let length = be_u32(buffer, &mut cursor)? as usize;
+            skip_ext(buffer, &mut cursor, length)?;
+            Value::Nil
+        }
+        0xca => {
+            let raw = decode_bytes(buffer, &mut cursor, 4)?;
+            let bytes: [u8; 4] = raw.try_into().map_err(|_| DecodeError::UnexpectedEnd)?;
+            Value::Float(f32::from_be_bytes(bytes) as f64)
+        }
+        0xcb => {
+            let raw = decode_bytes(buffer, &mut cursor, 8)?;
+            let bytes: [u8; 8] = raw.try_into().map_err(|_| DecodeError::UnexpectedEnd)?;
+            Value::Float(f64::from_be_bytes(bytes))
+        }
         0xcc => Value::Int(next_byte(buffer, &mut cursor)? as i64),
         0xcd => Value::Int(be_u16(buffer, &mut cursor)? as i64),
         0xce => Value::Int(be_u32(buffer, &mut cursor)? as i64),
@@ -94,6 +125,11 @@ fn decode_at(buffer: &[u8], offset: usize, depth: usize) -> Result<(Value, usize
         0xd1 => Value::Int(be_u16(buffer, &mut cursor)? as i16 as i64),
         0xd2 => Value::Int(be_u32(buffer, &mut cursor)? as i32 as i64),
         0xd3 => Value::Int(be_u64(buffer, &mut cursor)? as i64),
+        0xd4..=0xd8 => {
+            let length = 1usize << (code - 0xd4);
+            skip_ext(buffer, &mut cursor, length)?;
+            Value::Nil
+        }
         0xd9 => {
             let length = next_byte(buffer, &mut cursor)? as usize;
             Value::Str(decode_string(buffer, &mut cursor, length)?)
@@ -176,6 +212,12 @@ fn decode_bytes(buffer: &[u8], cursor: &mut usize, length: usize) -> Result<Vec<
     Ok(bytes)
 }
 
+fn skip_ext(buffer: &[u8], cursor: &mut usize, length: usize) -> Result<(), DecodeError> {
+    let _type_code = next_byte(buffer, cursor)?;
+    let _ = decode_bytes(buffer, cursor, length)?;
+    Ok(())
+}
+
 fn next_byte(buffer: &[u8], cursor: &mut usize) -> Result<u8, DecodeError> {
     let byte = *buffer.get(*cursor).ok_or(DecodeError::UnexpectedEnd)?;
     *cursor += 1;
@@ -217,5 +259,20 @@ mod tests {
     fn rejects_excessive_nesting() {
         let buffer = vec![0x91u8; 100];
         assert!(matches!(decode(&buffer, 0), Err(DecodeError::DepthLimit)));
+    }
+
+    #[test]
+    fn decodes_floats_and_skips_extension_values() {
+        let mut buffer = vec![0x82, 0x01, 0xcb];
+        buffer.extend_from_slice(&1_794_704_327_470.0f64.to_be_bytes());
+        buffer.extend_from_slice(&[0x02, 0xd6, 0x01, 1, 2, 3, 4]);
+        let (value, consumed) = decode(&buffer, 0).expect("decode");
+
+        assert_eq!(consumed, buffer.len());
+        assert_eq!(
+            value.get(&Value::Int(1)).and_then(Value::as_i64),
+            Some(1_794_704_327_470)
+        );
+        assert_eq!(value.get(&Value::Int(2)), Some(&Value::Nil));
     }
 }
