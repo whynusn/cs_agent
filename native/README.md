@@ -15,7 +15,7 @@
 
 | 数据 | 来源 | 实现要点 |
 | --- | --- | --- |
-| 买家消息 | `AliWorkbench` 主进程私有堆的 msgpack 聊天记录 | 扫描所有匹配的千牛进程（多开/多账号），按 PID 独立维护热窗口、页哈希、去重与身份；冷启动全量扫描所有可读私有区域（最小 64KB）；保留最多 6 个热窗口；64KB 页哈希跳过未变化页；周期全量恢复扫描；从 mid 派生 `event_id` |
+| 买家消息 | `AliWorkbench` 主进程私有堆的 msgpack 聊天记录 | 扫描所有匹配的千牛进程（多开/多账号），按 PID 独立维护热/温窗口、页哈希、去重与身份；冷启动全量扫描所有可读私有区域（最小 64KB）；热窗口围绕命中地址取小窗口（默认上限 512KB，最多 6 个）；温区轮扫 + 新区域变化即时扫描；周期全量恢复扫描默认 60s；从 mid 派生 `event_id` |
 | 订单/物流事实 | 内存中的 `reception.detail.get` 响应 | 解析 `tradeSimpleList[]`、`bizOrderId`、`logisticsStatus`/`payStatus`、`modifiedTime`、买家映射；支持 `seller_id` 配置与学习；只输出白名单字段 |
 | 订单卡片 | `AliRender` 进程内存中的 `trade.query` JSONP 响应 | 后台 renderer 扫描线程（默认开启、默认间隔 15s）；请求-响应通过 `callback + encryptId/securityBuyerUid` 绑定；支持 UTF-8/UTF-16、pending 缓存、回调复用按 `t` 选新；只输出金额、商品项、付款/创建时间等白名单字段 |
 | 图片附件 | 聊天记录中的附件 | 采集附件元数据与清理后的 URL（不下载图片字节）；控制台/手工可上传到 `POST /v1/attachments/{att_id}` |
@@ -23,7 +23,8 @@
 
 ### 1.2 触发与调度
 
-- 内存热区扫描按快速档（默认 250ms）/ 慢速档（5s）自适应；
+- 内存扫描按快速档（默认 250ms）/ 慢速档（默认 2s）自适应；热区 + 温区轮扫，新出现/增长的内存区域约 1s 内检测并立即扫描；
+- 全量恢复扫描默认 60s，保留页哈希缓存，只解析变化块；
 - UIA、可选文件模式（`[file] paths`）与可选 UDP 端口可立即唤醒扫描；
 - 目标进程重启或热区失效时执行全量扫描并重新选区；多开时每个千牛 PID 独立选区、独立身份发现，进程退出后清理对应状态；
 - 单实例命名互斥锁基于 `collector.id`，防止计划任务拉起重复实例；
@@ -52,9 +53,10 @@
 - 心跳 `POST /v1/platform/collectors/heartbeat` 上报版本、计数、内存扫描统计、renderer 与 UIA 状态，以及每个千牛进程的 PID、账号、店铺和扫描摘要；
 - 单条投递保证一个坏事件不会毒化整批。
 
-### 1.5 安装
+### 1.5 安装与更新
 
-- 独立采集器：运行 `install-collector.cmd`，复制到 `%LOCALAPPDATA%\CsAgent\native-collector`，写入 `collector.ini`，注册每分钟交互式计划任务 `CS Agent Qianniu Collector` 并立即启动；`shop_id` 可留空，由服务端 collector token 绑定店铺；`uninstall-collector.cmd` 停止并移除任务。
+- **推荐：双击 `csagent-collector-setup-<version>-win-x64.exe`**。安装/更新到 `%LOCALAPPDATA%\CsAgent\native-collector`，停止旧进程后原地替换 `csagent-collector.exe`，保留已有 `collector.ini`（不存在时从示例生成），幂等更新每分钟交互式计划任务 `CS Agent Qianniu Collector` 并立即启动采集器；支持静默参数 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。卸载会停止进程并移除计划任务，保留 `collector.ini` 和日志。
+- 无安装包时仍可用 `install-collector.cmd` 首次安装、`uninstall-collector.cmd` 停止并移除任务；`shop_id` 可留空，由服务端 collector token 绑定店铺。
 - 随 agent 一起运行：桌面双击 `run-all.vbs`（无空控制台窗口）；`run-all.cmd` 用于控制台诊断；`stop-all.cmd` 停止。
 
 ---
@@ -132,7 +134,7 @@
 1. 把打包目录复制到客服机（或通过 `scripts/deploy-windows.sh` 部署到 Windows VM）；
 2. 桌面双击 `run-all.vbs` 启动两个进程（避免空控制台窗口）；
 3. `run-all.cmd` 仅用于控制台诊断；`stop-all.cmd` 停止；
-4. 采集器单独部署时使用 `install-collector.cmd` / `uninstall-collector.cmd`；
+4. 采集器单独部署/升级优先双击 `csagent-collector-setup-<version>-win-x64.exe`；无安装包时使用 `install-collector.cmd` / `uninstall-collector.cmd`；
 5. 跨机部署时设置 `CS_AGENT_RELAY_URL` 指向决策服务端；单机联调指向本机服务端；
 6. 经 ssh `Start-Process` 启动的进程会随 ssh 会话关闭被回收，请使用计划任务或桌面双击启动。
 
@@ -149,7 +151,7 @@ cd native
 CI（`.github/workflows/ci.yml`）：
 
 - Linux：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；
-- Windows（`windows-2022`）：`cargo test --workspace`（覆盖 `#[cfg(windows)]`）、MSVC release 构建、`package-windows.ps1` 打包、`capture-overlay-preview.ps1` 生成悬浮窗预览截图产物。
+- Windows（`windows-2022`）：`cargo test --workspace`（覆盖 `#[cfg(windows)]`）、MSVC release 构建、`package-windows.ps1` 生成版本化 zip + Inno Setup 安装/更新 exe + SHA-256 校验文件、`verify-windows-installer.ps1` 静默验证安装/幂等更新/卸载、`capture-overlay-preview.ps1` 生成悬浮窗预览截图产物。
 
 契约测试：`csagent-proto/tests/contract_schemas.rs` 用 `include_str!` 引入 `schemas/v1` 与共享 fixture（`tests/fixtures/qianniu_events.jsonl`），与 Python 侧校验共同保证协议不漂移。
 

@@ -148,15 +148,30 @@ jobs:
       - name: Build release executables (MSVC)
         run: cargo build --release --target x86_64-pc-windows-msvc -p csagent-proto -p csagent-agent -p csagent-collector -p csagent-server
 
-      - name: Package Windows distribution zip
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $existing = @(Get-ChildItem -Path (Join-Path "$env:ProgramFiles" "Inno Setup*\ISCC.exe"), (Join-Path "${env:ProgramFiles(x86)}" "Inno Setup*\ISCC.exe") -ErrorAction SilentlyContinue)
+          if ($existing.Count -eq 0) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package Windows distribution zip and installer
         shell: pwsh
         run: ./scripts/package-windows.ps1
+
+      - name: Verify Windows installer (install, idempotent update, uninstall)
+        shell: pwsh
+        run: ./scripts/verify-windows-installer.ps1
 
       - name: Upload Windows package artifact
         uses: actions/upload-artifact@v4
         with:
           name: csagent-native-win-x64
-          path: native/dist/*.zip
+          path: |
+            native/dist/*.zip
+            native/dist/*.exe
+            native/dist/*.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -214,6 +229,8 @@ jobs:
         with:
           files: |
             dist/*.zip
+            dist/*.exe
+            dist/*.sha256
             dist-linux/csagent-server-linux-x64
             dist-win-server/csagent-server.exe
           generate_release_notes: true

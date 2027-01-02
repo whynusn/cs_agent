@@ -60,11 +60,11 @@ if "%OPERATOR%"=="" set OPERATOR=%USERNAME%
   echo signature_text =
   echo json_parser_enabled = true
   echo fast_interval_ms = 250
-  echo slow_interval_ms = 5000
-  echo full_interval_ms = 15000
+  echo slow_interval_ms = 2000
+  echo full_interval_ms = 60000
   echo fast_hold_ms = 30000
   echo max_chunk_bytes = 8388608
-  echo max_hot_window_bytes = 4194304
+  echo max_hot_window_bytes = 524288
   echo max_events_per_full_scan = 2000
   echo max_seen_events = 100000
   echo.
