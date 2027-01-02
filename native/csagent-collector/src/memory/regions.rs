@@ -25,8 +25,8 @@ use crate::normalize::dedup::SeenCache;
 use super::patterns::scan_buffer;
 
 const MIB: usize = 1024 * 1024;
-const MAX_RENDERER_REGION_BYTES: usize = 64 * MIB;
-const MAX_MEMORY_REGION_BYTES: usize = 64 * MIB;
+const MAX_RENDERER_REGION_BYTES: usize = 1024 * MIB;
+const MAX_MEMORY_REGION_BYTES: usize = 8 * MIB;
 /// Real Qianniu chat records live in sub-megabyte private heap regions
 /// (measured 184-296 KB on the VM); a 1 MB floor silently skips them.
 const MIN_REGION_BYTES: usize = 64 * 1024;
@@ -271,8 +271,24 @@ pub(super) fn read_and_scan(
         let hash = page_hash(&buffer[..valid]);
         if page_hashes.get(&chunk_key) != Some(&hash) {
             page_hashes.insert(chunk_key, hash);
-            scan_buffer(config, seen, &buffer[..valid], chunk_key as u64, events);
-            scanned = true;
+            if might_contain_scan_data(&buffer[..valid], &config.signature_text) {
+                let before_events = events.len();
+                let scan_started = std::time::Instant::now();
+                scan_buffer(config, seen, &buffer[..valid], chunk_key as u64, events);
+                let elapsed_ms = scan_started.elapsed().as_millis() as u64;
+                if elapsed_ms >= 1_000 {
+                    crate::logging::warn(
+                        "memory.slow_chunk_scan",
+                        &[
+                            ("address", &format!("{chunk_key:016x}")),
+                            ("bytes", &valid.to_string()),
+                            ("elapsed_ms", &elapsed_ms.to_string()),
+                            ("new_events", &(events.len() - before_events).to_string()),
+                        ],
+                    );
+                }
+                scanned = true;
+            }
         }
         let advance = valid.saturating_sub(overlap);
         offset += advance;
@@ -281,6 +297,29 @@ pub(super) fn read_and_scan(
         }
     }
     scanned
+}
+
+fn might_contain_scan_data(buffer: &[u8], signature: &str) -> bool {
+    let signature = signature.trim();
+    if !signature.is_empty() && memchr::memmem::find(buffer, signature.as_bytes()).is_some() {
+        return true;
+    }
+    const MARKERS: [&[u8]; 10] = [
+        b".PNM",
+        b".\0P\0N\0M\0",
+        b"@cntaobao",
+        br#""mid""#,
+        br#""orderId""#,
+        b"tradeSimpleList",
+        b"longNick",
+        b"qn_login_records",
+        b"sender_nick",
+        b"receiver_nick",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| memchr::memmem::find(buffer, marker).is_some())
+        || memchr::memmem::find(buffer, &super::patterns::MESSAGE_PACK_SIGNATURE).is_some()
 }
 
 pub(super) fn region_hits(events: &[PlatformEvent], region_base: u64) -> Option<RegionHits> {

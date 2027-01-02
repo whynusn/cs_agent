@@ -2,16 +2,16 @@
 ; Built by native/scripts/package-windows.ps1 via Inno Setup 6 (ISCC.exe).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.4"
+  #define AppVersion "0.1.5"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\csagent-native-0.1.4-win-x64"
+  #define SourceDir "..\dist\csagent-native-0.1.5-win-x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "csagent-collector-setup-0.1.4-win-x64"
+  #define OutputBaseFilename "csagent-collector-setup-0.1.5-win-x64"
 #endif
 
 [Setup]
@@ -90,9 +90,9 @@ begin
   Changed := False;
   for I := 0 to GetArrayLength(Lines) - 1 do
   begin
-    if Trim(Lines[I]) = 'renderer_max_processes = 1' then
+    if Trim(Lines[I]) = 'renderer_max_processes = 4' then
     begin
-      Lines[I] := 'renderer_max_processes = 4';
+      Lines[I] := 'renderer_max_processes = 1';
       Changed := True;
     end;
   end;

@@ -11,6 +11,8 @@ pub struct Metrics {
     hot_scans: AtomicU64,
     throttled_scan_cycles: AtomicU64,
     parse_hits: AtomicU64,
+    msgpack_candidates: AtomicU64,
+    json_candidates: AtomicU64,
     msgpack_parse_hits: AtomicU64,
     json_parse_hits: AtomicU64,
     signature_parse_hits: AtomicU64,
@@ -27,6 +29,10 @@ pub struct Metrics {
     scan_duration_ms: AtomicU64,
     full_scan_duration_ms: AtomicU64,
     hot_scan_duration_ms: AtomicU64,
+    identity_scan_ms: AtomicU64,
+    fact_scan_ms: AtomicU64,
+    msgpack_scan_ms: AtomicU64,
+    json_scan_ms: AtomicU64,
 }
 
 static METRICS: OnceLock<Metrics> = OnceLock::new();
@@ -59,6 +65,26 @@ impl Metrics {
         }
     }
 
+    /// Reset per-scan phase timing accumulators.
+    pub fn reset_scan_phases(&self) {
+        self.identity_scan_ms.store(0, Ordering::Relaxed);
+        self.fact_scan_ms.store(0, Ordering::Relaxed);
+        self.msgpack_scan_ms.store(0, Ordering::Relaxed);
+        self.json_scan_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Add elapsed time to one scan phase.
+    pub fn add_scan_phase_ms(&self, phase: &str, duration_ms: u64) {
+        let counter = match phase {
+            "identity" => &self.identity_scan_ms,
+            "fact" => &self.fact_scan_ms,
+            "msgpack" => &self.msgpack_scan_ms,
+            "json" => &self.json_scan_ms,
+            _ => return,
+        };
+        counter.fetch_add(duration_ms, Ordering::Relaxed);
+    }
+
     /// Record a scan skipped because the delivery queue is full.
     pub fn record_throttled_scan(&self) {
         self.throttled_scan_cycles.fetch_add(1, Ordering::Relaxed);
@@ -73,6 +99,16 @@ impl Metrics {
             "memory_signature" => self.signature_parse_hits.fetch_add(1, Ordering::Relaxed),
             _ => self.other_parse_hits.fetch_add(1, Ordering::Relaxed),
         };
+    }
+
+    /// Record candidate parse attempts for one scan pass.
+    pub fn record_msgpack_candidates(&self, count: u64) {
+        self.msgpack_candidates.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Record JSON candidate parse attempts for one scan pass.
+    pub fn record_json_candidates(&self, count: u64) {
+        self.json_candidates.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Record a newly discovered event before deduplication.
@@ -129,6 +165,8 @@ impl Metrics {
             "hot_scans": self.hot_scans.load(Ordering::Relaxed),
             "throttled_scan_cycles": self.throttled_scan_cycles.load(Ordering::Relaxed),
             "parse_hits": self.parse_hits.load(Ordering::Relaxed),
+            "msgpack_candidates": self.msgpack_candidates.load(Ordering::Relaxed),
+            "json_candidates": self.json_candidates.load(Ordering::Relaxed),
             "parse_hit_sources": {
                 "memory_msgpack": self.msgpack_parse_hits.load(Ordering::Relaxed),
                 "memory_json": self.json_parse_hits.load(Ordering::Relaxed),
@@ -147,6 +185,12 @@ impl Metrics {
             "last_scan_duration_ms": self.scan_duration_ms.load(Ordering::Relaxed),
             "last_full_scan_duration_ms": self.full_scan_duration_ms.load(Ordering::Relaxed),
             "last_hot_scan_duration_ms": self.hot_scan_duration_ms.load(Ordering::Relaxed),
+            "scan_phase_ms": {
+                "identity": self.identity_scan_ms.load(Ordering::Relaxed),
+                "fact": self.fact_scan_ms.load(Ordering::Relaxed),
+                "msgpack": self.msgpack_scan_ms.load(Ordering::Relaxed),
+                "json": self.json_scan_ms.load(Ordering::Relaxed),
+            },
         })
     }
 }
@@ -162,6 +206,8 @@ mod tests {
         metrics.record_parse_hit("memory_json");
         metrics.record_parse_hit("memory_signature");
         metrics.record_parse_hit("custom");
+        metrics.record_msgpack_candidates(2);
+        metrics.record_json_candidates(5);
         metrics.record_queue_length(3);
         metrics.record_queue_length(1);
 
@@ -171,6 +217,8 @@ mod tests {
         assert_eq!(snapshot["parse_hit_sources"]["memory_json"], 1);
         assert_eq!(snapshot["parse_hit_sources"]["memory_signature"], 1);
         assert_eq!(snapshot["parse_hit_sources"]["other"], 1);
+        assert_eq!(snapshot["msgpack_candidates"], 2);
+        assert_eq!(snapshot["json_candidates"], 5);
         assert_eq!(snapshot["queue_high_watermark"], 3);
     }
 }

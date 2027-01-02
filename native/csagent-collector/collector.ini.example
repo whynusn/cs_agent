@@ -33,7 +33,7 @@ renderer_enabled = true
 renderer_process_names = AliRender
 renderer_scan_interval_ms = 15000
 # Only renderer processes active since the previous scan are scanned.
-renderer_max_processes = 4
+renderer_max_processes = 1
 # Limit memory target processes per cycle (largest working sets first).
 max_processes = 6
 signature_text =

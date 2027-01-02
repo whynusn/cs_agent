@@ -62,7 +62,7 @@ const MAX_HOT_REGIONS: usize = 6;
 #[cfg(windows)]
 const MAX_WARM_REGIONS: usize = 12;
 #[cfg(windows)]
-const MAX_MEMORY_REGION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MEMORY_REGION_BYTES: usize = usize::MAX;
 #[cfg(windows)]
 const WARM_SCANS_PER_CYCLE: usize = 2;
 #[cfg(windows)]

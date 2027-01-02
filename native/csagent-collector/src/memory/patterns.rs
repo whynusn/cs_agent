@@ -32,6 +32,7 @@ static SIGNATURE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Reset per-scan diagnostic counters.
 pub fn reset_stats() {
+    metrics::global().reset_scan_phases();
     MSGPACK_CANDIDATES.store(0, Ordering::Relaxed);
     MSGPACK_EVENTS.store(0, Ordering::Relaxed);
     JSON_CANDIDATES.store(0, Ordering::Relaxed);
@@ -101,7 +102,9 @@ pub fn scan_buffer(
     base_address: u64,
     events: &mut Vec<PlatformEvent>,
 ) {
+    let identity_started = std::time::Instant::now();
     identity::scan_buffer(config, buffer);
+    metrics::global().add_scan_phase_ms("identity", identity_started.elapsed().as_millis() as u64);
     if events.len() >= config.max_events_per_scan {
         return;
     }
@@ -130,12 +133,13 @@ pub fn scan_buffer(
         return;
     }
 
+    let fact_started = std::time::Instant::now();
     let mut fact_attempts = 0usize;
     for pattern in ORDER_FACT_SIGNATURES {
-        let positions = find_all_limited(buffer, pattern, 128);
+        let positions = find_all_limited(buffer, pattern, 32);
         JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
         for index in positions {
-            if fact_attempts >= 128 {
+            if fact_attempts >= 32 {
                 break;
             }
             fact_attempts += 1;
@@ -160,10 +164,10 @@ pub fn scan_buffer(
     }
 
     for pattern in ORDER_FACT_UTF16_SIGNATURES {
-        let positions = find_all_limited(buffer, pattern, 128);
+        let positions = find_all_limited(buffer, pattern, 32);
         JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
         for index in positions {
-            if fact_attempts >= 128 {
+            if fact_attempts >= 32 {
                 break;
             }
             fact_attempts += 1;
@@ -187,6 +191,7 @@ pub fn scan_buffer(
         }
     }
 
+    metrics::global().add_scan_phase_ms("fact", fact_started.elapsed().as_millis() as u64);
     scan_message_records(config, seen, buffer, base_address, events);
 }
 
@@ -215,9 +220,17 @@ fn scan_message_records(
     base_address: u64,
     events: &mut Vec<PlatformEvent>,
 ) {
+    let msgpack_started = std::time::Instant::now();
     let msgpack_positions = find_msgpack_candidates(buffer);
     MSGPACK_CANDIDATES.fetch_add(msgpack_positions.len() as u64, Ordering::Relaxed);
+    metrics::global().record_msgpack_candidates(msgpack_positions.len() as u64);
     for (index, limit) in msgpack_positions {
+        let Some(message_id) = quick_message_id(buffer, index, limit) else {
+            continue;
+        };
+        if seen.contains(&format!("qn-{message_id}")) {
+            continue;
+        }
         if let Some(event) =
             parse_message_pack(config, buffer, index, limit, base_address + index as u64)
         {
@@ -235,6 +248,8 @@ fn scan_message_records(
         }
     }
 
+    metrics::global().add_scan_phase_ms("msgpack", msgpack_started.elapsed().as_millis() as u64);
+    let json_started = std::time::Instant::now();
     let mut json_candidates: Vec<(usize, bool, bool)> = Vec::new();
     for (pattern, utf16, require_envelope) in [
         (JSON_SID_SIGNATURE, false, true),
@@ -253,6 +268,7 @@ fn scan_message_records(
     json_candidates.dedup_by_key(|(index, utf16, _)| (*utf16, *index));
     json_candidates.truncate(1024);
     JSON_CANDIDATES.fetch_add(json_candidates.len() as u64, Ordering::Relaxed);
+    metrics::global().record_json_candidates(json_candidates.len() as u64);
     for (index, utf16, require_envelope) in json_candidates {
         if events.len() >= config.max_events_per_scan {
             break;
@@ -282,15 +298,27 @@ fn scan_message_records(
 
     if events.len() < config.max_events_per_scan {
         let mut anchors = 0usize;
-        for anchor in find_all_limited(buffer, b".PNM", 512) {
-            if anchors >= 512 {
+        for anchor in find_all_limited(buffer, b".PNM", 128) {
+            if anchors >= 128 {
                 break;
             }
             let start = anchor.saturating_sub(512);
             let stop = buffer.len().min(anchor + 512);
             let window = &buffer[start..stop];
-            if !window.contains(&b'{') || !window.contains(&b'"') {
+            if !window.contains(&b'{')
+                || !window.contains(&b'"')
+                || !window_has_json_mid_marker(window, false)
+            {
                 continue;
+            }
+            if let Some(message_id) = quick_message_id(
+                buffer,
+                anchor.saturating_sub(96),
+                (anchor + 4).min(buffer.len()),
+            ) {
+                if seen.contains(&format!("qn-{message_id}")) {
+                    continue;
+                }
             }
             anchors += 1;
             JSON_CANDIDATES.fetch_add(1, Ordering::Relaxed);
@@ -320,14 +348,17 @@ fn scan_message_records(
 
     if events.len() < config.max_events_per_scan {
         let mut anchors = 0usize;
-        for anchor in find_all_limited(buffer, b".\0P\0N\0M\0", 256) {
-            if anchors >= 256 {
+        for anchor in find_all_limited(buffer, b".\0P\0N\0M\0", 64) {
+            if anchors >= 64 {
                 break;
             }
             let start = anchor.saturating_sub(1024);
             let stop = buffer.len().min(anchor + 1024);
             let window = &buffer[start..stop];
-            if !window.contains(&b'{') || !window.contains(&b'"') {
+            if !window.contains(&b'{')
+                || !window.contains(&b'"')
+                || !window_has_json_mid_marker(window, true)
+            {
                 continue;
             }
             anchors += 1;
@@ -355,6 +386,7 @@ fn scan_message_records(
             }
         }
     }
+    metrics::global().add_scan_phase_ms("json", json_started.elapsed().as_millis() as u64);
 }
 
 fn accept_event(seen: &SeenCache, event: PlatformEvent, events: &mut Vec<PlatformEvent>) {
@@ -450,6 +482,30 @@ fn dotnet_ticks_to_rfc3339(ticks: i64) -> Option<String> {
     Some(csagent_proto::unix_millis_to_rfc3339(milliseconds as u64))
 }
 
+fn quick_message_id(buffer: &[u8], start: usize, end: usize) -> Option<String> {
+    let end = end.min(buffer.len());
+    if start >= end {
+        return None;
+    }
+    let window = &buffer[start..end];
+    let position = memchr::memmem::find(window, b".PNM")?;
+    let id_end = position + 4;
+    let mut id_start = position;
+    while id_start > 0 {
+        let byte = window[id_start - 1];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            id_start -= 1;
+        } else {
+            break;
+        }
+    }
+    let length = id_end - id_start;
+    if length <= 4 || length > 96 {
+        return None;
+    }
+    String::from_utf8(window[id_start..id_end].to_vec()).ok()
+}
+
 fn is_msgpack_map_header(byte: u8) -> bool {
     (0x80..=0x8f).contains(&byte) || byte == 0xde || byte == 0xdf
 }
@@ -457,13 +513,13 @@ fn is_msgpack_map_header(byte: u8) -> bool {
 fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
     let mut positions: Vec<(usize, usize)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for index in find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 4096) {
+    for index in find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 512) {
         if seen.insert(index) {
-            positions.push((index, buffer.len().min(index + 64 * 1024)));
+            positions.push((index, buffer.len().min(index + 32 * 1024)));
         }
     }
     for index in memchr::memchr_iter(0x82, buffer) {
-        if positions.len() >= 4096 {
+        if positions.len() >= 1024 {
             break;
         }
         if index + 6 <= buffer.len()
@@ -474,7 +530,7 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
             && buffer[index + 5] == 0x01
             && seen.insert(index)
         {
-            positions.push((index, buffer.len().min(index + 64 * 1024)));
+            positions.push((index, buffer.len().min(index + 32 * 1024)));
         }
     }
     for pattern in [&b".PNM"[..], &b"@cntaobao"[..]] {
@@ -490,7 +546,7 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
                     && is_msgpack_map_header(buffer[index - 1])
                 {
                     starts.push(index - 1);
-                    if starts.len() >= 6 {
+                    if starts.len() >= 3 {
                         break;
                     }
                 }
@@ -500,7 +556,7 @@ fn find_msgpack_candidates(buffer: &[u8]) -> Vec<(usize, usize)> {
                     break;
                 }
                 if seen.insert(start) {
-                    positions.push((start, buffer.len().min(anchor + 32 * 1024)));
+                    positions.push((start, buffer.len().min(anchor + 16 * 1024)));
                 }
             }
         }
@@ -519,6 +575,17 @@ fn find_all_limited(haystack: &[u8], needle: &[u8], limit: usize) -> Vec<usize> 
     memchr::memmem::find_iter(haystack, needle)
         .take(limit)
         .collect()
+}
+
+fn window_has_json_mid_marker(window: &[u8], utf16: bool) -> bool {
+    if utf16 {
+        return memchr::memmem::find(window, b"m\0i\0d\0").is_some()
+            || memchr::memmem::find(window, b"m\0e\0s\0s\0a\0g\0e\0I\0d\0").is_some()
+            || memchr::memmem::find(window, b"m\0s\0g\0I\0d\0").is_some();
+    }
+    memchr::memmem::find(window, b"\"mid\"").is_some()
+        || memchr::memmem::find(window, b"\"messageId\"").is_some()
+        || memchr::memmem::find(window, b"\"msgId\"").is_some()
 }
 
 fn json_candidate_prefilter(

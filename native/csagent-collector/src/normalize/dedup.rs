@@ -46,6 +46,15 @@ impl SeenCache {
         true
     }
 
+    /// Whether an ID has already been observed.
+    pub fn contains(&self, event_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set
+            .contains(event_id)
+    }
+
     /// Number of IDs currently retained.
     pub fn len(&self) -> usize {
         self.inner

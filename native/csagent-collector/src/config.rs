@@ -106,7 +106,7 @@ impl CollectorConfig {
             renderer_enabled: true,
             renderer_process_names: vec!["AliRender".to_string()],
             renderer_scan_interval_ms: 15_000,
-            renderer_max_processes: 4,
+            renderer_max_processes: 1,
             memory_max_processes: 6,
             signature_text: "QNLKMSG".to_string(),
             json_parser_enabled: true,
@@ -200,7 +200,7 @@ impl CollectorConfig {
             "memory.renderer_max_processes",
             config.renderer_max_processes,
         )
-        .max(1);
+        .clamp(1, 2);
         config.memory_max_processes =
             get_number(&map, "memory.max_processes", config.memory_max_processes).clamp(1, 64);
         config.signature_text = get_string(&map, "memory.signature_text", &config.signature_text);
