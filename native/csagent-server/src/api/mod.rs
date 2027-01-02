@@ -1,13 +1,15 @@
 //! HTTP API surface: health, knowledge, decisions, ingestion, sessions,
 //! overlay delivery and diagnostics.
 
+pub mod chat_ui;
 pub mod decisions;
 pub mod http;
 pub mod knowledge_routes;
 pub mod overlay;
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use csagent_proto::{
     new_id, now_rfc3339, EventBatchRequest, FocusResolveRequest, PlatformEvent, PROTOCOL_VERSION,
@@ -20,12 +22,19 @@ use crate::infra::{AuthConfig, SqliteStore};
 use crate::knowledge::{KnowledgePack, KnowledgeService};
 use crate::workflow::DecisionWorkflow;
 
+#[derive(Debug, Clone)]
+pub struct UiSession {
+    pub username: String,
+    pub expires_at: Instant,
+}
+
 pub struct AppState {
     pub workflow: Arc<DecisionWorkflow>,
     pub store: SqliteStore,
     pub pack: Arc<RwLock<Arc<KnowledgePack>>>,
     pub llm_configured: bool,
     pub auth: AuthConfig,
+    pub ui_sessions: Arc<Mutex<HashMap<String, UiSession>>>,
     pub hub: OverlayHub,
     pub knowledge: KnowledgeService,
     pub push_ttl_secs: u64,
@@ -74,6 +83,7 @@ impl AppState {
             pack: Arc::new(RwLock::new(active_pack)),
             llm_configured,
             auth,
+            ui_sessions: Arc::new(Mutex::new(HashMap::new())),
             hub,
             knowledge,
             push_ttl_secs,
@@ -171,6 +181,192 @@ pub fn authorize_overlay(ctx: &RequestContext, state: &AppState) -> Result<(), (
     }
 }
 
+const UI_SESSION_COOKIE: &str = "csagent_ui_session";
+const UI_SESSION_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn ui_session_cookie(ctx: &RequestContext) -> Option<String> {
+    let header = ctx.header("cookie")?;
+    header
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name.trim() == UI_SESSION_COOKIE).then(|| value.trim().to_string())
+        })
+        .filter(|value| !value.is_empty())
+}
+
+fn ui_session_username(state: &AppState, token: &str) -> Option<String> {
+    let mut sessions = state
+        .ui_sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    sessions.retain(|_, session| session.expires_at > now);
+    sessions
+        .get(token)
+        .filter(|session| session.expires_at > now)
+        .map(|session| session.username.clone())
+}
+
+fn ui_cookie_secure(ctx: &RequestContext) -> bool {
+    ctx.header("x-forwarded-proto")
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+}
+
+pub fn ui_login(ctx: &RequestContext, state: &AppState) -> (u16, Value, String) {
+    let payload: Value = match serde_json::from_str(&ctx.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                400,
+                json!({"error": "invalid login request"}),
+                String::new(),
+            )
+        }
+    };
+    let username = payload
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let password = payload
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if username.is_empty() || password.is_empty() {
+        return (
+            400,
+            json!({"error": "username and password are required"}),
+            String::new(),
+        );
+    }
+    let valid = match state.store.verify_admin(username, password) {
+        Ok(valid) => valid,
+        Err(error) => {
+            return (
+                500,
+                json!({"error": format!("store error: {error}")}),
+                String::new(),
+            )
+        }
+    };
+    if !valid {
+        return (
+            401,
+            json!({"error": "invalid username or password"}),
+            String::new(),
+        );
+    }
+    let session_token = uuid::Uuid::new_v4().to_string();
+    {
+        let mut sessions = state
+            .ui_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        sessions.retain(|_, session| session.expires_at > now);
+        sessions.insert(
+            session_token.clone(),
+            UiSession {
+                username: username.to_string(),
+                expires_at: now + Duration::from_secs(UI_SESSION_TTL_SECS),
+            },
+        );
+    }
+    let secure = if ui_cookie_secure(ctx) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{UI_SESSION_COOKIE}={session_token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={UI_SESSION_TTL_SECS}{secure}"
+    );
+    (
+        200,
+        json!({
+            "authenticated": true,
+            "username": username,
+            "expires_in": UI_SESSION_TTL_SECS
+        }),
+        cookie,
+    )
+}
+
+pub fn ui_logout(ctx: &RequestContext, state: &AppState) -> (u16, Value, String) {
+    if let Some(token) = ui_session_cookie(ctx) {
+        let mut sessions = state
+            .ui_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        sessions.remove(&token);
+    }
+    let secure = if ui_cookie_secure(ctx) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie =
+        format!("{UI_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}");
+    (200, json!({"authenticated": false}), cookie)
+}
+
+fn ui_auth_status(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
+    let username = ui_session_cookie(ctx).and_then(|token| ui_session_username(state, &token));
+    (
+        200,
+        json!({
+            "authenticated": username.is_some(),
+            "username": username,
+        }),
+    )
+}
+
+fn ui_change_password(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
+    let Some(token) = ui_session_cookie(ctx) else {
+        return error_response(401, "authentication required");
+    };
+    let Some(username) = ui_session_username(state, &token) else {
+        return error_response(401, "authentication required");
+    };
+    let payload: Value = match serde_json::from_str(&ctx.body) {
+        Ok(value) => value,
+        Err(_) => return error_response(400, "invalid password change request"),
+    };
+    let current_password = payload
+        .get("current_password")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let new_password = payload
+        .get("new_password")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if new_password.chars().count() < 6 {
+        return error_response(400, "new password must be at least 6 characters");
+    }
+    if new_password == current_password {
+        return error_response(400, "new password must be different from current password");
+    }
+    let valid = match state.store.verify_admin(&username, current_password) {
+        Ok(valid) => valid,
+        Err(error) => return error_response(500, &format!("store error: {error}")),
+    };
+    if !valid {
+        return error_response(401, "current password is invalid");
+    }
+    match state.store.update_admin_password(&username, new_password) {
+        Ok(true) => {}
+        Ok(false) => return error_response(404, "account not found"),
+        Err(error) => return error_response(500, &format!("store error: {error}")),
+    }
+    let mut sessions = state
+        .ui_sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    sessions
+        .retain(|session_token, session| session.username != username || session_token == &token);
+    (200, json!({"changed": true, "username": username}))
+}
+
 fn authorize_api(ctx: &RequestContext, state: &AppState) -> Result<(), (u16, String)> {
     let expected = state.auth.api_token.trim();
     if expected.is_empty() {
@@ -183,10 +379,14 @@ fn authorize_api(ctx: &RequestContext, state: &AppState) -> Result<(), (u16, Str
         .or_else(|| bearer_token(ctx).filter(|value| !value.is_empty()))
         .unwrap_or("");
     if constant_time_eq(supplied, expected) {
-        Ok(())
-    } else {
-        Err((401, "api token is invalid".to_string()))
+        return Ok(());
     }
+    if let Some(token) = ui_session_cookie(ctx) {
+        if ui_session_username(state, &token).is_some() {
+            return Ok(());
+        }
+    }
+    Err((401, "api token is invalid".to_string()))
 }
 
 fn collector_id_hint(ctx: &RequestContext) -> Option<String> {
@@ -311,6 +511,12 @@ pub fn authorize_request(ctx: &RequestContext, state: &AppState) -> Result<(), (
     if method == "OPTIONS" || path == "/health" || path == "/healthz" {
         return Ok(());
     }
+    if matches!(
+        (method.as_str(), path.as_str()),
+        ("POST", "/v1/auth/login") | ("POST", "/v1/auth/logout") | ("GET", "/v1/auth/status")
+    ) {
+        return Ok(());
+    }
     if path == "/v1/overlay/ws" || path.starts_with("/v1/overlay/") {
         return authorize_overlay(ctx, state);
     }
@@ -376,6 +582,10 @@ pub fn dispatch_request(ctx: &RequestContext, state: &AppState) -> (u16, Value) 
         ("GET", "/v1/debug/overlay-hub") => (200, state.hub.snapshot()),
         ("GET", "/v1/audit") => list_audit(ctx, state),
         ("GET", "/v1/sessions") => list_sessions(ctx, state),
+        ("GET", "/v1/customers") => list_customers(ctx, state),
+        ("GET", "/v1/messages") => list_messages(ctx, state),
+        ("GET", "/v1/auth/status") => ui_auth_status(ctx, state),
+        ("POST", "/v1/auth/change-password") => ui_change_password(ctx, state),
         ("POST", "/v1/sessions/resolve") => resolve_session(ctx, state),
         ("POST", "/v1/sessions/focus/resolve") => resolve_focus(ctx, state),
         _ => dispatch_parameterized(ctx, state, &method, &path),
@@ -423,6 +633,16 @@ fn dispatch_parameterized(
             if method == "POST" && !push_id.is_empty() && !push_id.contains('/') {
                 return overlay_push_action(push_id, ctx, state);
             }
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/v1/customers/") {
+        if let Some(customer_id) = rest.strip_suffix("/messages") {
+            if method == "GET" && !customer_id.is_empty() && !customer_id.contains('/') {
+                return list_customer_messages(customer_id, ctx, state);
+            }
+        }
+        if method == "GET" && !rest.is_empty() && !rest.contains('/') {
+            return get_customer(rest, state);
         }
     }
     if let Some(rest) = path.strip_prefix("/v1/sessions/") {
@@ -934,23 +1154,156 @@ fn get_session(session_id: &str, state: &AppState) -> (u16, Value) {
     }
 }
 
-fn list_session_messages(session_id: &str, ctx: &RequestContext, state: &AppState) -> (u16, Value) {
-    match state.store.get_session(session_id) {
-        Ok(None) => return error_response(404, "session not found"),
-        Err(error) => return error_response(500, &format!("store error: {error}")),
-        Ok(Some(_)) => {}
-    }
+fn list_customers(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
     let limit = ctx
         .query("limit")
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(50);
-    match state.store.list_session_messages(session_id, limit) {
+        .unwrap_or(100);
+    let query = ctx
+        .query("q")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match state.store.list_customers(limit, query) {
         Ok(items) => {
             let total = items.len();
             (200, json!({"items": items, "total": total}))
         }
         Err(error) => error_response(500, &format!("store error: {error}")),
     }
+}
+
+fn get_customer(customer_id: &str, state: &AppState) -> (u16, Value) {
+    match state.store.get_customer(customer_id) {
+        Ok(Some(customer)) => (200, customer),
+        Ok(None) => error_response(404, "customer not found"),
+        Err(error) => error_response(500, &format!("store error: {error}")),
+    }
+}
+
+fn list_messages(ctx: &RequestContext, state: &AppState) -> (u16, Value) {
+    let customer_id = ctx
+        .query("customer_id")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let session_id = ctx
+        .query("session_id")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let limit = ctx
+        .query("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(200);
+    match messages_payload(state, customer_id, session_id, limit) {
+        Ok(value) => (200, value),
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+fn list_customer_messages(
+    customer_id: &str,
+    ctx: &RequestContext,
+    state: &AppState,
+) -> (u16, Value) {
+    let session_id = ctx
+        .query("session_id")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let limit = ctx
+        .query("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(200);
+    match messages_payload(state, Some(customer_id), session_id, limit) {
+        Ok(value) => (200, value),
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+fn list_session_messages(session_id: &str, ctx: &RequestContext, state: &AppState) -> (u16, Value) {
+    let limit = ctx
+        .query("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(50);
+    match messages_payload(state, None, Some(session_id), limit) {
+        Ok(value) => (200, value),
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+fn messages_payload(
+    state: &AppState,
+    customer_id: Option<&str>,
+    session_id: Option<&str>,
+    limit: usize,
+) -> Result<Value, (u16, String)> {
+    if customer_id.is_none() && session_id.is_none() {
+        return Err((400, "customer_id or session_id is required".to_string()));
+    }
+    let session = match session_id {
+        Some(id) => match state
+            .store
+            .get_session(id)
+            .map_err(|error| (500, format!("store error: {error}")))?
+        {
+            Some(session) => Some(session),
+            None => return Err((404, "session not found".to_string())),
+        },
+        None => None,
+    };
+    let effective_customer_id = customer_id.map(str::to_string).or_else(|| {
+        session
+            .as_ref()
+            .and_then(|session| session.buyer_id.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    });
+    let customer = match customer_id {
+        Some(id) => match state
+            .store
+            .get_customer(id)
+            .map_err(|error| (500, format!("store error: {error}")))?
+        {
+            Some(customer) => Some(customer),
+            None => return Err((404, "customer not found".to_string())),
+        },
+        None => match effective_customer_id.as_deref() {
+            Some(id) => state
+                .store
+                .get_customer(id)
+                .map_err(|error| (500, format!("store error: {error}")))?,
+            None => None,
+        },
+    };
+    let items = match (customer_id, session_id) {
+        (Some(customer_id), Some(session_id)) => state
+            .store
+            .list_customer_messages(customer_id, Some(session_id), limit)
+            .map_err(|error| (500, format!("store error: {error}")))?,
+        (Some(customer_id), None) => state
+            .store
+            .list_customer_messages(customer_id, None, limit)
+            .map_err(|error| (500, format!("store error: {error}")))?,
+        (None, Some(session_id)) => state
+            .store
+            .list_session_messages(session_id, limit)
+            .map_err(|error| (500, format!("store error: {error}")))?,
+        (None, None) => unreachable!(),
+    };
+    let sessions = match effective_customer_id.as_deref() {
+        Some(id) if customer.is_some() => state
+            .store
+            .list_customer_sessions(id)
+            .map_err(|error| (500, format!("store error: {error}")))?,
+        _ => Vec::new(),
+    };
+    let total = items.len();
+    Ok(json!({
+        "items": items,
+        "total": total,
+        "customer": customer,
+        "session": session.map(|value| serde_json::to_value(value).unwrap_or(Value::Null)),
+        "sessions": sessions,
+    }))
 }
 
 fn resolve_session(ctx: &RequestContext, state: &AppState) -> (u16, Value) {

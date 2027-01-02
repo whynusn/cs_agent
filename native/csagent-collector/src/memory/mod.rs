@@ -225,7 +225,6 @@ impl MemoryCollector {
             state.apply_identity_mapping(base);
             let full_scan = force_full || state.should_force_full(base.full_scan_interval_ms);
             if full_scan {
-                state.last_full_scan = Instant::now();
                 state.page_hashes.clear();
             }
             let region_list = if full_scan {
@@ -304,6 +303,7 @@ impl MemoryCollector {
                     }
                 }
                 state.hot_regions = windows;
+                state.last_full_scan = Instant::now();
             }
 
             state.apply_event_shop_mapping(base, &mut process_events);

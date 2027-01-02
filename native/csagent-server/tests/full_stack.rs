@@ -140,6 +140,25 @@ fn http_request(
     (status, value)
 }
 
+fn http_login(server: &TestServer, username: &str, password: &str) -> (u16, Value, String) {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build();
+    let response = match agent
+        .post(&server.url("/v1/auth/login"))
+        .send_json(json!({"username": username, "password": password}))
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("login failed: {error}"),
+    };
+    let status = response.status();
+    let cookie = response.header("set-cookie").unwrap_or("").to_string();
+    let text = response.into_string().unwrap_or_default();
+    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"_raw": text}));
+    (status, value, cookie)
+}
+
 fn http_text(
     server: &TestServer,
     method: &str,
@@ -997,6 +1016,83 @@ fn auth_collector_overlay_api_ws_and_sse() {
         &[("Authorization", "Bearer api-secret")],
     );
     assert_eq!(status, 200);
+    let (status, _) = http_request(&server, "GET", "/v1/customers", None, &[]);
+    assert_eq!(status, 401);
+    let (status, _) = http_request(
+        &server,
+        "GET",
+        "/v1/customers",
+        None,
+        &[("X-API-Token", "api-secret")],
+    );
+    assert_eq!(status, 200);
+    let (status, content_type, _) = http_text(&server, "GET", "/", None, &[]);
+    assert_eq!(status, 200);
+    assert!(content_type.starts_with("text/html"));
+
+    let (status, auth_status) = http_request(&server, "GET", "/v1/auth/status", None, &[]);
+    assert_eq!(status, 200, "{auth_status}");
+    assert_eq!(auth_status["authenticated"], json!(false));
+    assert_eq!(auth_status["username"], Value::Null);
+    let (status, _, _) = http_login(&server, "admin", "wrong-password");
+    assert_eq!(status, 401);
+    let (status, _, _) = http_login(&server, "other", "admin123");
+    assert_eq!(status, 401);
+    let (status, login_body, set_cookie) = http_login(&server, "admin", "admin123");
+    assert_eq!(status, 200, "{login_body}");
+    assert_eq!(login_body["username"], json!("admin"));
+    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+    assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
+    let cookie_pair = set_cookie.split(';').next().unwrap_or("").to_string();
+    let cookie_headers = [("Cookie", cookie_pair.as_str())];
+    let (status, customers) = http_request(&server, "GET", "/v1/customers", None, &cookie_headers);
+    assert_eq!(status, 200, "{customers}");
+    let (status, auth_status) =
+        http_request(&server, "GET", "/v1/auth/status", None, &cookie_headers);
+    assert_eq!(status, 200, "{auth_status}");
+    assert_eq!(auth_status["authenticated"], json!(true));
+    assert_eq!(auth_status["username"], json!("admin"));
+    let (status, _) = http_request(
+        &server,
+        "POST",
+        "/v1/auth/change-password",
+        Some(&json!({"current_password": "admin123", "new_password": "newpass123"})),
+        &[],
+    );
+    assert_eq!(status, 401);
+    let (status, _) = http_request(
+        &server,
+        "POST",
+        "/v1/auth/change-password",
+        Some(&json!({"current_password": "wrong", "new_password": "newpass123"})),
+        &cookie_headers,
+    );
+    assert_eq!(status, 401);
+    let (status, _) = http_request(
+        &server,
+        "POST",
+        "/v1/auth/change-password",
+        Some(&json!({"current_password": "admin123", "new_password": "123"})),
+        &cookie_headers,
+    );
+    assert_eq!(status, 400);
+    let (status, change_body) = http_request(
+        &server,
+        "POST",
+        "/v1/auth/change-password",
+        Some(&json!({"current_password": "admin123", "new_password": "newpass123"})),
+        &cookie_headers,
+    );
+    assert_eq!(status, 200, "{change_body}");
+    let (status, _, _) = http_login(&server, "admin", "admin123");
+    assert_eq!(status, 401);
+    let (status, login_body, _) = http_login(&server, "admin", "newpass123");
+    assert_eq!(status, 200, "{login_body}");
+    let (status, logout_body) =
+        http_request(&server, "POST", "/v1/auth/logout", None, &cookie_headers);
+    assert_eq!(status, 200, "{logout_body}");
+    let (status, _) = http_request(&server, "GET", "/v1/customers", None, &cookie_headers);
+    assert_eq!(status, 401);
 
     let event = message_event(
         "evt-auth-1",
@@ -1694,4 +1790,111 @@ fn multi_tenant_collector_tokens_bind_shop_and_isolate_sessions_and_knowledge() 
         .unwrap()
         .iter()
         .any(|item| item == "kn_shop_a_only"));
+}
+
+#[test]
+fn customers_and_messages_can_be_queried_by_customer_or_session_and_chat_ui_is_served() {
+    let server = TestServer::start("customer-messages", AuthConfig::default());
+    let mut first = message_event(
+        "evt-1",
+        "idem-1",
+        "conv-1",
+        "收到床有小划痕 掉漆了",
+        "customer",
+    );
+    let mut second = message_event("evt-2", "idem-2", "conv-1", "客服回复", "agent");
+    let mut other = message_event("evt-3", "idem-3", "conv-2", "另一个客户", "customer");
+    other["payload"]["buyer_id"] = json!("buyer-2");
+    other["payload"]["actor"]["id"] = json!("buyer-2");
+    second["payload"]["actor"]["type"] = json!("agent");
+    second["payload"]["actor"]["id"] = json!("op-1");
+    first["payload"]["buyer_id"] = json!("buyer-1");
+    second["payload"]["buyer_id"] = json!("buyer-1");
+
+    let (status, response) = post_batch(&server, vec![first, second, other]);
+    assert_eq!(status, 200, "{response}");
+
+    let (status, customers) = http_request(&server, "GET", "/v1/customers?limit=10", None, &[]);
+    assert_eq!(status, 200, "{customers}");
+    assert_eq!(customers["total"], json!(2));
+    let buyer_one = customers["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["customer_id"] == json!("buyer-1"))
+        .expect("buyer-1 summary");
+    assert_eq!(buyer_one["message_count"], json!(2));
+    assert_eq!(buyer_one["session_count"], json!(1));
+    assert!(buyer_one["last_message_preview"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+
+    let (status, filtered) = http_request(&server, "GET", "/v1/customers?q=buyer-2", None, &[]);
+    assert_eq!(status, 200, "{filtered}");
+    assert_eq!(filtered["total"], json!(1));
+    assert_eq!(filtered["items"][0]["customer_id"], json!("buyer-2"));
+
+    let (status, by_customer) = http_request(
+        &server,
+        "GET",
+        "/v1/customers/buyer-1/messages?limit=20",
+        None,
+        &[],
+    );
+    assert_eq!(status, 200, "{by_customer}");
+    assert_eq!(by_customer["total"], json!(2));
+    assert_eq!(by_customer["customer"]["customer_id"], json!("buyer-1"));
+    assert_eq!(
+        by_customer["items"][0]["text"],
+        json!("收到床有小划痕 掉漆了")
+    );
+    assert_eq!(by_customer["items"][1]["actor_type"], json!("agent"));
+    let session_id = by_customer["sessions"][0]["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let (status, unified) = http_request(
+        &server,
+        "GET",
+        "/v1/messages?customer_id=buyer-1&limit=20",
+        None,
+        &[],
+    );
+    assert_eq!(status, 200, "{unified}");
+    assert_eq!(unified["total"], json!(2));
+    assert_eq!(unified["sessions"][0]["session_id"], json!(session_id));
+
+    let (status, by_session) = http_request(
+        &server,
+        "GET",
+        &format!("/v1/messages?session_id={session_id}&limit=20"),
+        None,
+        &[],
+    );
+    assert_eq!(status, 200, "{by_session}");
+    assert_eq!(by_session["total"], json!(2));
+    assert_eq!(by_session["session"]["session_id"], json!(session_id));
+    assert_eq!(by_session["customer"]["customer_id"], json!("buyer-1"));
+
+    let (status, missing_filter) = http_request(&server, "GET", "/v1/messages", None, &[]);
+    assert_eq!(status, 400, "{missing_filter}");
+    let (status, missing_customer) = http_request(
+        &server,
+        "GET",
+        "/v1/messages?customer_id=missing",
+        None,
+        &[],
+    );
+    assert_eq!(status, 404, "{missing_customer}");
+
+    let (status, content_type, html) = http_text(&server, "GET", "/", None, &[]);
+    assert_eq!(status, 200);
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+    assert!(html.contains("只读消息视图"));
+    assert!(html.contains("customer-list"));
+    let (status, _, chat_html) = http_text(&server, "GET", "/chat", None, &[]);
+    assert_eq!(status, 200);
+    assert!(chat_html.contains("进入只读消息台"));
+    assert!(chat_html.contains("修改密码"));
 }

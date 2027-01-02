@@ -122,7 +122,7 @@ pub fn scan_buffer(
 
     let mut fact_attempts = 0usize;
     for pattern in ORDER_FACT_SIGNATURES {
-        let positions = find_all(buffer, pattern);
+        let positions = find_all_limited(buffer, pattern, 128);
         JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
         for index in positions {
             if fact_attempts >= 128 {
@@ -150,7 +150,7 @@ pub fn scan_buffer(
     }
 
     for pattern in ORDER_FACT_UTF16_SIGNATURES {
-        let positions = find_all(buffer, pattern);
+        let positions = find_all_limited(buffer, pattern, 128);
         JSON_CANDIDATES.fetch_add(positions.len() as u64, Ordering::Relaxed);
         for index in positions {
             if fact_attempts >= 128 {
@@ -177,9 +177,9 @@ pub fn scan_buffer(
         }
     }
 
-    let msgpack_positions = find_all(buffer, &MESSAGE_PACK_SIGNATURE);
+    let msgpack_positions = find_all_limited(buffer, &MESSAGE_PACK_SIGNATURE, 128);
     MSGPACK_CANDIDATES.fetch_add(msgpack_positions.len() as u64, Ordering::Relaxed);
-    for index in msgpack_positions.into_iter().take(128) {
+    for index in msgpack_positions {
         if let Some(event) = parse_message_pack(
             config,
             buffer,
@@ -203,9 +203,12 @@ pub fn scan_buffer(
         (JSON_MID_SIGNATURE, false, false),
         (JSON_MID_UTF16_SIGNATURE, true, false),
     ] {
-        let json_positions = find_all(buffer, pattern);
+        let json_positions = find_all_limited(buffer, pattern, 512);
         JSON_CANDIDATES.fetch_add(json_positions.len() as u64, Ordering::Relaxed);
-        for index in json_positions.into_iter().take(512) {
+        for index in json_positions {
+            if !json_candidate_prefilter(buffer, index, buffer.len(), utf16, require_envelope) {
+                continue;
+            }
             if let Some(event) = parse_json_like(
                 config,
                 buffer,
@@ -325,10 +328,59 @@ fn dotnet_ticks_to_rfc3339(ticks: i64) -> Option<String> {
 }
 
 fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    find_all_limited(haystack, needle, usize::MAX)
+}
+
+fn find_all_limited(haystack: &[u8], needle: &[u8], limit: usize) -> Vec<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() || limit == 0 {
         return Vec::new();
     }
-    memchr::memmem::find_iter(haystack, needle).collect()
+    memchr::memmem::find_iter(haystack, needle)
+        .take(limit)
+        .collect()
+}
+
+fn json_candidate_prefilter(
+    buffer: &[u8],
+    offset: usize,
+    end: usize,
+    utf16: bool,
+    require_envelope: bool,
+) -> bool {
+    let back = if utf16 { 8192 } else { 4096 };
+    let forward = if utf16 { 16384 } else { 8192 };
+    let start = offset.saturating_sub(back);
+    let stop = end.min(offset.saturating_add(forward));
+    let raw = &buffer[start..stop];
+    let has_marker = |marker: &[u8]| memchr::memmem::find(raw, marker).is_some();
+    if utf16 {
+        let has_mid = has_marker(b"m\0i\0d\0")
+            || has_marker(b"m\0e\0s\0s\0a\0g\0e\0I\0d\0")
+            || has_marker(b"m\0s\0g\0I\0d\0");
+        if !has_mid {
+            return false;
+        }
+        let has_envelope = has_marker(b"s\0i\0d\0")
+            || has_marker(b"s\0e\0n\0d\0e\0r\0")
+            || has_marker(b"r\0e\0c\0e\0i\0v\0e\0r\0");
+        return has_envelope
+            || (!require_envelope
+                && (has_marker(b"c\0o\0n\0t\0e\0n\0t\0")
+                    || has_marker(b"t\0e\0x\0t\0")
+                    || has_marker(b"m\0e\0s\0s\0a\0g\0e\0")));
+    }
+    let has_mid =
+        has_marker(b"\"mid\"") || has_marker(b"\"messageId\"") || has_marker(b"\"msgId\"");
+    if !has_mid {
+        return false;
+    }
+    has_marker(b"\"sid\"")
+        || has_marker(b"\"sender\"")
+        || has_marker(b"\"receiver\"")
+        || (!require_envelope
+            && (has_marker(b"\"content\"")
+                || has_marker(b"\"text\"")
+                || has_marker(b"\"message\"")))
 }
 
 #[cfg(test)]
@@ -376,6 +428,34 @@ mod tests {
         );
         assert_eq!(events[0].occurred_at, "2019-07-29T12:26:40.000Z");
         assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn json_candidate_prefilter_keeps_valid_records_and_drops_noise() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "tb940472610424".into();
+        config.operator_user_id = "2223362706600".into();
+        config.collector_id = "collector-1".into();
+        config.signature_text = String::new();
+
+        let seen = SeenCache::new(1000);
+        let mut events = Vec::new();
+        let valid = r#"xx{"mid":"m-1","content":"你好","sid":"conv-1","sender":"buyer-1","receiver":"tb940472610424","timestamp":1794704327469}yy"#;
+        scan_buffer(&mut config, &seen, valid.as_bytes(), 0x1000, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload.message.as_ref().unwrap().text, "你好");
+
+        let noise_seen = SeenCache::new(1000);
+        let mut noise_events = Vec::new();
+        let noise = r#"xx{"mid":"m-2","other":"noise"}yy"#;
+        scan_buffer(
+            &mut config,
+            &noise_seen,
+            noise.as_bytes(),
+            0x2000,
+            &mut noise_events,
+        );
+        assert!(noise_events.is_empty());
     }
 
     #[test]

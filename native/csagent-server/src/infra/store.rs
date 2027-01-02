@@ -1,6 +1,11 @@
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
 
 use csagent_proto::{
     new_id, now_rfc3339, CanonicalIdentity, EventBatchRequest, EventBatchResponse, FocusCandidate,
@@ -275,8 +280,25 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS knowledge_meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS admin_users (
+                 username TEXT PRIMARY KEY,
+                 password_hash TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
              );",
         )?;
+        let has_admin: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM admin_users WHERE username = 'admin')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_admin {
+            let password_hash = hash_password("admin123")?;
+            conn.execute(
+                "INSERT INTO admin_users(username, password_hash, updated_at) VALUES ('admin', ?1, ?2)",
+                params![password_hash, now_rfc3339()],
+            )?;
+        }
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -640,6 +662,162 @@ impl SqliteStore {
             items.push(json!({
                 "event_id": event_id,
                 "session_id": session_id,
+                "source_message_id": source_message_id,
+                "occurred_at": occurred_at,
+                "actor_type": actor_type,
+                "actor_id": actor_id,
+                "message_type": message_type,
+                "text": text,
+                "attachments": parse_json_column(&attachments_json, json!([])),
+                "payload": parse_json_column(&payload_json, json!({})),
+                "trace_id": trace_id,
+                "created_at": created_at,
+            }));
+        }
+        items.reverse();
+        Ok(items)
+    }
+
+    pub fn verify_admin(&self, username: &str, password: &str) -> Result<bool, StoreError> {
+        let conn = self.lock_conn();
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT password_hash FROM admin_users WHERE username = ?1",
+                params![username],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(stored
+            .as_deref()
+            .is_some_and(|password_hash| verify_password(password, password_hash)))
+    }
+
+    pub fn update_admin_password(
+        &self,
+        username: &str,
+        new_password: &str,
+    ) -> Result<bool, StoreError> {
+        let password_hash = hash_password(new_password)?;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE admin_users SET password_hash = ?2, updated_at = ?3 WHERE username = ?1",
+            params![username, password_hash, now_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_customers(
+        &self,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<Vec<Value>, StoreError> {
+        let conn = self.lock_conn();
+        query_customers(&conn, limit, query, None)
+    }
+
+    pub fn get_customer(&self, customer_id: &str) -> Result<Option<Value>, StoreError> {
+        let conn = self.lock_conn();
+        let mut items = query_customers(&conn, 1, Some(customer_id), Some(customer_id))?;
+        Ok(items.pop())
+    }
+
+    pub fn list_customer_sessions(&self, customer_id: &str) -> Result<Vec<Value>, StoreError> {
+        let conn = self.lock_conn();
+        let mut statement = conn.prepare(
+            "SELECT s.session_id, s.session_key, s.platform, s.shop_id, s.account_id, s.conversation_id, \
+                    s.state, s.revision, s.latest_push_sequence, s.buyer_id, s.product_ids_json, s.negotiation_json, \
+                    s.created_at, s.updated_at, COUNT(m.event_id) AS message_count, MAX(m.occurred_at) AS last_message_at \
+             FROM sessions s LEFT JOIN session_messages m ON m.session_id = s.session_id \
+             WHERE TRIM(COALESCE(s.buyer_id, '')) = ?1 OR s.conversation_id = ?1 \
+             GROUP BY s.session_id \
+             ORDER BY COALESCE(MAX(m.occurred_at), s.updated_at) DESC",
+        )?;
+        let rows = statement.query_map(params![customer_id], |row| {
+            let session = session_from_row(row)?;
+            let message_count: i64 = row.get(14)?;
+            let last_message_at: Option<String> = row.get(15)?;
+            Ok((session, message_count, last_message_at))
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            let (session, message_count, last_message_at) = row?;
+            let mut value = serde_json::to_value(session)?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("message_count".to_string(), json!(message_count.max(0)));
+                object.insert("last_message_at".to_string(), json!(last_message_at));
+            }
+            items.push(value);
+        }
+        Ok(items)
+    }
+
+    pub fn list_customer_messages(
+        &self,
+        customer_id: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>, StoreError> {
+        let conn = self.lock_conn();
+        let mut statement = conn.prepare(
+            "SELECT m.event_id, m.session_id, m.source_message_id, m.occurred_at, m.actor_type, m.actor_id, \
+                    m.message_type, m.text, m.attachments_json, m.payload_json, m.trace_id, m.created_at, \
+                    s.conversation_id, s.shop_id, s.account_id, s.buyer_id \
+             FROM session_messages m JOIN sessions s ON s.session_id = m.session_id \
+             WHERE (TRIM(COALESCE(s.buyer_id, '')) = ?1 OR s.conversation_id = ?1) \
+               AND (?2 = '' OR m.session_id = ?2) \
+             ORDER BY m.occurred_at DESC, m.event_id DESC LIMIT ?3",
+        )?;
+        let session_filter = session_id.unwrap_or("");
+        let rows = statement.query_map(
+            params![customer_id, session_filter, normalize_limit(limit)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                ))
+            },
+        )?;
+        let mut items = Vec::new();
+        for row in rows {
+            let (
+                event_id,
+                session_id,
+                source_message_id,
+                occurred_at,
+                actor_type,
+                actor_id,
+                message_type,
+                text,
+                attachments_json,
+                payload_json,
+                trace_id,
+                created_at,
+                conversation_id,
+                shop_id,
+                account_id,
+                buyer_id,
+            ) = row?;
+            items.push(json!({
+                "event_id": event_id,
+                "session_id": session_id,
+                "conversation_id": conversation_id,
+                "shop_id": shop_id,
+                "account_id": account_id,
+                "buyer_id": buyer_id,
                 "source_message_id": source_message_id,
                 "occurred_at": occurred_at,
                 "actor_type": actor_type,
@@ -1858,6 +2036,170 @@ impl SqliteStore {
         }
         self.get_knowledge_proposal(proposal_id)
     }
+}
+
+const PASSWORD_HASH_ITERATIONS: u32 = 100_000;
+const PASSWORD_SALT_BYTES: usize = 16;
+const PASSWORD_HASH_BYTES: usize = 32;
+
+fn hash_password(password: &str) -> Result<String, StoreError> {
+    let mut salt = [0u8; PASSWORD_SALT_BYTES];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| StoreError::Validation("failed to generate password salt".to_string()))?;
+    let mut digest = [0u8; PASSWORD_HASH_BYTES];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(PASSWORD_HASH_ITERATIONS).expect("non-zero iterations"),
+        &salt,
+        password.as_bytes(),
+        &mut digest,
+    );
+    Ok(format!(
+        "pbkdf2-sha256${}${}${}",
+        PASSWORD_HASH_ITERATIONS,
+        base64::engine::general_purpose::STANDARD.encode(salt),
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
+}
+
+fn verify_password(password: &str, stored: &str) -> bool {
+    let mut parts = stored.split('$');
+    let (Some("pbkdf2-sha256"), Some(iterations), Some(salt), Some(expected)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(iterations) = iterations.parse::<u32>() else {
+        return false;
+    };
+    let Some(iterations) = NonZeroU32::new(iterations) else {
+        return false;
+    };
+    let Ok(salt) = base64::engine::general_purpose::STANDARD.decode(salt) else {
+        return false;
+    };
+    let Ok(expected) = base64::engine::general_purpose::STANDARD.decode(expected) else {
+        return false;
+    };
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        &salt,
+        password.as_bytes(),
+        &expected,
+    )
+    .is_ok()
+}
+
+fn message_preview(message_type: Option<&str>, text: Option<&str>) -> String {
+    let trimmed = text.unwrap_or("").trim();
+    if !trimmed.is_empty() {
+        let mut preview = trimmed.chars().take(80).collect::<String>();
+        if trimmed.chars().count() > 80 {
+            preview.push('…');
+        }
+        return preview;
+    }
+    match message_type.unwrap_or("") {
+        "image" => "[图片]".to_string(),
+        "file" => "[文件]".to_string(),
+        "read" => "[已读]".to_string(),
+        "sender" => "[发送方]".to_string(),
+        "internal" => "[内部消息]".to_string(),
+        _ => "[消息]".to_string(),
+    }
+}
+
+fn query_customers(
+    conn: &Connection,
+    limit: usize,
+    query: Option<&str>,
+    exact: Option<&str>,
+) -> Result<Vec<Value>, StoreError> {
+    let filter = if exact.is_some() {
+        "stats.customer_id = ?1"
+    } else {
+        "(?1 = '' OR stats.customer_id LIKE '%' || ?1 || '%' OR COALESCE(stats.buyer_id, '') LIKE '%' || ?1 || '%')"
+    };
+    let sql = format!(
+        "WITH customer_sessions AS ( \
+             SELECT s.session_id, s.conversation_id, s.shop_id, s.account_id, s.updated_at, s.buyer_id, \
+                    CASE WHEN TRIM(COALESCE(s.buyer_id, '')) = '' THEN s.conversation_id ELSE TRIM(s.buyer_id) END AS customer_id \
+             FROM sessions s \
+         ), customer_stats AS ( \
+             SELECT cs.customer_id, MAX(cs.buyer_id) AS buyer_id, \
+                    COUNT(DISTINCT cs.session_id) AS session_count, \
+                    COUNT(m.event_id) AS message_count, \
+                    MAX(m.occurred_at) AS last_message_at, \
+                    MAX(cs.updated_at) AS last_session_at \
+             FROM customer_sessions cs \
+             LEFT JOIN session_messages m ON m.session_id = cs.session_id \
+             WHERE cs.customer_id != '' AND cs.buyer_id IS NOT NULL AND TRIM(cs.buyer_id) != '' \
+             GROUP BY cs.customer_id \
+         ), latest_message AS ( \
+             SELECT cs.customer_id, m.session_id, m.occurred_at, m.actor_type, m.message_type, m.text, \
+                    ROW_NUMBER() OVER (PARTITION BY cs.customer_id ORDER BY m.occurred_at DESC, m.event_id DESC) AS rn \
+             FROM session_messages m JOIN customer_sessions cs ON cs.session_id = m.session_id \
+         ) \
+         SELECT stats.customer_id, stats.buyer_id, stats.session_count, stats.message_count, \
+                stats.last_message_at, stats.last_session_at, \
+                lm.session_id, lm.actor_type, lm.message_type, lm.text \
+         FROM customer_stats stats \
+         LEFT JOIN latest_message lm ON lm.customer_id = stats.customer_id AND lm.rn = 1 \
+         WHERE {filter} \
+         ORDER BY COALESCE(stats.last_message_at, stats.last_session_at) DESC, stats.customer_id ASC \
+         LIMIT ?2"
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let search = exact.or(query).unwrap_or("").trim();
+    let rows = statement.query_map(params![search, normalize_limit(limit)], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+        ))
+    })?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (
+            customer_id,
+            buyer_id,
+            session_count,
+            message_count,
+            last_message_at,
+            last_session_at,
+            last_session_id,
+            last_actor_type,
+            last_message_type,
+            last_text,
+        ) = row?;
+        let display_name = buyer_id
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| customer_id.clone());
+        items.push(json!({
+            "customer_id": customer_id,
+            "buyer_id": buyer_id,
+            "display_name": display_name,
+            "session_count": session_count.max(0),
+            "message_count": message_count.max(0),
+            "last_message_at": last_message_at,
+            "last_session_at": last_session_at,
+            "last_session_id": last_session_id,
+            "last_message_preview": message_preview(last_message_type.as_deref(), last_text.as_deref()),
+            "last_message_actor_type": last_actor_type,
+            "last_message_type": last_message_type,
+        }));
+    }
+    Ok(items)
 }
 
 fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {

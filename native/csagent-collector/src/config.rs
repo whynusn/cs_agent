@@ -104,7 +104,7 @@ impl CollectorConfig {
             json_parser_enabled: true,
             fast_interval_ms: 250,
             slow_interval_ms: 5_000,
-            full_scan_interval_ms: 15_000,
+            full_scan_interval_ms: 60_000,
             fast_hold_ms: 30_000,
             max_chunk_bytes: 8 * 1024 * 1024,
             max_hot_window_bytes: 4 * 1024 * 1024,

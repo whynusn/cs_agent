@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::api::chat_ui::CHAT_HTML;
 use crate::api::decisions::{execute_prepared, prepare_decision};
 use crate::api::overlay;
 use crate::api::{
@@ -280,9 +281,15 @@ fn status_text(status: u16) -> &'static str {
 
 const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Overlay-Token, X-Collector-Token, X-Collector-Id, X-Shop-Id, X-API-Token\r\n";
 
-fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+fn write_response_with_extra_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &str,
+) {
     let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{CORS_HEADERS}\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{CORS_HEADERS}{extra_headers}\r\n",
         status_text(status),
         body.len()
     );
@@ -291,10 +298,34 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
     let _ = stream.flush();
 }
 
-fn write_json_response(stream: &mut TcpStream, status: u16, value: &Value) {
+fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    write_response_with_extra_headers(stream, status, content_type, body, "");
+}
+
+fn write_json_response_with_cookie(
+    stream: &mut TcpStream,
+    status: u16,
+    value: &Value,
+    cookie: &str,
+) {
     let body =
         serde_json::to_vec(value).unwrap_or_else(|_| b"{\"error\":\"serialization\"}".to_vec());
-    write_response(stream, status, "application/json; charset=utf-8", &body);
+    let extra_headers = if cookie.is_empty() {
+        String::new()
+    } else {
+        format!("Set-Cookie: {cookie}\r\n")
+    };
+    write_response_with_extra_headers(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &body,
+        &extra_headers,
+    );
+}
+
+fn write_json_response(stream: &mut TcpStream, status: u16, value: &Value) {
+    write_json_response_with_cookie(stream, status, value, "");
 }
 
 fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
@@ -375,6 +406,29 @@ fn handle_http(mut stream: TcpStream, ctx: RequestContext, state: &Arc<AppState>
         return;
     }
     let path = ctx.path.trim_end_matches('/');
+    if method == "GET" && matches!(path, "" | "/chat" | "/ui/chat") {
+        write_response(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            CHAT_HTML.as_bytes(),
+        );
+        return;
+    }
+    if method == "GET" && path == "/favicon.ico" {
+        write_response(&mut stream, 204, "image/x-icon", b"");
+        return;
+    }
+    if method == "POST" && path == "/v1/auth/login" {
+        let (status, value, cookie) = crate::api::ui_login(&ctx, state);
+        write_json_response_with_cookie(&mut stream, status, &value, &cookie);
+        return;
+    }
+    if method == "POST" && path == "/v1/auth/logout" {
+        let (status, value, cookie) = crate::api::ui_logout(&ctx, state);
+        write_json_response_with_cookie(&mut stream, status, &value, &cookie);
+        return;
+    }
     if method == "POST" && (path == "/v1/context/decision/stream" || path == "/v1/decisions/stream")
     {
         stream_decision(&mut stream, &ctx, state);
