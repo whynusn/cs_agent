@@ -1,8 +1,8 @@
 //! JSON-like Qianniu record parser found directly in process memory.
 
 use csagent_proto::{
-    is_platform_notice, normalize_message_text, Actor, MessageContent, PlatformEvent,
-    PlatformEventPayload,
+    is_platform_notice, is_platform_service_conversation, is_platform_service_text,
+    normalize_message_text, Actor, MessageContent, PlatformEvent, PlatformEventPayload,
 };
 use serde_json::{Map, Value};
 
@@ -331,6 +331,17 @@ pub fn parse_json_like(
     {
         message_type = "internal".to_string();
     }
+    let platform_conversation = is_platform_service_conversation(&conversation);
+    let platform_text = is_platform_service_text(&content);
+    let platform_service = !outgoing && (platform_conversation || platform_text);
+    let platform_marker = platform_service.then_some({
+        if platform_conversation {
+            "conversation_domain:11005"
+        } else {
+            "text:official_customer_service"
+        }
+    });
+    let push_msg_type = object_string(map, &["pushMsgType", "push_msg_type"]);
 
     let (timestamp_ms, timestamp_inferred) = match extract_object_timestamp(map) {
         Some(timestamp) => (timestamp, false),
@@ -381,7 +392,14 @@ pub fn parse_json_like(
             customer_profile: None,
             conversation_id: Some(conversation),
             actor: Some(Actor {
-                actor_type: if outgoing { "agent" } else { "customer" }.to_string(),
+                actor_type: if outgoing {
+                    "agent"
+                } else if platform_service {
+                    "platform"
+                } else {
+                    "customer"
+                }
+                .to_string(),
                 id: actor_id,
             }),
             message: Some(MessageContent {
@@ -402,6 +420,9 @@ pub fn parse_json_like(
                 "buyer_id": buyer,
                 "direction": if outgoing { "out" } else { "in" },
                 "timestamp_inferred": timestamp_inferred,
+                "push_msg_type": push_msg_type,
+                "platform_service": platform_service,
+                "platform_marker": platform_marker,
             })),
         },
     })
@@ -1489,5 +1510,37 @@ mod tests {
             event.payload.conversation_id.as_deref(),
             Some("57633953.1-2216061614290.1#11001@cntaobao")
         );
+    }
+
+    #[test]
+    fn marks_platform_service_json_record_as_platform_actor() {
+        let mut config = CollectorConfig::from_env();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        config.operator_user_id.clear();
+        config.seller_id = "2216377197480".into();
+        config.operator_seller_ids.clear();
+        config.collector_id = "collector-1".into();
+        let text = r#"x{"mid":"m-xiaoer","msgType":"text","content":"官方客服与您协商，请立即跟进","cid":"2221905107656.1-2216377197480.2#11005@cntaobao","sender":"cntaobao徐栖鹤","receiver":"cntaobao盛成家居生活馆:七月","timestamp":1798884338228}"#;
+        let offset = text.find(r#""mid""#).expect("signature");
+
+        let event = parse_json_like(
+            &mut config,
+            text.as_bytes(),
+            offset,
+            text.len(),
+            false,
+            0x1000,
+            false,
+        )
+        .expect("platform event");
+
+        let actor = event.payload.actor.as_ref().expect("actor");
+        assert_eq!(actor.actor_type, "platform");
+        assert_eq!(actor.id, "徐栖鹤");
+        assert!(!event.is_operator_message());
+        let source = event.payload.source.expect("source");
+        assert_eq!(source["platform_service"], true);
+        assert_eq!(source["platform_marker"], "conversation_domain:11005");
     }
 }

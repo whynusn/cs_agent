@@ -92,9 +92,13 @@
     .kind-tabs { display: flex; gap: 4px; margin-top: 10px; padding: 3px; background: #f1f4f8; border-radius: 9px; }
     .kind-tab {
       flex: 1; border: 0; background: transparent; color: #64748b;
-      border-radius: 7px; padding: 6px 8px; font-size: 12px; white-space: nowrap;
+      border-radius: 7px; padding: 6px 4px; font-size: 11px; white-space: nowrap;
     }
     .kind-tab.active { background: #fff; color: #1559c4; font-weight: 600; box-shadow: 0 1px 2px rgba(31, 41, 55, .08); }
+    .platform-badge {
+      display: inline-block; margin-left: 5px; padding: 1px 5px; border-radius: 999px;
+      background: #fff1dc; color: #b45309; font-size: 9px; font-weight: 600; vertical-align: middle;
+    }
     .customer-list { flex: 1; overflow-y: auto; padding: 8px; min-height: 0; }
     .customer-item {
       width: 100%; border: 0; background: transparent; text-align: left;
@@ -158,6 +162,8 @@
       border-radius: 12px 4px 12px 12px;
       background: var(--bubble-agent); border-color: var(--bubble-agent); color: #fff;
     }
+    .message-row.platform .message-bubble { background: #fff8ec; border-color: #f3d6a6; }
+    .message-row.platform .message-sender { color: #b45309; font-weight: 600; }
     .message-time { color: #a0aaba; font-size: 10px; margin: 4px 4px 0; }
     .system-row { display: flex; justify-content: center; margin: 10px 0; }
     .system-pill { color: #7c899b; background: #edf1f6; border-radius: 14px; padding: 4px 12px; font-size: 11px; line-height: 1.5; max-width: min(78%, 620px); white-space: pre-wrap; overflow-wrap: anywhere; text-align: center; }
@@ -258,10 +264,11 @@
       <div class="customer-pane-head">
         <div class="search-wrap">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
-          <input id="customer-search" class="search-input" type="search" placeholder="搜索客户 / 会话 / 通知" autocomplete="off" />
+          <input id="customer-search" class="search-input" type="search" placeholder="搜索客户 / 平台小二 / 通知" autocomplete="off" />
         </div>
         <div class="kind-tabs" id="kind-tabs">
           <button class="kind-tab active" type="button" data-kind="chat">客户会话</button>
+          <button class="kind-tab" type="button" data-kind="platform">平台小二</button>
           <button class="kind-tab" type="button" data-kind="notice">通知与备注</button>
         </div>
         <div class="customer-meta">
@@ -339,7 +346,7 @@
         authenticated: false,
         username: '',
         customers: [],
-        kindCounts: { chat: 0, notice: 0 },
+        kindCounts: { chat: 0, platform: 0, notice: 0 },
         activeKind: 'chat',
         selectedCustomerId: null,
         selectedSessionId: null,
@@ -490,33 +497,52 @@
         }
       }
 
+      function kindLabel(kind) {
+        if (kind === 'platform') return '平台小二';
+        if (kind === 'notice') return '通知与备注';
+        return '客户会话';
+      }
+
       function renderKindTabs() {
         kindTabsEl.querySelectorAll('[data-kind]').forEach((button) => {
           const kind = button.dataset.kind;
-          const label = kind === 'notice' ? '通知与备注' : '客户会话';
-          button.textContent = label + ' (' + (state.kindCounts[kind] || 0) + ')';
+          button.textContent = kindLabel(kind) + ' (' + (state.kindCounts[kind] || 0) + ')';
           button.classList.toggle('active', kind === state.activeKind);
         });
       }
 
+      function applyCustomerList(allCustomers) {
+        state.kindCounts = {
+          chat: allCustomers.filter((item) => (item.kind || 'chat') === 'chat').length,
+          platform: allCustomers.filter((item) => item.kind === 'platform').length,
+          notice: allCustomers.filter((item) => item.kind === 'notice').length,
+        };
+        state.customers = allCustomers.filter((item) => (item.kind || 'chat') === state.activeKind);
+      }
+
       function renderCustomerList() {
         const isNotice = state.activeKind === 'notice';
-        $('customer-count').textContent = (isNotice ? '通知/备注 ' : '客户 ') + state.customers.length;
+        const isPlatform = state.activeKind === 'platform';
+        $('customer-count').textContent = (isNotice ? '通知/备注 ' : (isPlatform ? '平台小二 ' : '客户 ')) + state.customers.length;
         renderKindTabs();
         if (!state.customers.length) {
-          listEl.innerHTML = isNotice
+          const emptyHtml = isNotice
             ? '<div class="empty-state"><strong>暂无通知或备注</strong><span>这里会显示解析出的系统通知、订单备注和标签记录</span></div>'
-            : '<div class="empty-state"><strong>暂无匹配客户</strong><span>换个关键词，或等待新消息入库</span></div>';
+            : (isPlatform
+              ? '<div class="empty-state"><strong>暂无平台小二会话</strong><span>这里会显示淘宝小二、平台售后等官方账号的会话</span></div>'
+              : '<div class="empty-state"><strong>暂无匹配客户</strong><span>换个关键词，或等待新消息入库</span></div>');
+          listEl.innerHTML = emptyHtml;
           return;
         }
         listEl.innerHTML = state.customers.map((customer) => {
           const active = customer.customer_id === state.selectedCustomerId;
           const sessionBadge = customer.session_count > 1 ? ' · ' + customer.session_count + ' 个会话' : '';
           const countLabel = customer.kind === 'notice' ? ' 条记录' : ' 条消息';
+          const platformBadge = customer.kind === 'platform' ? '<span class="platform-badge">淘宝小二</span>' : '';
           return '<button class="customer-item' + (active ? ' active' : '') + '" type="button" data-customer-id="' + escapeHtml(customer.customer_id) + '">' +
             '<span class="avatar" style="' + avatarStyle(customer.customer_id) + '">' + escapeHtml(avatarText(customer.display_name || customer.customer_id)) + '</span>' +
             '<span class="customer-main">' +
-              '<span class="customer-line"><span class="customer-name">' + escapeHtml(customer.display_name || customer.customer_id) + '</span>' +
+              '<span class="customer-line"><span class="customer-name">' + escapeHtml(customer.display_name || customer.customer_id) + platformBadge + '</span>' +
               '<span class="customer-time">' + escapeHtml(formatClock(customer.last_message_at || customer.last_session_at)) + '</span></span>' +
               '<span class="customer-preview">' + escapeHtml(customer.last_message_preview || (isNotice ? '暂无备注内容' : '暂无消息')) + '</span>' +
               '<span class="customer-sub"><span>' + escapeHtml(customer.message_count || 0) + escapeHtml(countLabel) + escapeHtml(sessionBadge) + '</span></span>' +
@@ -542,7 +568,8 @@
           return;
         }
         chatHeadEl.style.display = 'block';
-        $('chat-title').textContent = (customer.kind === 'notice' ? '通知/备注 · ' : '') + (customer.display_name || customer.customer_id);
+        const titlePrefix = customer.kind === 'notice' ? '通知/备注 · ' : (customer.kind === 'platform' ? '平台小二 · ' : '');
+        $('chat-title').textContent = titlePrefix + (customer.display_name || customer.customer_id);
         const subtitleParts = [
           (customer.message_count || 0) + (customer.kind === 'notice' ? ' 条记录' : ' 条消息'),
           (customer.session_count || state.sessions.length || 0) + ' 个会话',
@@ -640,13 +667,20 @@
           return '<div class="system-row"><span class="system-pill">' + escapeHtml(prefix + text) + attachmentHtml + '</span></div>';
         }
         const outgoing = actorType === 'agent';
+        const isPlatform = actorType === 'platform';
         const fallback = messageTypeLabel(messageType);
         const bodyText = text || (hasImageAttachment ? '' : fallback);
         if (!bodyText && !attachmentHtml) return '';
-        return '<div class="message-row ' + (outgoing ? 'agent' : 'customer') + '">' +
-          '<span class="message-avatar" style="' + avatarStyle(outgoing ? '客服' : (message.actor_id || state.selectedCustomerId || '客')) + '">' + escapeHtml(outgoing ? '客' : avatarText(message.actor_id || state.customer?.display_name || '客')) + '</span>' +
+        const rowClass = outgoing ? 'agent' : (isPlatform ? 'platform' : 'customer');
+        const avatarStyleValue = outgoing
+          ? avatarStyle('客服')
+          : (isPlatform ? 'background:linear-gradient(135deg,#f59e0b,#d97706)' : avatarStyle(message.actor_id || state.selectedCustomerId || '客'));
+        const avatarLabel = outgoing ? '客' : (isPlatform ? '淘' : avatarText(message.actor_id || state.customer?.display_name || '客'));
+        const senderLabel = outgoing ? '客服' : (isPlatform ? '淘宝小二' : '客户');
+        return '<div class="message-row ' + rowClass + '">' +
+          '<span class="message-avatar" style="' + avatarStyleValue + '">' + escapeHtml(avatarLabel) + '</span>' +
           '<div class="message-body">' +
-            '<span class="message-sender">' + (outgoing ? '客服' : '客户') + '</span>' +
+            '<span class="message-sender">' + senderLabel + '</span>' +
             '<div class="message-bubble">' + escapeHtml(bodyText) + attachmentHtml + '</div>' +
             '<span class="message-time">' + escapeHtml(formatMessageTime(message.occurred_at)) + '</span>' +
           '</div>' +
@@ -691,11 +725,7 @@
         const path = '/v1/customers?limit=500' + (query ? '&q=' + encodeURIComponent(query) : '');
         const payload = await apiFetch(path);
         const allCustomers = Array.isArray(payload.items) ? payload.items : [];
-        state.kindCounts = {
-          chat: allCustomers.filter((item) => (item.kind || 'chat') !== 'notice').length,
-          notice: allCustomers.filter((item) => item.kind === 'notice').length,
-        };
-        state.customers = allCustomers.filter((item) => ((item.kind || 'chat') === 'notice') === (state.activeKind === 'notice'));
+        applyCustomerList(allCustomers);
         if (state.selectedCustomerId && !state.customers.some((item) => item.customer_id === state.selectedCustomerId)) {
           if (!query) {
             state.selectedCustomerId = null;
@@ -768,8 +798,8 @@
         clearTimeout(searchTimer);
         searchTimer = setTimeout(async () => {
           try {
-            const payload = await apiFetch('/v1/customers?limit=200' + (state.search.trim() ? '&q=' + encodeURIComponent(state.search.trim()) : ''));
-            state.customers = Array.isArray(payload.items) ? payload.items : [];
+            const payload = await apiFetch('/v1/customers?limit=500' + (state.search.trim() ? '&q=' + encodeURIComponent(state.search.trim()) : ''));
+            applyCustomerList(Array.isArray(payload.items) ? payload.items : []);
             renderCustomerList();
           } catch (error) {
             if (error && error.auth) handleAuthError();

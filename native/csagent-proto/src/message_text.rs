@@ -68,6 +68,63 @@ pub fn is_platform_notice(text: &str) -> bool {
     if trimmed.contains("包裹派送异常") && trimmed.contains("服务") {
         return true;
     }
+    if trimmed.contains("在聊天过程中")
+        && trimmed.contains("好评返现")
+        && trimmed.contains("平台将依照相关规则")
+    {
+        return true;
+    }
+    if trimmed.contains("系统检测买家提及少件/错发") && trimmed.contains("平台将按规处理")
+    {
+        return true;
+    }
+    false
+}
+
+/// Taobao/Qianniu routes platform after-sales staff conversations through a
+/// dedicated conversation domain instead of the normal buyer domain `11001`.
+pub fn is_platform_service_conversation(conversation_id: &str) -> bool {
+    let Some((_, domain)) = conversation_id.rsplit_once('#') else {
+        return false;
+    };
+    let code = domain.split('@').next().unwrap_or(domain).trim();
+    code == "11005"
+}
+
+/// Fallback signatures for Taobao platform customer-service messages that
+/// appear outside the dedicated platform-service conversation domain.
+pub fn is_platform_service_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("亲爱的商家您好") && trimmed.contains("淘宝平台官方客服") {
+        return true;
+    }
+    if trimmed.contains("官方客服与您协商") && trimmed.contains("请立即跟进") {
+        return true;
+    }
+    if trimmed.starts_with("尊敬的卖家您好")
+        && trimmed.contains("订单编号")
+        && trimmed.contains("淘宝通知您")
+    {
+        return true;
+    }
+    if trimmed.contains("买家购买了您店铺的")
+        && (trimmed.contains("这边想和您沟通") || trimmed.contains("想和您确认"))
+    {
+        return true;
+    }
+    if trimmed.contains("您看下是否认可这个方案") && trimmed.contains("我帮您和消费者协商")
+    {
+        return true;
+    }
+    if trimmed.contains("平台将按退货退款") && trimmed.contains("与买家协商") {
+        return true;
+    }
+    if trimmed.contains("现在超时未举证") && trimmed.contains("售后方案") {
+        return true;
+    }
     false
 }
 
@@ -519,7 +576,31 @@ mod tests {
         assert!(is_platform_notice("请尽快回复，避免超时"));
         assert!(is_platform_notice("当前用户来自 商品详情页"));
         assert!(is_platform_notice("包裹派送异常，请按照以下服务"));
+        assert!(is_platform_notice(
+            "在聊天过程中，请勿以骚扰、诱导、好评返现等方式引导用户进行不真实评价，若出现干扰用户评价真实性、客观性、自主性的行为及内容，平台将依照相关规则进行违规处理。"
+        ));
+        assert!(is_platform_notice(
+            "系统检测买家提及少件/错发等关键词，若情形属实，请您积极响应解决，若未协商一致引发买家投诉，平台将按规处理。"
+        ));
         assert!(!is_platform_notice("你好，帮我看看，床到哪里了"));
         assert!(!is_platform_notice("买家已付款了吗？"));
+    }
+
+    #[test]
+    fn detects_taobao_platform_service_conversations_and_messages() {
+        assert!(is_platform_service_conversation(
+            "2221905107656.1-2216377197480.2#11005@cntaobao"
+        ));
+        assert!(!is_platform_service_conversation(
+            "57633953.1-3074455331.1#11001@cntaobao"
+        ));
+        assert!(is_platform_service_text(
+            "亲爱的商家您好，这边是淘宝平台官方客服, 有笔编号为5127923844261027548, 买家昵称为zhanquan1975的订单需要找您沟通一下～"
+        ));
+        assert!(is_platform_service_text("官方客服与您协商，请立即跟进"));
+        assert!(is_platform_service_text(
+            "好的，收到您这边反馈，那平台将按退货退款、退货运费由卖家承担去与买家协商，感谢您的配合。"
+        ));
+        assert!(!is_platform_service_text("你好，帮我看看，床到哪里了"));
     }
 }

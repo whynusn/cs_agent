@@ -9,9 +9,9 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use csagent_proto::{
-    is_platform_notice, new_id, normalize_message_text, now_rfc3339, CanonicalIdentity,
-    EventBatchRequest, EventBatchResponse, FocusCandidate, FocusResolveRequest,
-    FocusResolveResponse, PlatformEvent, RejectedEvent,
+    is_platform_notice, is_platform_service_conversation, is_platform_service_text, new_id,
+    normalize_message_text, now_rfc3339, CanonicalIdentity, EventBatchRequest, EventBatchResponse,
+    FocusCandidate, FocusResolveRequest, FocusResolveResponse, PlatformEvent, RejectedEvent,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -94,9 +94,18 @@ fn normalize_limit(limit: usize) -> i64 {
 
 fn repair_legacy_messages(conn: &mut Connection) -> Result<(), StoreError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 1 {
-        return Ok(());
+    if version < 1 {
+        repair_v1_legacy_messages(conn)?;
+        conn.execute_batch("PRAGMA user_version = 1;")?;
     }
+    if version < 2 {
+        repair_platform_service_messages(conn)?;
+        conn.execute_batch("PRAGMA user_version = 2;")?;
+    }
+    Ok(())
+}
+
+fn repair_v1_legacy_messages(conn: &mut Connection) -> Result<(), StoreError> {
     let rows: Vec<(String, String, String, String, String, String, String)> = {
         let mut statement = conn.prepare(
             "SELECT event_id, session_id, COALESCE(actor_type, ''), COALESCE(actor_id, ''), \
@@ -203,7 +212,33 @@ fn repair_legacy_messages(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
     }
     tx.commit()?;
-    conn.execute_batch("PRAGMA user_version = 1;")?;
+    Ok(())
+}
+
+fn repair_platform_service_messages(conn: &mut Connection) -> Result<(), StoreError> {
+    let rows: Vec<(String, String, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT m.event_id, COALESCE(m.text, ''), COALESCE(s.conversation_id, '') \
+             FROM session_messages m JOIN sessions s ON s.session_id = m.session_id \
+             WHERE LOWER(COALESCE(m.actor_type, '')) = 'customer'",
+        )?;
+        let mapped = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row?);
+        }
+        collected
+    };
+    let tx = conn.transaction()?;
+    for (event_id, text, conversation_id) in rows {
+        if is_platform_service_conversation(&conversation_id) || is_platform_service_text(&text) {
+            tx.execute(
+                "UPDATE session_messages SET actor_type='platform' WHERE event_id=?1",
+                params![event_id],
+            )?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2293,7 +2328,14 @@ fn apply_message_presentation(items: &mut [Value]) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let actor_type = if current_actor.eq_ignore_ascii_case("customer")
+        let platform_service = item
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .is_some_and(is_platform_service_conversation)
+            || is_platform_service_text(&display_text);
+        let actor_type = if current_actor.eq_ignore_ascii_case("customer") && platform_service {
+            "platform".to_string()
+        } else if current_actor.eq_ignore_ascii_case("customer")
             && aliases
                 .iter()
                 .any(|alias| alias.eq_ignore_ascii_case(&actor_id))
@@ -2326,6 +2368,7 @@ fn query_customers(
              SELECT s.session_id, s.conversation_id, s.shop_id, s.account_id, s.updated_at, s.buyer_id, \
                     CASE WHEN TRIM(COALESCE(s.buyer_id, '')) = '' THEN s.conversation_id ELSE TRIM(s.buyer_id) END AS customer_id, \
                     CASE \
+                        WHEN s.conversation_id LIKE '%#11005@%' THEN 'platform' \
                         WHEN s.conversation_id LIKE '%@cntaobao%' \
                              AND s.conversation_id NOT LIKE '1000_VU_%' \
                              AND s.conversation_id NOT LIKE '1000_V%' THEN 'chat' \
@@ -2346,7 +2389,8 @@ fn query_customers(
                     COUNT(m.event_id) AS message_count, \
                     MAX(m.occurred_at) AS last_message_at, \
                     MAX(cs.updated_at) AS last_session_at, \
-                    MAX(CASE WHEN cs.session_kind = 'chat' THEN 1 ELSE 0 END) AS is_chat \
+                    MAX(CASE WHEN cs.session_kind = 'chat' THEN 1 ELSE 0 END) AS is_chat, \
+                    MAX(CASE WHEN cs.session_kind = 'platform' THEN 1 ELSE 0 END) AS is_platform \
              FROM customer_sessions cs \
              LEFT JOIN session_messages m ON m.session_id = cs.session_id \
                AND (TRIM(COALESCE(m.text, '')) != '' OR m.attachments_json != '[]') \
@@ -2363,7 +2407,7 @@ fn query_customers(
          ) \
          SELECT stats.customer_id, stats.buyer_id, stats.session_count, stats.message_count, \
                 stats.last_message_at, stats.last_session_at, \
-                lm.session_id, lm.actor_type, lm.message_type, lm.text, stats.is_chat \
+                lm.session_id, lm.actor_type, lm.message_type, lm.text, stats.is_chat, stats.is_platform \
          FROM customer_stats stats \
          LEFT JOIN latest_message lm ON lm.customer_id = stats.customer_id AND lm.rn = 1 \
          WHERE {filter} \
@@ -2385,6 +2429,7 @@ fn query_customers(
             row.get::<_, Option<String>>(8)?,
             row.get::<_, Option<String>>(9)?,
             row.get::<_, i64>(10)?,
+            row.get::<_, i64>(11)?,
         ))
     })?;
     let mut items = Vec::new();
@@ -2401,8 +2446,15 @@ fn query_customers(
             last_message_type,
             last_text,
             is_chat,
+            is_platform,
         ) = row?;
-        let kind = if is_chat > 0 { "chat" } else { "notice" };
+        let kind = if is_platform > 0 {
+            "platform"
+        } else if is_chat > 0 {
+            "chat"
+        } else {
+            "notice"
+        };
         let display_name = buyer_id
             .clone()
             .filter(|value| !value.trim().is_empty())
@@ -2687,7 +2739,7 @@ fn ingest_one(
             .map(|value| value.source_message_id.clone())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| event.idempotency_key.clone());
-        let actor_type = if operator {
+        let mut actor_type = if operator {
             "agent".to_string()
         } else {
             event
@@ -2698,6 +2750,12 @@ fn ingest_one(
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "customer".to_string())
         };
+        if actor_type == "customer"
+            && (is_platform_service_conversation(&identity.conversation_id)
+                || is_platform_service_text(&text))
+        {
+            actor_type = "platform".to_string();
+        }
         let actor_id = event
             .payload
             .actor
@@ -2716,6 +2774,28 @@ fn ingest_one(
             .unwrap_or_default();
         let store_message = !text.trim().is_empty() || !attachments.is_empty();
         if store_message {
+            let stored_payload = if actor_type == "platform" {
+                let mut payload = event.payload.clone();
+                if let Some(actor) = payload.actor.as_mut() {
+                    actor.actor_type = "platform".to_string();
+                }
+                if let Some(source) = payload.source.as_mut().and_then(Value::as_object_mut) {
+                    source.insert("platform_service".to_string(), json!(true));
+                    source.insert(
+                        "platform_marker".to_string(),
+                        json!(
+                            if is_platform_service_conversation(&identity.conversation_id) {
+                                "conversation_domain:11005"
+                            } else {
+                                "text:official_customer_service"
+                            }
+                        ),
+                    );
+                }
+                serde_json::to_string(&payload)?
+            } else {
+                serde_json::to_string(&event.payload)?
+            };
             tx.execute(
                 "INSERT INTO session_messages(event_id, session_id, source_message_id, occurred_at, actor_type, actor_id, message_type, text, attachments_json, payload_json, trace_id, created_at) \
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -2729,7 +2809,7 @@ fn ingest_one(
                     message_kind,
                     text,
                     serde_json::to_string(&attachments)?,
-                    serde_json::to_string(&event.payload)?,
+                    stored_payload,
                     event.trace_id,
                     now
                 ],
@@ -2738,7 +2818,7 @@ fn ingest_one(
                 message_kind_lower.as_str(),
                 "read" | "sender" | "internal" | "system"
             );
-            if !operator && !is_notice && !text.trim().is_empty() {
+            if actor_type == "customer" && !is_notice && !text.trim().is_empty() {
                 should_schedule = true;
                 customer_text = Some(text);
             }
@@ -2933,7 +3013,7 @@ mod tests {
     fn legacy_repair_fixes_operator_buyer_and_internal_notice() {
         let mut conn = Connection::open_in_memory().expect("memory db");
         conn.execute_batch(
-            "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, buyer_id TEXT);
+            "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, buyer_id TEXT, conversation_id TEXT);
              CREATE TABLE session_messages(
                  event_id TEXT PRIMARY KEY, session_id TEXT, actor_type TEXT, actor_id TEXT,
                  message_type TEXT, text TEXT, payload_json TEXT
@@ -2941,7 +3021,7 @@ mod tests {
         )
         .expect("schema");
         conn.execute(
-            "INSERT INTO sessions(session_id, buyer_id) VALUES ('s1', '谢罗123456789')",
+            "INSERT INTO sessions(session_id, buyer_id, conversation_id) VALUES ('s1', '谢罗123456789', '57633953.1-3074455331.1#11001@cntaobao')",
             [],
         )
         .expect("session");
@@ -2979,6 +3059,22 @@ mod tests {
             .expect("message");
         }
 
+        conn.execute(
+            "INSERT INTO sessions(session_id, buyer_id, conversation_id) VALUES ('s2', '徐栖鹤', '2221905107656.1-2216377197480.2#11005@cntaobao')",
+            [],
+        )
+        .expect("platform session");
+        conn.execute(
+            "INSERT INTO session_messages VALUES ('e4','s2','customer','徐栖鹤','text','官方客服与您协商，请立即跟进','{}')",
+            [],
+        )
+        .expect("platform conversation message");
+        conn.execute(
+            "INSERT INTO session_messages VALUES ('e5','s1','customer','王恒tttttytttyyyhu','text','亲爱的商家您好，这边是淘宝平台官方客服','{}')",
+            [],
+        )
+        .expect("platform text message");
+
         repair_legacy_messages(&mut conn).expect("repair");
 
         let buyer: String = conn
@@ -3005,9 +3101,77 @@ mod tests {
             )
             .expect("type");
         assert_eq!(e3_type, "internal");
+        for event_id in ["e4", "e5"] {
+            let actor: String = conn
+                .query_row(
+                    "SELECT actor_type FROM session_messages WHERE event_id=?1",
+                    params![event_id],
+                    |row| row.get(0),
+                )
+                .expect("platform actor");
+            assert_eq!(actor, "platform", "{event_id}");
+        }
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
+    }
+
+    #[test]
+    fn platform_service_messages_are_stored_as_platform_and_not_scheduled() {
+        use csagent_proto::{Actor, MessageContent, PlatformEventPayload};
+
+        let store = SqliteStore::open_in_memory().expect("store");
+        let event = PlatformEvent {
+            schema_version: csagent_proto::PROTOCOL_VERSION.to_string(),
+            event_id: "qn-platform-1".to_string(),
+            message_type: "platform.message.created".to_string(),
+            producer: "csagent-native-collector".to_string(),
+            producer_instance: "vm-1".to_string(),
+            trace_id: None,
+            causation_id: None,
+            occurred_at: "2027-01-02T09:53:00.000Z".to_string(),
+            sent_at: "2027-01-02T09:53:00.000Z".to_string(),
+            sequence: 1_794_704_327_469,
+            idempotency_key: "qn-platform-1".to_string(),
+            payload: PlatformEventPayload {
+                platform: "taobao".to_string(),
+                shop_id: "391610546".to_string(),
+                account_id: Some("ZhangYue".to_string()),
+                buyer_id: Some("徐栖鹤".to_string()),
+                customer_profile: None,
+                conversation_id: Some("2221905107656.1-2216377197480.2#11005@cntaobao".to_string()),
+                actor: Some(Actor {
+                    actor_type: "customer".to_string(),
+                    id: "徐栖鹤".to_string(),
+                }),
+                message: Some(MessageContent {
+                    source_message_id: "4470292339183.PNM".to_string(),
+                    message_type: "text".to_string(),
+                    text: "亲爱的商家您好，这边是淘宝平台官方客服".to_string(),
+                    attachments: None,
+                }),
+                order: None,
+                logistics: None,
+                source: Some(json!({"detection_source": "memory_msgpack"})),
+            },
+        };
+
+        let outcome = store.ingest_single(&event).expect("ingest");
+        assert!(!outcome.should_schedule);
+        let messages = store
+            .list_customer_messages("徐栖鹤", None, 10)
+            .expect("messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["actor_type"], json!("platform"));
+        assert_eq!(messages[0]["payload"]["actor"]["type"], json!("platform"));
+        assert_eq!(
+            messages[0]["payload"]["source"]["platform_marker"],
+            json!("conversation_domain:11005")
+        );
+        let customers = store.list_customers(10, None).expect("customers");
+        assert_eq!(customers.len(), 1);
+        assert_eq!(customers[0]["customer_id"], json!("徐栖鹤"));
+        assert_eq!(customers[0]["kind"], json!("platform"));
     }
 }

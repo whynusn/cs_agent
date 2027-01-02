@@ -2,16 +2,16 @@
 ; Built by native/scripts/package-windows.ps1 via Inno Setup 6 (ISCC.exe).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.1.3"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\csagent-native-0.1.2-win-x64"
+  #define SourceDir "..\dist\csagent-native-0.1.3-win-x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "csagent-collector-setup-0.1.2-win-x64"
+  #define OutputBaseFilename "csagent-collector-setup-0.1.3-win-x64"
 #endif
 
 [Setup]

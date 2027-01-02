@@ -1,8 +1,8 @@
 //! Convert Qianniu MessagePack observations into canonical platform events.
 
 use csagent_proto::{
-    is_platform_notice, normalize_message_text, Actor, MessageContent, PlatformEvent,
-    PlatformEventPayload,
+    is_platform_notice, is_platform_service_conversation, is_platform_service_text,
+    normalize_message_text, Actor, MessageContent, PlatformEvent, PlatformEventPayload,
 };
 
 use crate::config::CollectorConfig;
@@ -62,6 +62,9 @@ pub fn parse_message_pack(
             .unwrap_or(content_metadata)
     };
     let push_metadata = body.get(&Value::Int(10)).cloned().unwrap_or(Value::Nil);
+    let push_msg_type = find_field(&push_metadata, "pushMsgType", 0)
+        .and_then(value_text)
+        .or_else(|| find_field(body, "pushMsgType", 0).and_then(value_text));
 
     let scopes: [&Value; 4] = [&metadata, &push_metadata, &content_root, body];
     let sender_nick = identity_nick(&scopes, "sender");
@@ -135,6 +138,16 @@ pub fn parse_message_pack(
         Some(true) => true,
         _ => sender_is_operator && !receiver_is_operator,
     };
+    let platform_conversation = is_platform_service_conversation(&conversation_id);
+    let platform_text = is_platform_service_text(&text);
+    let platform_service = !outgoing && (platform_conversation || platform_text);
+    let platform_marker = platform_service.then_some({
+        if platform_conversation {
+            "conversation_domain:11005"
+        } else {
+            "text:official_customer_service"
+        }
+    });
     let buyer = if outgoing {
         if !receiver_is_operator {
             receiver.clone()
@@ -184,6 +197,9 @@ pub fn parse_message_pack(
         "receiver_nick": receiver_nick,
         "buyer_id": buyer,
         "direction": if outgoing { "out" } else { "in" },
+        "push_msg_type": push_msg_type,
+        "platform_service": platform_service,
+        "platform_marker": platform_marker,
     });
 
     Some(PlatformEvent {
@@ -208,6 +224,8 @@ pub fn parse_message_pack(
             actor: Some(Actor {
                 actor_type: if outgoing {
                     "agent".to_string()
+                } else if platform_service {
+                    "platform".to_string()
                 } else {
                     "customer".to_string()
                 },
@@ -1367,5 +1385,80 @@ mod tests {
             events[0].payload.message.as_ref().unwrap().text,
             "通过锚点发现的手动回复"
         );
+    }
+
+    #[test]
+    fn marks_platform_service_conversation_as_platform_actor() {
+        let mut config = config();
+        config.operator_account = "ZhangYue".into();
+        config.operator_aliases.clear();
+        let metadata = map(vec![
+            (string("sender_nick"), string("cntaobao徐栖鹤")),
+            (
+                string("receiver_nick"),
+                string("cntaobao盛成家居生活馆:七月"),
+            ),
+        ]);
+        let content = map(vec![
+            (
+                Value::Int(1),
+                string("亲爱的商家您好，这边是淘宝平台官方客服, 有笔编号为5127923844261027548, 买家昵称为zhanquan1975的订单需要找您沟通一下～"),
+            ),
+            (Value::Int(2), metadata),
+        ]);
+        let body = map(vec![
+            (
+                Value::Int(2),
+                string("2221905107656.1-2216377197480.2#11005@cntaobao"),
+            ),
+            (Value::Int(3), string("4470292339183.PNM")),
+            (Value::Int(5), Value::Int(1_794_704_327_469)),
+            (Value::Int(6), content),
+        ]);
+        let mut buffer = Vec::new();
+        encode_value(&mut buffer, &Value::Map(vec![(Value::Int(1), body)]));
+
+        let event = parse_message_pack(&mut config, &buffer, 0, buffer.len(), 0x7f110000)
+            .expect("platform service event should parse");
+
+        let actor = event.payload.actor.as_ref().expect("actor");
+        assert_eq!(actor.actor_type, "platform");
+        assert_eq!(actor.id, "徐栖鹤");
+        assert!(!event.is_operator_message());
+        let source = event.payload.source.expect("source");
+        assert_eq!(source["platform_service"], true);
+        assert_eq!(source["platform_marker"], "conversation_domain:11005");
+
+        let seller_metadata = map(vec![
+            (string("sender_nick"), string("cntaobao盛成家居生活馆:七月")),
+            (string("receiver_nick"), string("cntaobao徐栖鹤")),
+        ]);
+        let seller_content = map(vec![
+            (Value::Int(1), string("收到，这边马上核实")),
+            (Value::Int(2), seller_metadata),
+        ]);
+        let seller_body = map(vec![
+            (
+                Value::Int(2),
+                string("2221905107656.1-2216377197480.2#11005@cntaobao"),
+            ),
+            (Value::Int(3), string("4470292339184.PNM")),
+            (Value::Int(5), Value::Int(1_794_704_327_500)),
+            (Value::Int(6), seller_content),
+        ]);
+        let mut seller_buffer = Vec::new();
+        encode_value(
+            &mut seller_buffer,
+            &Value::Map(vec![(Value::Int(1), seller_body)]),
+        );
+        let seller_event = parse_message_pack(
+            &mut config,
+            &seller_buffer,
+            0,
+            seller_buffer.len(),
+            0x7f110010,
+        )
+        .expect("seller reply should parse");
+        assert!(seller_event.is_operator_message());
     }
 }

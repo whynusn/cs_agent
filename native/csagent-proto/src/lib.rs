@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 
 pub mod message_text;
 
-pub use message_text::{is_platform_notice, normalize_message_text};
+pub use message_text::{
+    is_platform_notice, is_platform_service_conversation, is_platform_service_text,
+    normalize_message_text,
+};
 
 /// Protocol version supported by these native processes.
 pub const PROTOCOL_VERSION: &str = "1.0";
