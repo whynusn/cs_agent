@@ -23,6 +23,9 @@ pub struct CollectorConfig {
     pub operator_account: String,
     pub operator_user_id: String,
     pub operator_aliases: Vec<String>,
+    /// Seller ids observed in Qianniu conversation ids; multi-account clients can
+    /// expose several seller ids in the same process.
+    pub operator_seller_ids: Vec<String>,
     /// Seller id embedded in Qianniu conversation ids (`<buyer>.1-<seller>.1#...`).
     pub seller_id: String,
     /// Per-account or per-seller shop mappings from `[shops]` / `CS_AGENT_SHOP_MAP`.
@@ -34,6 +37,7 @@ pub struct CollectorConfig {
     pub renderer_process_names: Vec<String>,
     pub renderer_scan_interval_ms: u64,
     pub renderer_max_processes: usize,
+    pub memory_max_processes: usize,
     pub signature_text: String,
     pub json_parser_enabled: bool,
     pub fast_interval_ms: u64,
@@ -88,6 +92,7 @@ impl CollectorConfig {
             operator_account: user_name(),
             operator_user_id: String::new(),
             operator_aliases: Vec::new(),
+            operator_seller_ids: Vec::new(),
             seller_id: String::new(),
             shop_mappings: Vec::new(),
 
@@ -102,6 +107,7 @@ impl CollectorConfig {
             renderer_process_names: vec!["AliRender".to_string()],
             renderer_scan_interval_ms: 15_000,
             renderer_max_processes: 1,
+            memory_max_processes: 6,
             signature_text: "QNLKMSG".to_string(),
             json_parser_enabled: true,
             fast_interval_ms: 250,
@@ -195,6 +201,8 @@ impl CollectorConfig {
             config.renderer_max_processes,
         )
         .max(1);
+        config.memory_max_processes =
+            get_number(&map, "memory.max_processes", config.memory_max_processes).clamp(1, 64);
         config.signature_text = get_string(&map, "memory.signature_text", &config.signature_text);
         config.json_parser_enabled = get_bool(
             &map,
@@ -336,6 +344,42 @@ impl CollectorConfig {
         } else {
             Some(shop)
         }
+    }
+
+    /// Learn a numeric seller id observed in a Qianniu conversation id.
+    /// Multi-account clients can expose multiple seller ids in one process.
+    pub fn learn_operator_seller_id(&mut self, raw: &str) -> bool {
+        let seller = raw.trim();
+        if seller.len() < 6
+            || seller.len() > 32
+            || !seller.chars().all(|character| character.is_ascii_digit())
+        {
+            return false;
+        }
+        if self.seller_id.trim().is_empty() {
+            self.seller_id = seller.to_string();
+        }
+        if seller == self.seller_id.trim()
+            || self.operator_seller_ids.iter().any(|known| known == seller)
+        {
+            return true;
+        }
+        if self.operator_seller_ids.len() >= 64 {
+            self.operator_seller_ids.remove(0);
+        }
+        self.operator_seller_ids.push(seller.to_string());
+        true
+    }
+
+    /// Whether a value is a seller id observed in conversation ids.
+    pub fn is_known_seller_id(&self, candidate: &str) -> bool {
+        let candidate = candidate.trim();
+        !candidate.is_empty()
+            && (candidate == self.seller_id.trim()
+                || self
+                    .operator_seller_ids
+                    .iter()
+                    .any(|known| known == candidate))
     }
 
     /// Resolve a shop from an operator account or seller id mapping.

@@ -146,6 +146,7 @@ pub fn parse_message_pack(
         config.operator_account.clone()
     };
 
+    learn_operator_seller_from_conversation(config, Some(&conversation_id));
     let actor_id = sender_target.clone().unwrap_or(sender);
     let source = serde_json::json!({
         "detection_source": "memory_msgpack",
@@ -719,7 +720,12 @@ pub fn clean_ali_id(nick: Option<&str>) -> Option<String> {
         value.drain(0.."cntaobao".len());
     }
     let trimmed = value.trim().to_string();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed
+            .chars()
+            .any(|character| character.is_control() || character == '\u{FFFD}')
+    {
         None
     } else {
         Some(trimmed)
@@ -773,6 +779,15 @@ fn first_non_empty<const N: usize>(values: [Option<String>; N]) -> Option<String
         .map(|value| value.trim().to_string())
 }
 
+pub(crate) fn learn_operator_seller_from_conversation(
+    config: &mut CollectorConfig,
+    conversation_id: Option<&str>,
+) {
+    if let Some(seller) = conversation_id.and_then(crate::config::seller_id_from_conversation_id) {
+        config.learn_operator_seller_id(&seller);
+    }
+}
+
 pub(crate) fn is_operator_identity(value: &str, config: &CollectorConfig) -> bool {
     if value.trim().is_empty() {
         return false;
@@ -788,6 +803,9 @@ pub(crate) fn is_operator_identity(value: &str, config: &CollectorConfig) -> boo
         .iter()
         .any(|alias| candidate.eq_ignore_ascii_case(alias))
     {
+        return true;
+    }
+    if config.is_known_seller_id(candidate) {
         return true;
     }
     if !config.operator_user_id.is_empty() {

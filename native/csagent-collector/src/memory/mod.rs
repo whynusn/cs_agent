@@ -267,7 +267,14 @@ impl MemoryCollector {
             self.last_status = "memory_disabled".to_string();
             return Vec::new();
         }
-        let targets = open_matching_processes(base, false);
+        let mut targets = open_matching_processes(base, false);
+        if targets.len() > base.memory_max_processes {
+            for (handle, _) in targets.drain(base.memory_max_processes..) {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
         if targets.is_empty() {
             self.processes.clear();
             self.last_status = "target_not_found".to_string();
@@ -276,6 +283,7 @@ impl MemoryCollector {
         let active_pids: HashSet<u32> = targets.iter().map(|(_, pid)| *pid).collect();
         self.processes.retain(|pid, _| active_pids.contains(pid));
         patterns::reset_stats();
+        let scan_started = Instant::now();
 
         let mut all_events = Vec::new();
         let mut status_parts = Vec::new();
@@ -489,6 +497,8 @@ impl MemoryCollector {
             status_parts.join(" | ")
         );
         metrics::global().record_scan(any_full_scan);
+        metrics::global()
+            .record_scan_duration(any_full_scan, scan_started.elapsed().as_millis() as u64);
         all_events
     }
 }

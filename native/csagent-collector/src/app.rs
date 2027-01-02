@@ -8,13 +8,19 @@ use serde_json::json;
 
 use crate::config::{machine_name, CollectorConfig};
 use crate::logging;
-use crate::memory::{MemoryCollector, RendererCollector};
+use crate::memory::{MemoryCollector, ProcessSnapshot, RendererCollector};
 use crate::metrics;
 use crate::normalize::dedup::SeenCache;
 use crate::outbox::Sender;
 use crate::outbox::{EventQueue, OutboxStore};
 use crate::single_instance::SingleInstance;
 use crate::triggers::{FileWatcher, TriggerSignal, UdpWatcher, UiaWatcher};
+
+#[derive(Default)]
+struct MemoryTelemetry {
+    status: String,
+    snapshots: Vec<ProcessSnapshot>,
+}
 
 /// Long-running native collector application.
 pub struct CollectorApp {
@@ -24,7 +30,9 @@ pub struct CollectorApp {
     outbox: Arc<OutboxStore>,
     queue: Arc<EventQueue>,
     memory: Arc<Mutex<MemoryCollector>>,
+    memory_telemetry: Arc<Mutex<MemoryTelemetry>>,
     renderer: Arc<Mutex<RendererCollector>>,
+    renderer_status_cache: Arc<Mutex<String>>,
     uia_status: Arc<Mutex<String>>,
     uia: Option<UiaWatcher>,
     file: Option<FileWatcher>,
@@ -46,7 +54,12 @@ impl CollectorApp {
         let seen = Arc::new(SeenCache::new(config.max_seen_events));
         let queue = Arc::new(EventQueue::new(outbox.clone()));
         let memory = Arc::new(Mutex::new(MemoryCollector::new(seen.clone())));
+        let memory_telemetry = Arc::new(Mutex::new(MemoryTelemetry {
+            status: "starting".to_string(),
+            snapshots: Vec::new(),
+        }));
         let renderer = Arc::new(Mutex::new(RendererCollector::new(seen.clone())));
+        let renderer_status_cache = Arc::new(Mutex::new("starting".to_string()));
         let trigger = Arc::new(TriggerSignal::default());
         let shared_config = Arc::new(Mutex::new(config.clone()));
         let uia = UiaWatcher::new(shared_config.clone(), trigger.clone());
@@ -62,7 +75,9 @@ impl CollectorApp {
             outbox,
             queue,
             memory,
+            memory_telemetry,
             renderer,
+            renderer_status_cache,
             uia_status,
             uia,
             file,
@@ -143,6 +158,7 @@ impl CollectorApp {
 
         let scan_config = self.config.clone();
         let scan_memory = self.memory.clone();
+        let scan_telemetry = self.memory_telemetry.clone();
         let scan_queue = self.queue.clone();
         let scan_trigger = self.trigger.clone();
         let scan_running = self.running.clone();
@@ -153,6 +169,7 @@ impl CollectorApp {
                     scan_loop(
                         scan_config,
                         scan_memory,
+                        scan_telemetry,
                         scan_queue,
                         scan_trigger,
                         scan_running,
@@ -175,6 +192,7 @@ impl CollectorApp {
 
         let renderer_config = self.config.clone();
         let renderer_collector = self.renderer.clone();
+        let renderer_status = self.renderer_status_cache.clone();
         let renderer_queue = self.queue.clone();
         let renderer_running = self.running.clone();
         self.workers.push(
@@ -184,6 +202,7 @@ impl CollectorApp {
                     renderer_loop(
                         renderer_config,
                         renderer_collector,
+                        renderer_status,
                         renderer_queue,
                         renderer_running,
                     )
@@ -192,8 +211,8 @@ impl CollectorApp {
         );
 
         let heartbeat_config = self.config.clone();
-        let heartbeat_memory = self.memory.clone();
-        let heartbeat_renderer = self.renderer.clone();
+        let heartbeat_memory_telemetry = self.memory_telemetry.clone();
+        let heartbeat_renderer_status = self.renderer_status_cache.clone();
         let heartbeat_queue = self.queue.clone();
         let heartbeat_outbox = self.outbox.clone();
         let heartbeat_uia = self.uia_status.clone();
@@ -205,8 +224,8 @@ impl CollectorApp {
                 .spawn(move || {
                     heartbeat_loop(
                         heartbeat_config,
-                        heartbeat_memory,
-                        heartbeat_renderer,
+                        heartbeat_memory_telemetry,
+                        heartbeat_renderer_status,
                         heartbeat_queue,
                         heartbeat_outbox,
                         heartbeat_uia,
@@ -265,6 +284,7 @@ impl CollectorApp {
 fn scan_loop(
     config: Arc<Mutex<CollectorConfig>>,
     memory: Arc<Mutex<MemoryCollector>>,
+    telemetry: Arc<Mutex<MemoryTelemetry>>,
     queue: Arc<EventQueue>,
     trigger: Arc<TriggerSignal>,
     running: Arc<AtomicBool>,
@@ -318,10 +338,20 @@ fn scan_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .should_force_full(snapshot.full_scan_interval_ms);
-        let events = memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scan_once(&snapshot, force_full);
+        if let Ok(mut current) = telemetry.lock() {
+            current.status = "scanning".to_string();
+        }
+        let (events, status, snapshots) = {
+            let mut collector = memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let events = collector.scan_once(&snapshot, force_full);
+            (events, collector.status(), collector.snapshots())
+        };
+        if let Ok(mut current) = telemetry.lock() {
+            current.status = status;
+            current.snapshots = snapshots;
+        }
 
         if !events.is_empty() {
             for event in events {
@@ -351,6 +381,7 @@ fn scan_loop(
 fn renderer_loop(
     config: Arc<Mutex<CollectorConfig>>,
     renderer: Arc<Mutex<RendererCollector>>,
+    status_cache: Arc<Mutex<String>>,
     queue: Arc<EventQueue>,
     running: Arc<AtomicBool>,
 ) {
@@ -387,10 +418,21 @@ fn renderer_loop(
         }
 
         let started = Instant::now();
-        let events = renderer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scan_once(&snapshot);
+        if let Ok(mut current) = status_cache.lock() {
+            current.clear();
+            current.push_str("scanning");
+        }
+        let (events, renderer_status) = {
+            let mut collector = renderer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let events = collector.scan_once(&snapshot);
+            (events, collector.status().to_string())
+        };
+        if let Ok(mut current) = status_cache.lock() {
+            current.clear();
+            current.push_str(&renderer_status);
+        }
         if !events.is_empty() {
             let count = events.len();
             for event in events {
@@ -494,8 +536,8 @@ fn post_loop(queue: Arc<EventQueue>, sender: Sender, running: Arc<AtomicBool>) {
 #[allow(clippy::too_many_arguments)]
 fn heartbeat_loop(
     config: Arc<Mutex<CollectorConfig>>,
-    memory: Arc<Mutex<MemoryCollector>>,
-    renderer: Arc<Mutex<RendererCollector>>,
+    memory_telemetry: Arc<Mutex<MemoryTelemetry>>,
+    renderer_status_cache: Arc<Mutex<String>>,
     queue: Arc<EventQueue>,
     outbox: Arc<OutboxStore>,
     uia_status: Arc<Mutex<String>>,
@@ -507,14 +549,14 @@ fn heartbeat_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let (memory_status, processes) = match memory.try_lock() {
-            Ok(guard) => (guard.status(), guard.snapshots()),
-            Err(_) => ("scanning".to_string(), Vec::new()),
+        let (memory_status, processes) = match memory_telemetry.lock() {
+            Ok(guard) => (guard.status.clone(), guard.snapshots.clone()),
+            Err(_) => ("unavailable".to_string(), Vec::new()),
         };
-        let renderer_status = match renderer.try_lock() {
-            Ok(guard) => guard.status().to_string(),
-            Err(_) => "scanning".to_string(),
-        };
+        let renderer_status = renderer_status_cache
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_else(|_| "unavailable".to_string());
         let uia = uia_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

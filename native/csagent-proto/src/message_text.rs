@@ -59,6 +59,15 @@ pub fn is_platform_notice(text: &str) -> bool {
     if trimmed.contains("预计赔付金额") && trimmed.contains("违规") {
         return true;
     }
+    if trimmed.contains("请尽快回复") && trimmed.contains("避免超时") {
+        return true;
+    }
+    if trimmed.starts_with("当前用户来自") {
+        return true;
+    }
+    if trimmed.contains("包裹派送异常") && trimmed.contains("服务") {
+        return true;
+    }
     false
 }
 
@@ -507,6 +516,9 @@ mod tests {
             "买家已付款: 买家：eve泽泽，740.01元，1件"
         ));
         assert!(is_platform_notice("由 小羽毛 转交给 七月，原因【其他】"));
+        assert!(is_platform_notice("请尽快回复，避免超时"));
+        assert!(is_platform_notice("当前用户来自 商品详情页"));
+        assert!(is_platform_notice("包裹派送异常，请按照以下服务"));
         assert!(!is_platform_notice("你好，帮我看看，床到哪里了"));
         assert!(!is_platform_notice("买家已付款了吗？"));
     }

@@ -207,6 +207,7 @@ pub fn scan_buffer(
         }
     }
 
+    let mut json_candidates: Vec<(usize, bool, bool)> = Vec::new();
     for (pattern, utf16, require_envelope) in [
         (JSON_SID_SIGNATURE, false, true),
         (JSON_MID_SIGNATURE, false, false),
@@ -216,33 +217,38 @@ pub fn scan_buffer(
         (JSON_MESSAGE_ID_UTF16_SIGNATURE, true, false),
         (JSON_MSG_ID_UTF16_SIGNATURE, true, false),
     ] {
-        let json_positions = find_all_limited(buffer, pattern, 512);
-        JSON_CANDIDATES.fetch_add(json_positions.len() as u64, Ordering::Relaxed);
-        for index in json_positions {
-            if !json_candidate_prefilter(buffer, index, buffer.len(), utf16, require_envelope) {
-                continue;
-            }
-            if let Some(event) = parse_json_like(
-                config,
-                buffer,
-                index,
-                buffer.len(),
-                utf16,
-                base_address + index as u64,
-                require_envelope,
-            ) {
-                if event.validate().is_ok() {
-                    JSON_EVENTS.fetch_add(1, Ordering::Relaxed);
-                    metrics::global().record_parse_hit("memory_json");
-                    accept_event(seen, event, events);
-                    if events.len() >= config.max_events_per_scan {
-                        break;
-                    }
-                }
-            }
+        for index in find_all_limited(buffer, pattern, 512) {
+            json_candidates.push((index, utf16, require_envelope));
         }
+    }
+    json_candidates.sort_by_key(|(index, utf16, _)| (*utf16, *index));
+    json_candidates.dedup_by_key(|(index, utf16, _)| (*utf16, *index));
+    json_candidates.truncate(256);
+    JSON_CANDIDATES.fetch_add(json_candidates.len() as u64, Ordering::Relaxed);
+    for (index, utf16, require_envelope) in json_candidates {
         if events.len() >= config.max_events_per_scan {
             break;
+        }
+        if !json_candidate_prefilter(buffer, index, buffer.len(), utf16, require_envelope) {
+            continue;
+        }
+        if let Some(event) = parse_json_like(
+            config,
+            buffer,
+            index,
+            buffer.len(),
+            utf16,
+            base_address + index as u64,
+            require_envelope,
+        ) {
+            if event.validate().is_ok() {
+                JSON_EVENTS.fetch_add(1, Ordering::Relaxed);
+                metrics::global().record_parse_hit("memory_json");
+                if event.is_operator_message() {
+                    metrics::global().record_operator_event();
+                }
+                accept_event(seen, event, events);
+            }
         }
     }
 

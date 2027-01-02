@@ -170,6 +170,15 @@
     .notice-time { color: #98a3b2; font-size: 10px; margin-bottom: 3px; }
     .attachment-line { margin-top: 6px; font-size: 11px; opacity: .85; }
     .attachment-line a { color: inherit; text-decoration: underline; }
+    .image-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .message-bubble > .image-attachments:first-child { margin-top: 0; }
+    .image-attachment { display: block; line-height: 0; }
+    .message-image {
+      display: block; max-width: min(240px, 100%); max-height: 280px;
+      border-radius: 8px; border: 1px solid rgba(15, 23, 42, .08);
+      background: #fff; object-fit: cover;
+    }
+    .notice-card .message-image { max-width: 220px; max-height: 240px; }
     .empty-state {
       height: 100%; min-height: 260px; display: grid; place-items: center; align-content: center;
       gap: 8px; color: #96a2b2; text-align: center; padding: 24px;
@@ -573,19 +582,38 @@
         return true;
       }
 
+      function attachmentUrl(attachment) {
+        return attachment && typeof attachment.uri === 'string'
+          ? attachment.uri
+          : (attachment && typeof attachment.url === 'string' ? attachment.url : '');
+      }
+
+      function isImageAttachment(attachment) {
+        const type = String((attachment && (attachment.content_type || attachment.mime_type)) || '').toLowerCase();
+        if (type.startsWith('image/')) return true;
+        const url = attachmentUrl(attachment).split('?')[0].toLowerCase();
+        return /\.(png|jpe?g|gif|webp|bmp)$/.test(url);
+      }
+
       function attachmentHtmlFor(attachments) {
         if (!attachments.length) return '';
-        const links = attachments.slice(0, 4).map((attachment) => {
-          const url = attachment && typeof attachment.uri === 'string'
-            ? attachment.uri
-            : (attachment && typeof attachment.url === 'string' ? attachment.url : '');
+        const images = [];
+        const links = [];
+        attachments.slice(0, 4).forEach((attachment) => {
+          const url = attachmentUrl(attachment);
           const label = (attachment && (attachment.file_name || attachment.mime_type || attachment.content_type || attachment.attachment_id)) || '附件';
-          if (/^https?:\/\//i.test(url)) {
-            return '<a href="' + escapeHtml(url) + '" target="_blank" rel="noreferrer">' + escapeHtml(label) + '</a>';
+          if (/^https?:\/\//i.test(url) && isImageAttachment(attachment)) {
+            images.push('<a class="image-attachment" href="' + escapeHtml(url) + '" target="_blank" rel="noreferrer">' +
+              '<img class="message-image" src="' + escapeHtml(url) + '" alt="图片" loading="lazy" referrerpolicy="no-referrer"></a>');
+          } else if (/^https?:\/\//i.test(url)) {
+            links.push('<a href="' + escapeHtml(url) + '" target="_blank" rel="noreferrer">' + escapeHtml(label) + '</a>');
+          } else {
+            links.push(escapeHtml(label));
           }
-          return escapeHtml(label);
-        }).join('、');
-        return '<div class="attachment-line">附件：' + links + '</div>';
+        });
+        const imageHtml = images.length ? '<div class="image-attachments">' + images.join('') + '</div>' : '';
+        const linkHtml = links.length ? '<div class="attachment-line">附件：' + links.join('、') + '</div>' : '';
+        return imageHtml + linkHtml;
       }
 
       function renderMessage(message) {
@@ -594,8 +622,9 @@
         const text = messageDisplayText(message);
         const attachments = Array.isArray(message.attachments) ? message.attachments : [];
         const attachmentHtml = attachmentHtmlFor(attachments);
+        const hasImageAttachment = attachments.some(isImageAttachment);
         if (state.customer && state.customer.kind === 'notice') {
-          const bodyText = text || messageTypeLabel(messageType);
+          const bodyText = text || (hasImageAttachment ? '' : messageTypeLabel(messageType));
           if (!bodyText && !attachmentHtml) return '';
           return '<div class="notice-row"><div class="notice-card"><div class="notice-time">' +
             escapeHtml(formatMessageTime(message.occurred_at)) + '</div>' +
@@ -612,7 +641,7 @@
         }
         const outgoing = actorType === 'agent';
         const fallback = messageTypeLabel(messageType);
-        const bodyText = text || fallback;
+        const bodyText = text || (hasImageAttachment ? '' : fallback);
         if (!bodyText && !attachmentHtml) return '';
         return '<div class="message-row ' + (outgoing ? 'agent' : 'customer') + '">' +
           '<span class="message-avatar" style="' + avatarStyle(outgoing ? '客服' : (message.actor_id || state.selectedCustomerId || '客')) + '">' + escapeHtml(outgoing ? '客' : avatarText(message.actor_id || state.customer?.display_name || '客')) + '</span>' +

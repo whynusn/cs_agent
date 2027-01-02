@@ -24,6 +24,9 @@ pub struct Metrics {
     post_failures: AtomicU64,
     post_retries: AtomicU64,
     queue_high_watermark: AtomicU64,
+    scan_duration_ms: AtomicU64,
+    full_scan_duration_ms: AtomicU64,
+    hot_scan_duration_ms: AtomicU64,
 }
 
 static METRICS: OnceLock<Metrics> = OnceLock::new();
@@ -41,6 +44,18 @@ impl Metrics {
             self.full_scans.fetch_add(1, Ordering::Relaxed);
         } else {
             self.hot_scans.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record the duration of the most recent memory scan cycle.
+    pub fn record_scan_duration(&self, full_scan: bool, duration_ms: u64) {
+        self.scan_duration_ms.store(duration_ms, Ordering::Relaxed);
+        if full_scan {
+            self.full_scan_duration_ms
+                .store(duration_ms, Ordering::Relaxed);
+        } else {
+            self.hot_scan_duration_ms
+                .store(duration_ms, Ordering::Relaxed);
         }
     }
 
@@ -129,6 +144,9 @@ impl Metrics {
             "post_failures": self.post_failures.load(Ordering::Relaxed),
             "post_retries": self.post_retries.load(Ordering::Relaxed),
             "queue_high_watermark": self.queue_high_watermark.load(Ordering::Relaxed),
+            "last_scan_duration_ms": self.scan_duration_ms.load(Ordering::Relaxed),
+            "last_full_scan_duration_ms": self.full_scan_duration_ms.load(Ordering::Relaxed),
+            "last_hot_scan_duration_ms": self.hot_scan_duration_ms.load(Ordering::Relaxed),
         })
     }
 }
